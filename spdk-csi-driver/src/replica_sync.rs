@@ -1332,6 +1332,61 @@ pub fn replicas_missing_from_raid(
     Some(missing)
 }
 
+/// The membership barrier's stale set (design §12, "The record shape, as
+/// built"): in-sync replicas of `record` not backed by a *healthy* base of
+/// `raid`, a configured base whose slot `lost_slots` does not name. A lost
+/// base's removal waits for the very writes the barrier holds, so until the
+/// confirm it still reads configured, and a plain set difference
+/// ([`replicas_missing_from_raid`]) would leave it in sync. `base_bdevs_list`
+/// is in slot order (SPDK writes it slot by slot). Err names a healthy base
+/// that backs no replica of the record: the raid and the record disagree, and
+/// nothing may be confirmed on that evidence.
+pub fn replicas_unbacked_by_healthy_bases(
+    raid: &Value,
+    volume_id: &str,
+    record: &VolumeSyncRecord,
+    lost_slots: &[usize],
+) -> Result<Vec<String>, String> {
+    let sid = crate::identity::StorageId::of_handle(volume_id);
+    let healthy: Vec<&Value> = raid
+        .get("base_bdevs_list")
+        .and_then(|b| b.as_array())
+        .map(|bases| {
+            bases
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| !lost_slots.contains(slot))
+                .filter(|(_, b)| b.get("is_configured").and_then(|c| c.as_bool()).unwrap_or(false))
+                .map(|(_, b)| b)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for base in &healthy {
+        let backs_one = record
+            .replicas
+            .iter()
+            .enumerate()
+            .any(|(index, rec)| base_backs_replica(base, &sid, index, rec));
+        if !backs_one {
+            return Err(format!(
+                "healthy base {} of {} backs no replica of the sync record",
+                base.get("name").and_then(|n| n.as_str()).unwrap_or("(unnamed)"),
+                raid.get("name").and_then(|n| n.as_str()).unwrap_or("(raid)")
+            ));
+        }
+    }
+
+    Ok(record
+        .replicas
+        .iter()
+        .enumerate()
+        .filter(|(_, rec)| rec.sync_state == SyncState::InSync)
+        .filter(|(index, rec)| !healthy.iter().any(|base| base_backs_replica(base, &sid, *index, rec)))
+        .map(|(_, rec)| rec.lvol_uuid.clone())
+        .collect())
+}
+
 /// The configured entries of a raid's `base_bdevs_list`.
 fn configured_bases(raid: &Value) -> Vec<&Value> {
     raid.get("base_bdevs_list")
@@ -2547,6 +2602,61 @@ mod tests {
             ],
         );
         assert_eq!(replicas_missing_from_raid(&raid, "vol1", &record).unwrap(), Vec::<String>::new());
+    }
+
+    // ── the membership barrier's stale set (§12, the record shape) ──────
+
+    #[test]
+    fn healthy_set_marks_a_lost_slot_still_configured() {
+        // A lost base whose removal waits on the held writes still reads
+        // configured: only its slot in the barrier's lost list tells.
+        let record = three_replica_record();
+        let raid = raid_json("online", vec![base_of(0, "uuid-a"), base_of(1, "uuid-b"), base_of(2, "uuid-c")]);
+        assert_eq!(
+            replicas_unbacked_by_healthy_bases(&raid, "vol1", &record, &[1]).unwrap(),
+            vec!["uuid-b".to_string()]
+        );
+        // the plain set difference would have called it in sync
+        assert!(replicas_missing_from_raid(&raid, "vol1", &record).unwrap().is_empty());
+    }
+
+    #[test]
+    fn healthy_set_marks_a_removed_slot_and_keeps_local_and_remote_legs() {
+        let record = three_replica_record();
+        let raid = raid_json("online", vec![base_of(0, "uuid-a"), failed_slot(), base_of(2, "uuid-c")]);
+        assert_eq!(
+            replicas_unbacked_by_healthy_bases(&raid, "vol1", &record, &[1]).unwrap(),
+            vec!["uuid-b".to_string()]
+        );
+        assert_eq!(
+            replicas_unbacked_by_healthy_bases(&raid, "vol1", &record, &[]).unwrap(),
+            vec!["uuid-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn healthy_set_leaves_legs_the_record_already_holds_stale() {
+        let mut record = three_replica_record();
+        assert!(record.mark_stale("uuid-b", "earlier", "t0"));
+        let raid = raid_json("online", vec![base_of(0, "uuid-a"), failed_slot(), base_of(2, "uuid-c")]);
+        assert!(replicas_unbacked_by_healthy_bases(&raid, "vol1", &record, &[1]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn healthy_set_refuses_a_healthy_base_no_replica_backs() {
+        // The raid and the record disagree: nothing may be confirmed.
+        let record = three_replica_record();
+        let raid = raid_json(
+            "online",
+            vec![base_of(0, "uuid-a"), json!({"name": "stranger", "uuid": "uuid-x", "is_configured": true})],
+        );
+        let err = replicas_unbacked_by_healthy_bases(&raid, "vol1", &record, &[]).unwrap_err();
+        assert!(err.contains("stranger"), "{err}");
+        // a stranger in a lost slot is no evidence either way
+        assert_eq!(
+            replicas_unbacked_by_healthy_bases(&raid, "vol1", &record, &[1]).unwrap(),
+            vec!["uuid-b".to_string(), "uuid-c".to_string()]
+        );
     }
 
     #[test]

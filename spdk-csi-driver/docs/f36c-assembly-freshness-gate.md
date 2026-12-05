@@ -22,6 +22,15 @@ cannot fire" below).
 > operator's cut only. Design and reasons: `incremental-replica-rebuild.md`
 > §12, step 3.
 
+> **Under the membership barrier (built 2026-12-05, the record shape):**
+> the defer is dropped while an in-sync leg attaches to a raid created with
+> the barrier (`freshness_gate::defer_dropped_by_barrier`). That leg holds
+> every acked write, because every loss is in the record before the writes
+> that missed it are acked. With no in-sync leg attached, the gate defers
+> as before, ahead of the forced-stale fallback. Reasons:
+> `incremental-replica-rebuild.md` §5 (the defer seam; arm (b) with the
+> defer dropped) and §12, "The record shape, as built".
+
 ## The finding (runz drill 3.6 run 3, 2026-07-21)
 
 After a server-node kill, the resurrect assembled the r2 volume from

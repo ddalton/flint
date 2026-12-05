@@ -449,6 +449,10 @@ spec:
             # FLINT_F36C_NODE_GONE_SECS (360), both env-overridable.
             - name: FLINT_F36C_GATE
               value: "{{ .Values.driver.f36cGate | default "enabled" }}"
+            # raid1 membership barrier (§12, the record shape): "disabled"
+            # creates consumer raids without it
+            - name: FLINT_MEMBERSHIP_BARRIER
+              value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
           securityContext:
             privileged: true
             capabilities:
@@ -613,6 +617,10 @@ spec:
               value: {{ .Values.driver.thickZeroFloorMiBps | default 256 | quote }}
             - name: FLINT_NAMESPACE
               value: "{{ include "flint-csi-driver-chart.customResourceNamespace" . }}"
+            # raid1 membership barrier (§12, the record shape): "disabled"
+            # creates consumer raids without it
+            - name: FLINT_MEMBERSHIP_BARRIER
+              value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
           securityContext:
             runAsUser: 65532
             runAsGroup: 0
@@ -655,6 +663,10 @@ spec:
               value: "{{ include "flint-csi-driver-chart.customResourceNamespace" . }}"
             - name: HEALTH_PORT
               value: "{{ .Values.healthCheck.csiDriverPort | default 9809 }}"
+            # raid1 membership barrier (§12, the record shape): "disabled"
+            # creates consumer raids without it
+            - name: FLINT_MEMBERSHIP_BARRIER
+              value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
           securityContext:
             privileged: true
             capabilities:

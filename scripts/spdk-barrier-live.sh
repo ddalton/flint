@@ -12,6 +12,11 @@
 #   confirm  barrier, no timeout: the writes are held and get_bdevs reports the loss; after
 #            bdev_raid_confirm_membership the copy completes, and both good bases have the data
 #   expire   barrier, barrier_hold_ms 3000: each write is held 3 s, then fails
+#   fail     barrier, no timeout: the writes are held until bdev_raid_fail_membership, which
+#            fails them and every later one that misses a base, so the copy ends at once
+#
+# In the confirm run a confirm naming another uuid (a raid created again since the read) is
+# refused and the writes stay held; the real one names the raid's uuid.
 #
 # Needs docker and python3 on the host. WORK must be on a filesystem that takes O_DIRECT
 # (bdev_aio opens with it), so not a tmpfs. The container runs unprivileged with no hugepages
@@ -82,10 +87,18 @@ import json, sys
 m = json.load(sys.stdin)[0]["membership_barrier"]
 lost = m["lost"]
 assert m["seq"] == 1 and m["confirmed_seq"] == 0 and m["held"] >= 1, m
+assert m["settled"] is True and m["failed"] is False, m
 assert len(lost) == 1 and lost[0]["name"] == "EE_a2" and lost[0]["seq"] == 1 and not lost[0]["confirmed"], lost
-' && ok "confirm: get_bdevs reports loss seq 1 (EE_a2) unconfirmed, writes held" || bad "confirm: get_bdevs did not report the held loss"
-out=$(rpc bdev_raid_confirm_membership r1 1 2>&1)
-echo "   confirm_membership: $out"
+' && ok "confirm: get_bdevs reports loss seq 1 (EE_a2) unconfirmed, writes held, settled" || bad "confirm: get_bdevs did not report the held loss"
+uuid=$(echo "$info" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["uuid"])')
+out=$(rpc bdev_raid_confirm_membership r1 1 -u 00000000-0000-4000-8000-000000000001 2>&1)
+echo "$out" | grep -q "created again" && ok "confirm: a confirm naming another uuid is refused (ESTALE)" ||
+    { bad "confirm: a wrong-uuid confirm was not refused"; echo "$out" | sed 's/^/   /'; }
+sleep 1
+rc=$(dd_wait 1)
+[ "$rc" = running ] && ok "confirm: the writes stay held after the refused confirm" || bad "confirm: rc $rc after the refused confirm"
+out=$(rpc bdev_raid_confirm_membership r1 1 -u "$uuid" 2>&1)
+echo "   confirm_membership -u $uuid: $out"
 rc=$(dd_wait 20)
 [ "$rc" = 0 ] && ok "confirm: after the confirm the copy completes (rc 0)" || { bad "confirm: rc $rc after the confirm"; cat "$D/dd.log"; }
 same b0 && same b1 && ok "confirm: a0 and a1 have the data" || bad "confirm: a0/a1 data"
@@ -108,6 +121,21 @@ rc=$(dd_wait 40); t=$(( $(date +%s) - t0 ))
 # 16 writes, two in flight, each held 3 s while the loss stays unconfirmed: about 24 s
 [ "$rc" = 0 ] && [ "$t" -ge 20 ] && ok "expire: every write was held to the timeout (the copy took ${t} s; spdk_dd ignores write status)" ||
     { bad "expire: rc $rc after ${t} s"; cat "$D/dd.log"; }
+
+echo "== fail (barrier, no timeout, bdev_raid_fail_membership)"
+conf true 0; dd_start
+sleep 3
+rc=$(dd_wait 1)
+[ "$rc" = running ] && ok "fail: the copy is held (still running after 3 s)" || { bad "fail: ended rc $rc before the fail"; cat "$D/dd.log"; }
+t0=$(date +%s)
+out=$(rpc bdev_raid_fail_membership r1 2>&1)
+echo "   fail_membership: $out"
+# No confirm is ever sent: a copy that ends had its held writes, and every later one that
+# missed a base, completed as failed (spdk_dd does not look at the status).
+rc=$(dd_wait 15); t=$(( $(date +%s) - t0 ))
+[ "$rc" = 0 ] && [ "$t" -le 5 ] && ok "fail: the copy ends ${t} s after the fail, with no confirm" ||
+    { bad "fail: rc $rc after ${t} s"; cat "$D/dd.log"; }
+same b2 && bad "fail: the failed base has the data" || ok "fail: the failed base does not"
 
 echo "== $([ $fails = 0 ] && echo "LIVE BARRIER PASS" || echo "LIVE BARRIER FAIL: $fails")"
 exit $fails
