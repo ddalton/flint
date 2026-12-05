@@ -3349,7 +3349,9 @@ impl SpdkCsiDriver {
     /// agent's step for the volume's raid until nothing is pending, for up to
     /// ten seconds; Err asks kubelet to retry the unstage. A raid without the
     /// barrier, an absent raid or an unreadable one passes: the teardown that
-    /// follows has its own errors.
+    /// follows has its own errors. So does a raid whose held writes were
+    /// already failed for a consumer the volume has left
+    /// (`membership_barrier::unstage_may_proceed`).
     pub async fn settle_membership_before_unstage(&self, volume_id: &str) -> Result<(), String> {
         use crate::membership_barrier::{self, Barrier, Step};
         struct NodeLocal<'a>(&'a SpdkCsiDriver);
@@ -3372,10 +3374,10 @@ impl SpdkCsiDriver {
                 Ok(Some(raid)) => raid,
                 Ok(None) | Err(_) => return Ok(()),
             };
-            match Barrier::of_raid(&raid) {
-                Some(b) if b.pending => {}
+            let barrier = match Barrier::of_raid(&raid) {
+                Some(b) if b.pending => b,
                 _ => return Ok(()),
-            }
+            };
             // At unstage the attachment still names this node; one that does
             // not is a force-detach, and its held writes fail at once.
             let out = membership_barrier::step(
@@ -3386,6 +3388,9 @@ impl SpdkCsiDriver {
                 membership_barrier::NOWHERE_PASSES,
             )
             .await;
+            if membership_barrier::unstage_may_proceed(&barrier, &out.step) {
+                return Ok(());
+            }
             let why = match out.step {
                 Step::Confirmed { seq, .. } => {
                     println!("✅ [DRIVER] {}: losses through seq {} recorded before unstage", raid_name, seq);
