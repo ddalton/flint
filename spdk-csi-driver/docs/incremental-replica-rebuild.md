@@ -2177,6 +2177,113 @@ record-before-ack does. The user took record-before-ack in the on-disk
 shape. This section is the design pass for it, with one correction to the
 shape as rev 7 sketched it.
 
+### The record shape, as built (2026-12-05)
+
+The user took the **record shape** for the first build (2026-12-05), and
+started the raid patch and the driver ahead of the gate under *Delivery
+order*, whose item 7 is still open. Every leg loss is recorded in the sync
+record before the writes that missed it are acknowledged, at any replica
+count, and no stamp is written. The rest of this section (the stamp, the
+majority release, reading stamps at assembly) describes the shape not
+built. The record shape is rev 7's record-before-ack, §5's arm (b), which
+held on the zombie move, the consumer crash and the lost mark with F36c's
+defer dropped ("under record-before-ack ... the defer has no case left,
+and it goes"). The resize generalization (revs 19 and 20, PR 88's
+`formal/results/2026-12-04-resize-gen/`) checked the stamp shape. Its
+Finding 3, a stage falling back to a record a majority release left
+unwritten, cannot arise here: the record is written at every loss.
+
+**SPDK** (series patch 0014):
+- **Create.** `bdev_raid_create` takes `membership_barrier` (raid1 only)
+  and `barrier_hold_ms`.
+- **Counting and holding.** A loss from the online raid is counted before
+  the write that saw it can complete: a failed write, a refused submission,
+  the fail path, or a removal. A write that missed a base and succeeded is
+  held while any loss is unconfirmed.
+- **The report.** `bdev_raid_get_bdevs` reports `membership_barrier`:
+  `seq`, `confirmed_seq`, `pending`, `held`, `expired`, `lost` (each entry
+  `slot`, `name`, `uuid`, `seq`, `confirmed`), `failed` and `settled`.
+  `settled` says no loss was being noted while the report was read, so
+  `lost` names every loss `seq` counts.
+- **Confirm.** `bdev_raid_confirm_membership(name, seq, uuid)` releases the
+  writes held at or below `seq`. It refuses a uuid that is not the raid's:
+  that is a raid created again under the same name since the read.
+- **Fail.** `bdev_raid_fail_membership(name, uuid)` fails the held writes,
+  and every later write that would be held, until a confirm.
+- **Edge cases.** A slot whose loss is unconfirmed refuses a new base with
+  `-EAGAIN`. A failed base write the raid cannot place fails the whole write.
+
+**Driver:**
+- **Creating the raid.** NodeStage creates the raid with the barrier and
+  `barrier_hold_ms: 0` when two things hold:
+  - `FLINT_MEMBERSHIP_BARRIER` is not `disabled` (chart
+    `driver.membershipBarrier`);
+  - the node's spdk-tgt lists `bdev_raid_confirm_membership` in
+    `rpc_get_methods`. The version string cannot tell a patched spdk-tgt
+    from a plain one.
+
+  A failed probe fails the stage.
+- **The assembly's record write must land** before the raid serves; it was
+  best effort before. A raid built without a leg that failed to attach has
+  no missing slot, so nothing would hold its writes.
+- **F36c's defer is dropped** when the raid gets the barrier and an in-sync
+  leg attaches (`freshness_gate::defer_dropped_by_barrier`). That leg holds
+  every acknowledged write, so the stage assembles at once, the single-leg
+  direct serve included, and the assembly write marks the missing leg
+  stale. This is the configuration §5 verified. The model's stage takes
+  in-sync legs only and never stages without one. So when none attaches,
+  the gate defers as before, ahead of the forced-stale fallback, which
+  would serve stale legs alone. Without the barrier F36c is unchanged.
+- **The node agent's loop.** Every second the node agent checks each raid
+  on its node that holds writes (`membership_barrier.rs`,
+  `NodeAgent::membership_barrier_loop`). It acts only on a settled report:
+
+| The volume's VolumeAttachment | Action |
+| --- | --- |
+| names this node | mark stale every in-sync leg no healthy base backs, then confirm the `seq` read (the base of an unconfirmed lost slot still reads configured while its removal waits on the held writes, so it is not healthy). A failed write confirms nothing and retries. |
+| names another node | fail the held writes (`WritesFailed`). This consumer is a zombie: its acknowledgements would be lost. |
+| names none, two reads running | fail them: the volume was force-detached |
+| lookup failed | nothing: the writes stay held |
+| the PV is gone | fail them |
+
+  If a healthy base backs no replica of the record, the raid and the record
+  disagree, and there is no confirm. Events: `ReplicaStale` for each leg
+  marked, `WritesHeld` after 5 s, and `WritesReleased`.
+- **NodeUnstage** runs the same step before the unmount, and returns
+  Unavailable while it cannot confirm. Deleting a raid with held writes
+  fails them, which a filesystem sees as EIO on writeback.
+- **Hot rejoin and the maintenance drain** skip a raid that holds writes.
+  The rejoin window's quiesce would wait on them, and the drain's
+  last-member count would include the lost base.
+
+**Hold until recorded.** The barrier has no timeout of its own
+(`barrier_hold_ms: 0`), as an md member stays `blocked` until its metadata
+handler acknowledges the failure (kernel `Documentation/admin-guide/md.rst`:
+"Writes that would write to this device if it were not faulty are
+blocked"). Failing a held write early would turn a brief API-server outage
+into an I/O error the filesystem cannot take back. The frontend above owns
+the timeout: on the nvmeof backend that is the NVMe-oF host's `io_timeout`
+and `ctrl_loss_tmo`, and ublk has none. While the node agent is down, writes
+that missed a leg stay held until it is back. The agent starts this loop
+first.
+
+**Cost.** One sync-record write per leg loss, in the path of the writes in
+flight: one API round trip plus up to a second of polling. That comes on
+top of the 20 s `fast_io_fail` that detects the loss. A legitimate consumer
+that cannot reach the API server stalls; it does not lose durability.
+
+**Tests:**
+- SPDK unit tests (`bdev_raid_ut`, `raid1_ut`);
+- `scripts/spdk-barrier-live.sh` on an x86 image: real writes held,
+  confirmed, timed out and failed;
+- the driver's unit tests (`membership_barrier`, `replica_sync`,
+  `node_agent::barrier_step_tests`, `hot_rejoin`, `freshness_gate`).
+
+Not yet:
+- a kind or cloud drill that cuts a leg under a write stream and checks
+  the record before the acknowledgement;
+- the same drill for a fenced consumer, checking that its writes fail.
+
 ### The guarantee, and the correction
 
 The invariant the raid must keep: **at every acknowledgement, the set of
@@ -3047,6 +3154,10 @@ Open with flint-e4:
 
 flint-91, once the gate under *Delivery order* is passed, scoped here
 and decided by the user:
+
+- [x] 2026-12-05: built in the record shape, not the stamp shape; see *The
+      record shape, as built* above. The items below are the stamp
+      shape's, except the kind drills, which still apply.
 
 - [ ] The raid1 patch in the carried series: the reserve, the stamp
       write, the barrier, the majority release, the `get_bdevs` field and

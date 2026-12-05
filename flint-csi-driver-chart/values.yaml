@@ -99,6 +99,14 @@ driver:
   # "disabled" restores pre-F36c serve-anything assembly. Tuning knobs are
   # env-only: FLINT_F36C_DEFER_SECS (180), FLINT_F36C_NODE_GONE_SECS (360).
   f36cGate: "enabled"
+
+  # raid1 membership barrier (docs/incremental-replica-rebuild.md §12, "The
+  # record shape, as built"): a consumer raid holds the writes that missed a
+  # lost leg until the node agent has recorded the leg stale in the volume's
+  # sync record, so a crash or a pod move never reassembles a leg that missed
+  # acknowledged writes. On wherever the node's spdk-tgt has it (series patch
+  # 0014); "disabled" creates raids without it (FLINT_MEMBERSHIP_BARRIER).
+  membershipBarrier: "enabled"
   
   # CSI Sanity testing support
   # Exposes controller gRPC socket via TCP for csi-sanity test suite

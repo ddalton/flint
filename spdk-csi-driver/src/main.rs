@@ -4643,6 +4643,16 @@ impl spdk_csi_driver::csi::node_server::Node for MinimalNodeService {
             ));
         }
 
+        // Membership barrier (§12, the record shape): a leg loss not yet
+        // recorded holds the raid's writes, the unmount below would flush
+        // into them, and the raid delete would then fail them (EIO on
+        // writeback). Record the loss and release them first; retryable while
+        // that cannot happen yet.
+        self.driver
+            .settle_membership_before_unstage(&volume_id)
+            .await
+            .map_err(tonic::Status::unavailable)?;
+
         // A block volume's staged device (block_bind): unbind it before the
         // device goes. A bind left behind keeps the device NUMBER, which the
         // kernel can give to the next volume's device. Probed bounded: on a

@@ -65,16 +65,35 @@ are not grouped by kind; this table is. Status of what we filed:
 [`docs/spdk-upstream-tracking.md`](../docs/spdk-upstream-tracking.md).
 
 0014 is off unless `bdev_raid_create` passes `membership_barrier` (raid1
-only), and nothing in Flint passes it yet: the driver's side, which records
-each loss the raid reports and then calls `bdev_raid_confirm_membership`, is
-still to be written. Tested (2026-12-05) by unit tests, its own in
-`bdev_raid_ut` and `raid1_ut` and every suite `spdk-patches.sh test` runs,
-on an arm64 build; and on an x86 image built from `Dockerfile.spdk` by
-[`scripts/spdk-barrier-live.sh`](../../scripts/spdk-barrier-live.sh): real
-writes through a raid1 whose third base fails one are held until
-`bdev_raid_confirm_membership` and then complete, with the data on both good
-bases, or fail at `barrier_hold_ms`. Not tested yet: I/O from an NVMe-oF
-initiator against a running spdk_tgt.
+only). The driver passes it, with `barrier_hold_ms: 0` (hold until
+recorded), whenever the node's spdk-tgt lists `bdev_raid_confirm_membership`
+and the chart's `driver.membershipBarrier` is not `disabled`. The node agent
+records each loss the raid reports in the volume's sync record, then
+confirms it, or fails the held writes of a consumer the volume has left
+(`spdk-csi-driver/src/membership_barrier.rs`; design:
+`docs/incremental-replica-rebuild.md` §12, "The record shape, as built").
+The patch's RPCs:
+- `bdev_raid_confirm_membership(name, seq, uuid)` refuses a uuid that is
+  not the raid's (`-ESTALE`);
+- `bdev_raid_fail_membership(name, uuid)` fails the held writes, and every
+  later one, until a confirm;
+- the `get_bdevs` report's `settled` says no loss was being noted while it
+  was read.
+
+A failed base write the raid cannot place fails the whole write, and a slot
+whose loss is unconfirmed refuses a new base with `-EAGAIN`.
+
+Tested (2026-12-05) by unit tests, its own in `bdev_raid_ut` and
+`raid1_ut` and every suite `spdk-patches.sh test` runs, on an arm64 build
+(valgrind clean). It was also tested on an x86 image built from
+`Dockerfile.spdk`, by
+[`scripts/spdk-barrier-live.sh`](../../scripts/spdk-barrier-live.sh). Real
+writes through a raid1 whose third base fails one are held, and a confirm
+with the wrong uuid leaves them held. With the right one they complete,
+with the data on both good bases. Otherwise they fail at `barrier_hold_ms`,
+or at once on `bdev_raid_fail_membership`. Not tested yet: I/O from an
+NVMe-oF initiator against a running spdk_tgt, and the driver against a
+cluster.
 
 Until 2026-10-22 these were loose files in `spdk-csi-driver/`
 (`nvmf-hostlog.patch` ... `blob-alloc-window-order.patch`), each applied by

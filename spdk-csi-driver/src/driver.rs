@@ -2117,6 +2117,10 @@ impl SpdkCsiDriver {
         println!("🔧 [DRIVER] Creating RAID 1 on node: {}", current_node);
         println!("🔧 [DRIVER] Processing {} replicas...", replicas.len());
 
+        // Decided before anything else: it decides both the raid's create
+        // and whether the assembly's record write below may fail.
+        let barrier = self.membership_barrier_active().await?;
+
         // Staging is sync-state-aware (incremental-rebuild phase 4). A
         // record-STALE leg is excluded whether or not the volume has epoch
         // history (2026-10-27). The epoch gate this replaced ("without
@@ -2452,8 +2456,21 @@ impl SpdkCsiDriver {
                 .chain(admitted_standbys.iter().map(|a| a.lvol_uuid.as_str()))
                 .chain(size_excluded_uuids.iter().map(|s| s.as_str()))
                 .collect();
+            // The membership barrier drops the defer while an in-sync leg
+            // attaches (freshness_gate::defer_dropped_by_barrier): that leg
+            // holds every acked write, the leg left out is marked stale by
+            // the assembly write this stage must land, and catch-up heals it.
+            let defer_dropped = gate::defer_dropped_by_barrier(barrier, attached_in_sync.len());
             let mut missing: Vec<MissingWriter> = Vec::new();
             for uuid in writer_uuids.iter().filter(|u| !attached_now.contains(&u.as_str())) {
+                if defer_dropped {
+                    println!(
+                        "🔒 [DRIVER] F36c: not deferring for writer {} — under the membership \
+                         barrier the attached in-sync leg(s) hold every acked write",
+                        uuid
+                    );
+                    continue;
+                }
                 // C2 laundering pin: a recorded writer that is NOT in the
                 // authoritative membership is still evaluated — skipping it
                 // let one membership write silence the gate entirely.
@@ -2490,8 +2507,9 @@ impl SpdkCsiDriver {
             }
 
             if missing.is_empty() {
-                // Full writer set attached (or gate inert on this volume):
-                // clear the transient defer marker. The RISK marker is NOT
+                // Full writer set attached (or gate inert on this volume, or
+                // the barrier dropped the defer): clear the transient defer
+                // marker. The RISK marker is NOT
                 // cleared on this evidence — a ServeWithRisk assembly stamps
                 // the survivor as the sole writer, so "all writers attached"
                 // is true one tick after the loss was flagged (rc1's ~90s
@@ -2828,8 +2846,28 @@ impl SpdkCsiDriver {
         // that is at worst conservative — a too-early stale mark or a
         // too-large writer set only defers a later assembly, never loses an
         // acked write.
-        self.record_assembly_sync_state(volume_id, replicas, &unavailable_replicas, &skipped)
-            .await;
+        //
+        // With the membership barrier the write must land (§12, the record
+        // shape): a raid built without a leg that failed to attach has no
+        // missing slot, so the barrier holds none of its writes, and the
+        // record would otherwise still call that leg in sync. The same goes
+        // for a single-survivor direct serve, which has no raid at all.
+        if let Err(e) = self
+            .record_assembly_sync_state(volume_id, replicas, &unavailable_replicas, &skipped)
+            .await
+        {
+            if barrier {
+                return Err(format!(
+                    "replica sync record for {record_volume_id} not written ({e}) — with the \
+                     membership barrier the assembly is recorded before it serves; kubelet retries"
+                )
+                .into());
+            }
+            println!(
+                "⚠️ [DRIVER] Failed to update replica sync record for {} (non-fatal): {}",
+                volume_id, e
+            );
+        }
 
         // The attaches above registered new bdevs; any that carry an old raid
         // superblock will spawn a phantom raid from the asynchronous examine
@@ -2974,7 +3012,7 @@ impl SpdkCsiDriver {
             println!("🔧 [DRIVER] Creating RAID 1 bdev: {} with {} base bdevs",
                      raid_name, base_bdevs.len());
 
-            let name = self.ensure_raid1_bdev(&raid_name, base_bdevs).await?;
+            let name = self.ensure_raid1_bdev(&raid_name, base_bdevs, barrier).await?;
 
             if unavailable_count > 0 {
                 println!("⚠️ [DRIVER] RAID 1 bdev created in DEGRADED mode: {}", name);
@@ -3094,15 +3132,16 @@ impl SpdkCsiDriver {
     /// surfaced as a StaleReplicaAdmitted event. `skipped` are replicas
     /// deliberately left out in a healable state (deferred standbys,
     /// excluded stale): they are neither re-marked stale (a standby must
-    /// keep chasing) nor counted as admitted. Best effort: the node agent's
-    /// health monitor converges the record.
+    /// keep chasing) nor counted as admitted. Err when the write failed: the
+    /// caller decides (best effort without the membership barrier, where the
+    /// node agent's health monitor converges the record; fatal with it).
     async fn record_assembly_sync_state(
         &self,
         volume_id: &str,
         replicas: &[ReplicaInfo],
         unavailable_replicas: &[(&ReplicaInfo, String)],
         skipped: &[String],
-    ) {
+    ) -> Result<(), String> {
         use crate::replica_sync::{self, SyncState};
 
         let excluded: Vec<(String, String)> = unavailable_replicas
@@ -3198,14 +3237,10 @@ impl SpdkCsiDriver {
                     )
                     .await;
                 }
+                Ok(())
             }
-            Ok(None) => {} // single-replica volume: no sync record applies
-            Err(e) => {
-                println!(
-                    "⚠️ [DRIVER] Failed to update replica sync record for {} (non-fatal): {}",
-                    volume_id, e
-                );
-            }
+            Ok(None) => Ok(()), // single-replica volume: no sync record applies
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -3270,6 +3305,102 @@ impl SpdkCsiDriver {
                 Err(format!("Lvol {} not found in SPDK", lvol_uuid).into())
             }
             Err(e) => Err(format!("Failed to query lvol {}: {}", lvol_uuid, e).into())
+        }
+    }
+
+    /// Whether this stage's raid gets the membership barrier (§12, the record
+    /// shape): on unless `FLINT_MEMBERSHIP_BARRIER=disabled`, and only where
+    /// the node-local spdk-tgt has it (series patch 0014 adds
+    /// `bdev_raid_confirm_membership`; the version string cannot tell a
+    /// patched v26.09 from a plain one). Asked at every assembly, not cached,
+    /// so an spdk-tgt replaced under a running driver is asked again. A failed
+    /// probe fails the stage (kubelet retries) rather than create a raid
+    /// without the barrier for its whole life.
+    async fn membership_barrier_active(&self) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if !crate::membership_barrier::enabled() {
+            return Ok(false);
+        }
+        let payload = json!({ "method": "rpc_get_methods" });
+        let resp = self
+            .call_node_agent(&self.node_id, "/api/spdk/rpc", &payload)
+            .await
+            .map_err(|e| {
+                format!(
+                    "rpc_get_methods on {} failed ({}): the membership barrier cannot be decided; \
+                     kubelet retries",
+                    self.node_id, e
+                )
+            })?;
+        let active = crate::membership_barrier::methods_have_barrier(&resp);
+        if !active {
+            println!(
+                "⚠️ [DRIVER] spdk-tgt on {} has no membership barrier (series patch 0014): the raid \
+                 is created without it",
+                self.node_id
+            );
+        }
+        Ok(active)
+    }
+
+    /// NodeUnstage's barrier pass, before the unmount (§12, the record
+    /// shape): a raid still holding writes for an unrecorded loss would let
+    /// the unmount's flush wait on them, and `bdev_raid_delete` would then
+    /// fail them, which the filesystem sees as EIO on writeback. Runs the node
+    /// agent's step for the volume's raid until nothing is pending, for up to
+    /// ten seconds; Err asks kubelet to retry the unstage. A raid without the
+    /// barrier, an absent raid or an unreadable one passes: the teardown that
+    /// follows has its own errors.
+    pub async fn settle_membership_before_unstage(&self, volume_id: &str) -> Result<(), String> {
+        use crate::membership_barrier::{self, Barrier, Step};
+        struct NodeLocal<'a>(&'a SpdkCsiDriver);
+        #[async_trait::async_trait]
+        impl membership_barrier::Spdk for NodeLocal<'_> {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+                let payload = json!({ "method": method, "params": params });
+                self.0
+                    .call_node_agent(&self.0.node_id, "/api/spdk/rpc", &payload)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
+
+        let raid_name =
+            crate::identity::raid_name(&crate::identity::StagedHandle::new(volume_id));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let raid = match self.get_raid_bdev(&raid_name).await {
+                Ok(Some(raid)) => raid,
+                Ok(None) | Err(_) => return Ok(()),
+            };
+            match Barrier::of_raid(&raid) {
+                Some(b) if b.pending => {}
+                _ => return Ok(()),
+            }
+            // At unstage the attachment still names this node; one that does
+            // not is a force-detach, and its held writes fail at once.
+            let out = membership_barrier::step(
+                &NodeLocal(self),
+                &self.kube_client,
+                &self.node_id,
+                &raid,
+                membership_barrier::NOWHERE_PASSES,
+            )
+            .await;
+            let why = match out.step {
+                Step::Confirmed { seq, .. } => {
+                    println!("✅ [DRIVER] {}: losses through seq {} recorded before unstage", raid_name, seq);
+                    continue;
+                }
+                Step::Idle | Step::Failed(_) => return Ok(()),
+                Step::Waiting(why) | Step::Error(why) => why,
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "{raid_name} holds writes for a leg loss not yet recorded ({why}); the unstage \
+                     waits for the record rather than fail them"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
 
@@ -3438,11 +3569,13 @@ impl SpdkCsiDriver {
     /// instead: reuse an ONLINE raid (idempotent restage), delete anything
     /// else (phantoms are CONFIGURING; clear_sb when available so the
     /// superblocks can't respawn them) and create, retrying once around races
-    /// with in-flight examine.
+    /// with in-flight examine. With `barrier` the raid is created with the
+    /// membership barrier (§12, the record shape).
     async fn ensure_raid1_bdev(
         &self,
         raid_name: &str,
         base_bdevs: Vec<String>,
+        barrier: bool,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         const MAX_ATTEMPTS: usize = 3;
 
@@ -3450,6 +3583,15 @@ impl SpdkCsiDriver {
             if let Some(raid) = self.get_raid_bdev(raid_name).await? {
                 let state = raid.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
                 if state == "online" {
+                    if barrier && raid.get("membership_barrier").is_none() {
+                        println!(
+                            "⚠️ [DRIVER] RAID {} is ONLINE without the membership barrier (created \
+                             before it was enabled): reused as it is, so a leg it loses is recorded \
+                             by the health monitor, not before the writes it missed are \
+                             acknowledged, until the next stage creates it again",
+                            raid_name
+                        );
+                    }
                     let configured = raid
                         .get("base_bdevs_list")
                         .and_then(|b| b.as_array())
@@ -3493,19 +3635,16 @@ impl SpdkCsiDriver {
             // single-replica volumes. Layout change: lvols written by
             // superblocked builds (≤1.2.0-rc4, pre-release only) are
             // incompatible — recreate, don't upgrade in place.
-            let payload = json!({
-                "method": "bdev_raid_create",
-                "params": {
-                    "name": raid_name,
-                    "raid_level": "1",
-                    "base_bdevs": base_bdevs,
-                    "superblock": false,
-                }
-            });
+            let payload =
+                crate::membership_barrier::raid1_create_payload(raid_name, &base_bdevs, barrier);
 
             match self.call_node_agent(&self.node_id, "/api/spdk/rpc", &payload).await {
                 Ok(_) => {
-                    println!("✅ [DRIVER] RAID 1 bdev created: {}", raid_name);
+                    println!(
+                        "✅ [DRIVER] RAID 1 bdev created: {}{}",
+                        raid_name,
+                        if barrier { " (membership barrier)" } else { "" }
+                    );
                     return Ok(raid_name.to_string());
                 }
                 Err(e) => {
