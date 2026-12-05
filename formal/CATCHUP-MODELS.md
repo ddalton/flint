@@ -13,6 +13,7 @@ them. Every md5 below is the first 8 hex digits of the file's md5.
 | FlintCatchupT | `FlintCatchupT.tla` | `8ac3cf00` | rev 15: the per-epoch trust rule, stage-only. `FlintCatchupTInd.tla` and `FlintCatchupTProof.tla` prove it (all 7,673 obligations). |
 | FlintCatchupS | `FlintCatchupS.tla` | `61ae6829` | rev 17: the membership stamp, derived from T rev 15 by `gen-FlintCatchupS.py`. `FlintCatchupSInd.tla` (`c70f9660`) and `FlintCatchupSProof.tla` (`9ed5580a`, built by `gen-FlintCatchupSProof.py` from `sproof/`) prove it (all 19,016 obligations). `sproof/model/FlintCatchupS-r17.tla` is the same file, pinned. |
 | FlintCatchupSR | `FlintCatchupSR.tla` | `a202f0f8` | rev 18: rev 17 plus resize (gate item 7). Its batches are `results/2026-11-07-resize/` and `results/2026-11-09-resize-sym/`. |
+| FlintCatchupSG | `FlintCatchupSG.tla` | `996fb5ae` | rev 20: rev 19 (`fafc96dc`, rev 18 with the resize generalized: any number of grows, data throughout; kept in `results/2026-12-04-resize-gen/rev19/`) with two candidate stage fixes as knobs. Its batches are `results/2026-12-04-resize-gen/` and `results/2026-12-05-stage-fix/`. |
 
 ### FlintCatchupS revisions
 
@@ -70,7 +71,8 @@ their models in `as-run/msN/`, which has an `MD5SUMS` for all 567 files.
 | `results/2026-10-31-box-probes/` | rev 13 symmetry (`ms13`), rev 14 premise probes (`ms14`), Ind v3 peel (`msp3`) | `tables-q14.md` |
 | `results/2026-11-07-controls/` | gate item 2: the proof's 27 controls | `RESULTS.txt`, `controls-table.txt`, `tables.json`, `diffs/` |
 | `results/2026-11-07-vc-cluster/`, `2026-11-07-resize/`, `2026-11-09-resize-sym/` | gate items 3, 7 and 8 | each has its own `RESULTS.md` or tables |
-| `results/2026-11-23-catchup-open-runs/` | the runs still open, for one large machine | `README.md` |
+| `results/2026-11-23-catchup-open-runs/` | the runs still open, for one large machine (`run.sh`) or a cluster (`cluster.sh`); run on the vc cluster on 2026-12-04 | `README.md`, `RESULTS.md` |
+| `results/2026-12-04-resize-gap/`, `2026-12-04-resize-gen/`, `2026-12-05-stage-fix/` | gate item 7: rev 18's resize never meets data; rev 19 and its three findings; rev 20's stage fixes | each has its own `RESULTS.md` |
 
 **Deduplicated inputs.** The EC2 job directories (`jobsrc/`, `stage/`) held hundreds of
 byte-identical copies of the same model, proof and cfg. Each is kept once. The batch's

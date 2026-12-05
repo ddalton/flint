@@ -6,6 +6,22 @@ directory runs the same arms on **one** large machine. The checker is the same (
 compiled), and so are the cfgs and every input md5. Only the parallelism differs: one machine's
 cores in place of `-cluster`.
 
+**2026-12-04: the runs went to the vc cluster after all**, reachable again from that Mac, through
+`cluster.sh`: `run.sh`'s queue and md5 assertions over 32 nodes as one `-cluster` search, each
+node's checker detached and watched (`HOSTS="vc0140 vc0106 ..." ./cluster.sh NAME...`; its header
+has the knobs). The results are in `RESULTS.md`.
+
+**From 2026-12-05 the cluster runs without a driver** (the workstation was off for a week):
+`cluster.sh stage NAME[=ROW][:CAP]...` prepares each run on every node and appends it to that
+node's `queue.list`; `queue.sh`, one a node, runs the list in order, each run on its own port,
+the nodes meeting in the checker's 180 s wait; it stops a run at its cap, or when its checker's
+CPU time stalls (a lost peer leaves the others waiting, as on 2026-12-05). Node 0 writes the RUN
+and DONE lines; `cluster.sh qstatus` shows the queues and `cluster.sh collect NAME...` brings the
+lines and the logs here. Queued then, in order: `item7-zombie2` (the zombie rerun), `nodrain-ctl`,
+the rev 19 three-replica arms `item7g-*` (`../2026-12-04-resize-gen/`), `four-zombie`; then, staged
+at 18:24Z, the rev 20 arms `sf-*` (`../2026-12-05-stage-fix/`; the six `sf-*-r2-*-m4` rows are in the
+QUEUE but not staged).
+
 What's open (§12 of `spdk-csi-driver/docs/incremental-replica-rebuild.md`, *Delivery order*):
 
 | Run | Why | Gate? |
