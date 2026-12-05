@@ -57,11 +57,20 @@ to this directory or the Dockerfile.
 | 0011 | bdev/uring: WRITE_ZEROES through the kernel's zeroout | performance | candidate, not filed; see Gerrit 28716 |
 | 0012 | blob: a write that covers a new cluster is the cluster's only write | performance (0010's cost) | candidate with 0010, not filed |
 | 0013 | bdev: lvol and raid bdevs report a volatile write cache | fix (v26.09 hosts stop sending FLUSH) | Flint only |
+| 0014 | bdev/raid: membership barrier: hold raid1 writes that miss a lost base until the loss is confirmed | feature (catch-up: the record before the ack) | Flint only |
 
 The order is the order the patches were written in. Several touch
 `lib/blob/blobstore.c` and depend on the ones before them, so the numbers
 are not grouped by kind; this table is. Status of what we filed:
 [`docs/spdk-upstream-tracking.md`](../docs/spdk-upstream-tracking.md).
+
+0014 is off unless `bdev_raid_create` passes `membership_barrier` (raid1
+only), and nothing in Flint passes it yet: the driver's side, which records
+each loss the raid reports and then calls `bdev_raid_confirm_membership`, is
+still to be written. So far it is tested only by unit tests: its own in
+`bdev_raid_ut` and `raid1_ut`, and every suite `spdk-patches.sh test` runs,
+on an arm64 build (2026-12-05). The x86 image build and I/O on a live
+target are not done yet.
 
 Until 2026-10-22 these were loose files in `spdk-csi-driver/`
 (`nvmf-hostlog.patch` ... `blob-alloc-window-order.patch`), each applied by
