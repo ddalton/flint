@@ -1,0 +1,5 @@
+work/
+logs/
+meta/
+runs.out
+*.stdout

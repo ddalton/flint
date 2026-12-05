@@ -1,0 +1,6 @@
+work/
+logs/
+bin/
+runs.out
+peel.out
+*.stdout
