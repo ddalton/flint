@@ -67,10 +67,14 @@ are not grouped by kind; this table is. Status of what we filed:
 0014 is off unless `bdev_raid_create` passes `membership_barrier` (raid1
 only), and nothing in Flint passes it yet: the driver's side, which records
 each loss the raid reports and then calls `bdev_raid_confirm_membership`, is
-still to be written. So far it is tested only by unit tests: its own in
-`bdev_raid_ut` and `raid1_ut`, and every suite `spdk-patches.sh test` runs,
-on an arm64 build (2026-12-05). The x86 image build and I/O on a live
-target are not done yet.
+still to be written. Tested (2026-12-05) by unit tests, its own in
+`bdev_raid_ut` and `raid1_ut` and every suite `spdk-patches.sh test` runs,
+on an arm64 build; and on an x86 image built from `Dockerfile.spdk` by
+[`scripts/spdk-barrier-live.sh`](../../scripts/spdk-barrier-live.sh): real
+writes through a raid1 whose third base fails one are held until
+`bdev_raid_confirm_membership` and then complete, with the data on both good
+bases, or fail at `barrier_hold_ms`. Not tested yet: I/O from an NVMe-oF
+initiator against a running spdk_tgt.
 
 Until 2026-10-22 these were loose files in `spdk-csi-driver/`
 (`nvmf-hostlog.patch` ... `blob-alloc-window-order.patch`), each applied by
