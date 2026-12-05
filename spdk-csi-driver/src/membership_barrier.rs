@@ -269,6 +269,20 @@ impl Outcome {
     }
 }
 
+/// Whether NodeUnstage may go on after a [`step`] for a raid whose barrier
+/// read `b`. A raid failed earlier, for a consumer the volume has left, has
+/// nothing to wait for: its held writes failed, and every later write that
+/// would be held fails too. Its step waits ("failing already") because the
+/// node agent's loop must not fail it again each tick, but an unstage that
+/// waited on it would wait for ever (the kind drill, 2026-12-05).
+pub fn unstage_may_proceed(b: &Barrier, step: &Step) -> bool {
+    match step {
+        Step::Idle | Step::Failed(_) => true,
+        Step::Waiting(_) => b.failed,
+        Step::Confirmed { .. } | Step::Error(_) => false,
+    }
+}
+
 fn pv_gone(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     matches!(e.downcast_ref::<kube::Error>(), Some(kube::Error::Api(ae)) if ae.code == 404)
 }
@@ -420,6 +434,21 @@ mod tests {
         assert_eq!(decide(&b(2, 0, true, true), &away, 0), Action::Wait("failing already"));
         // ...and a volume that came back records and confirms, which ends the failing
         assert_eq!(decide(&b(1, 1, true, true), &here, 0), Action::Record { seq: 1 });
+    }
+
+    #[test]
+    fn an_unstage_waits_only_for_a_loss_it_can_still_record() {
+        let b = |failed| Barrier::of_raid(&report(2, 0, true, failed, json!([]))).unwrap();
+        let waiting = Step::Waiting("failing already".into());
+        // The zombie's node comes back: its raid was failed, and the unstage
+        // goes on instead of waiting for a record nobody will write.
+        assert!(unstage_may_proceed(&b(true), &waiting));
+        assert!(unstage_may_proceed(&b(false), &Step::Failed("the volume is attached to node-b".into())));
+        assert!(unstage_may_proceed(&b(false), &Step::Idle));
+        // A loss still to be recorded, or a record write that failed, holds it.
+        assert!(!unstage_may_proceed(&b(false), &Step::Waiting("attached nowhere on this read".into())));
+        assert!(!unstage_may_proceed(&b(false), &Step::Error("record write refused".into())));
+        assert!(!unstage_may_proceed(&b(true), &Step::Error("record write refused".into())));
     }
 
     #[test]
