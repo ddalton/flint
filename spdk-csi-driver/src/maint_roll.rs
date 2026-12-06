@@ -808,6 +808,19 @@ pub async fn drain_leg(
         )
         .into());
     };
+    // Membership barrier (§12, the record shape): while the raid holds writes
+    // for a leg loss not yet recorded, its configured bases include the lost
+    // one (its removal waits on those writes), so the belt below could count
+    // it as a survivor, and a removal now would wait on the same writes.
+    // Refuse; the node agent confirms within a second or two and the next
+    // tick re-observes.
+    if crate::membership_barrier::holds_writes(raid) {
+        return Err(format!(
+            "{} on {} holds writes for a leg loss not yet recorded (membership barrier)",
+            target.raid_name, target.consumer
+        )
+        .into());
+    }
     let bases: Vec<&serde_json::Value> = raid
         .get("base_bdevs_list")
         .and_then(|b| b.as_array())

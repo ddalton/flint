@@ -20,13 +20,23 @@
 # Linux host with docker, kind, helm, kubectl, chainsaw, cargo-zigbuild,
 # lvm2 and passwordless sudo.
 #
+# A host with no spare disk can give it a loop device over a file
+# (`losetup -f --show <file>`); CONFIRM_WIPE is then the backing file's
+# path, and the loop device is the caller's to detach. On a host shared
+# with other work, NODE_MEMORY caps each kind node's container and
+# NODE_CPU_SHARES weights its CPU (`docker update`). Not a cpuset: spdk_tgt
+# takes SPDK's default reactor mask, CPU 0, and fails outside it.
+#
 # Env: DISK (required, e.g. /dev/nvme1n1)  CONFIRM_WIPE (required: the
-#      disk's serial, from `lsblk -dno SERIAL $DISK`)
+#      disk's serial, from `lsblk -dno SERIAL $DISK`; a loop device's
+#      backing file)
 #      CLUSTER (flint-chainsaw-spdk)  REG_PORT (5002)  TAG (git short sha)
 #      BUILD (1; 0 = both images already exist locally)  KEEP (0)
-#      SUITES ("standard clean-shutdown replica-rebuild")
+#      SUITES ("standard clean-shutdown replica-rebuild"; "barrier" runs
+#      kind-barrier-drill.sh, which needs SPDK_BASE built with series 0014)
 #      SPDK_BASE (dilipdalton/spdk-tgt:<the chart's pinned tag>)
 #      KIND_NODE_IMAGE (kindest/node:v1.34.0)  REPORT_DIR (unset)
+#      NODE_MEMORY (unset, e.g. 8g)  NODE_CPU_SHARES (unset, e.g. 205)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -49,15 +59,21 @@ export KUBECONFIG="${KUBECONFIG_PRIVATE:-$(mktemp -d)/kubeconfig}"
 step() { printf '\n▶ %s\n' "$*" >&2; }
 fail() { printf '\n✗ %s\n' "$*" >&2; exit 1; }
 
-for t in docker kind kubectl helm chainsaw wipefs $( [ "$BUILD" = 1 ] && echo cargo-zigbuild ); do
+chainsaw_suite=$(printf '%s\n' $SUITES | grep -vx barrier || true)
+for t in docker kind kubectl helm wipefs $( [ -n "$chainsaw_suite" ] && echo chainsaw ) \
+    $( [ "$BUILD" = 1 ] && echo cargo-zigbuild ); do
   command -v "$t" >/dev/null || fail "$t not found in PATH"
 done
 
 # ── The disk: refuse anything that is not an idle, explicitly named disk ──
 DISK="${DISK:?set DISK, e.g. DISK=/dev/nvme1n1}"
 [ -b "$DISK" ] || fail "$DISK is not a block device"
-[ "$(lsblk -dno TYPE "$DISK")" = disk ] || fail "$DISK is not a whole disk"
-serial=$(lsblk -dno SERIAL "$DISK" | tr -d ' ')
+disk_type=$(lsblk -dno TYPE "$DISK")
+case "$disk_type" in
+  disk) serial=$(lsblk -dno SERIAL "$DISK" | tr -d ' ') ;;
+  loop) serial=$(losetup -nO BACK-FILE "$DISK" | tr -d ' ') ;;
+  *) fail "$DISK is not a whole disk or a loop device" ;;
+esac
 [ -n "${CONFIRM_WIPE:-}" ] && [ "$CONFIRM_WIPE" = "$serial" ] ||
   fail "this WIPES $DISK (serial $serial); set CONFIRM_WIPE=$serial to proceed"
 if lsblk -nro MOUNTPOINTS "$DISK" | grep -q .; then
@@ -107,7 +123,9 @@ trap cleanup EXIT
 
 step "LVM on $DISK (serial $serial): VG $VG, one LV per node"
 sudo -n wipefs -a "$DISK" >/dev/null
-sudo -n blockdev --rereadpt "$DISK"   # drop any stale partitions the kernel still holds
+# Drop any stale partitions the kernel still holds. A loop device without
+# partition scanning has none, and refuses the ioctl.
+[ "$disk_type" = loop ] || sudo -n blockdev --rereadpt "$DISK"
 sudo -n pvcreate -ff -y "$DISK" >/dev/null
 sudo -n vgcreate "$VG" "$DISK" >/dev/null
 NODE_NAMES="${CLUSTER}-control-plane"
@@ -172,6 +190,10 @@ kind create cluster --name "$CLUSTER" --image "$KIND_NODE_IMAGE" --kubeconfig "$
   --config "$(dirname "$KUBECONFIG")/kind.yaml"
 docker network connect kind "$REG_NAME" 2>/dev/null || true
 for n in $(kind get nodes --name "$CLUSTER"); do
+  if [ -n "${NODE_MEMORY:-}${NODE_CPU_SHARES:-}" ]; then
+    docker update ${NODE_MEMORY:+--memory "$NODE_MEMORY" --memory-swap "$NODE_MEMORY"} \
+      ${NODE_CPU_SHARES:+--cpu-shares "$NODE_CPU_SHARES"} "$n" >/dev/null
+  fi
   docker exec "$n" mkdir -p "/etc/containerd/certs.d/localhost:${REG_PORT}"
   printf '[host."http://%s:5000"]\n' "$REG_NAME" |
     docker exec -i "$n" cp /dev/stdin "/etc/containerd/certs.d/localhost:${REG_PORT}/hosts.toml"
@@ -209,6 +231,11 @@ bad=$(kubectl -n flint-system get pods -o jsonpath='{range .items[*]}{range .spe
 cd "$HERE"
 rc=0
 for s in $SUITES; do
+  if [ "$s" = barrier ]; then
+    step "barrier drill (kind-barrier-drill.sh)"
+    CLUSTER="$CLUSTER" "$HERE/kind-barrier-drill.sh" || rc=1
+    continue
+  fi
   case "$s" in
     standard) dir=tests-standard ;;
     clean-shutdown) dir=tests ;;

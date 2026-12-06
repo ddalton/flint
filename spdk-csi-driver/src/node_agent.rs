@@ -130,6 +130,32 @@ struct StagedPaths {
     block_devices: Vec<std::path::PathBuf>,
 }
 
+/// The membership barrier loop's memory of one raid holding writes, keyed by
+/// the raid's uuid (a raid created again under the name starts afresh).
+struct BarrierWatch {
+    /// first seen holding, for the WritesHeld event
+    since: tokio::time::Instant,
+    warned: bool,
+    /// consecutive passes whose attachment read none
+    nowhere: u32,
+    backoff: Duration,
+    next_try: tokio::time::Instant,
+    next_log: tokio::time::Instant,
+}
+
+impl BarrierWatch {
+    fn new(now: tokio::time::Instant) -> Self {
+        BarrierWatch {
+            since: now,
+            warned: false,
+            nowhere: 0,
+            backoff: Duration::ZERO,
+            next_try: now,
+            next_log: now,
+        }
+    }
+}
+
 impl NodeAgent {
     pub fn new(
         node_name: String,
@@ -186,6 +212,13 @@ impl NodeAgent {
     /// Start the minimal node agent with HTTP API
     pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!(node_name = %self.node_name, "[NODE_AGENT] Starting minimal state node agent");
+
+        // Membership barrier (§12, the record shape): spawned first, so a raid
+        // holding writes across an agent restart has its loss recorded within
+        // a second, not after the startup sequence below (whose cross-node
+        // reconcile can take minutes).
+        let barrier_agent = Arc::new(self.clone());
+        let barrier_task = tokio::spawn(async move { barrier_agent.membership_barrier_loop().await });
 
         // Fetch node UID from Kubernetes API for replica discovery
         debug!("[NODE_AGENT] Fetching node UID from Kubernetes API");
@@ -633,7 +666,7 @@ impl NodeAgent {
         // ANY arm completing here is a PARTIAL DEATH, never a shutdown, and
         // until 2026-07-30 it was SILENT.
         //
-        // The five loops are `tokio::spawn` handles, so select! dropping them
+        // The loops are `tokio::spawn` handles, so select! dropping them
         // DETACHES (they keep running); the warp future is NOT spawned, so
         // dropping it CANCELS the HTTP server. So whichever arm wins, the
         // usual outcome is: the node agent's API on 9081 is gone while the
@@ -648,7 +681,7 @@ impl NodeAgent {
         // is a separate native sidecar, so a driver-container restart does not
         // touch the data path, and boot rehydrate is the designed recovery.
         //
-        // All seven arms are infinite (`loop { interval.tick().await; ... }`, and
+        // All eight arms are infinite (`loop { interval.tick().await; ... }`, and
         // warp::serve().run() never returns), so completion here always means a
         // genuine failure — there is no benign path that could crash-loop us.
         let died = tokio::select! {
@@ -659,6 +692,7 @@ impl NodeAgent {
             _ = loss_task       => "export loss-detector loop",
             _ = session_task    => "block-session reconcile loop",
             _ = restart_watch_task => "spdk-tgt restart watch",
+            _ = barrier_task => "membership barrier loop",
         };
 
         error!(
@@ -4939,6 +4973,131 @@ impl NodeAgent {
         .await
     }
 
+    /// The membership barrier's loop (§12, the record shape;
+    /// `crate::membership_barrier`): every second, each raid on this node
+    /// that holds writes for an unrecorded leg loss is recorded and confirmed
+    /// when the volume's attachment names this node, and failed when it names
+    /// another or none. Its own SPDK client, not `call_spdk_rpc` (which logs
+    /// every call), and a pass with nothing pending makes one SPDK call and no
+    /// Kubernetes call.
+    async fn membership_barrier_loop(&self) {
+        let socket = self.spdk_socket_path.trim_start_matches("unix://").to_string();
+        let mut spdk: Option<crate::spdk_native::SpdkNative> = None;
+        let mut watch = std::collections::HashMap::new();
+        let mut tick = interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if spdk.is_none() {
+                // spdk-tgt not up yet: the next tick asks again
+                spdk = crate::spdk_native::SpdkNative::new(Some(socket.clone())).await.ok();
+            }
+            let Some(client) = spdk.as_ref() else { continue };
+            let pass = self.membership_barrier_pass(client, &mut watch);
+            if tokio::time::timeout(Duration::from_secs(30), pass).await.is_err() {
+                warn!("[BARRIER] membership barrier pass exceeded 30s — skipped this tick");
+            }
+        }
+    }
+
+    async fn membership_barrier_pass(
+        &self,
+        spdk: &crate::spdk_native::SpdkNative,
+        watch: &mut std::collections::HashMap<String, BarrierWatch>,
+    ) {
+        use crate::membership_barrier::{self as mb, Attachment, Barrier, Step};
+        struct Socket<'a>(&'a crate::spdk_native::SpdkNative);
+        #[async_trait::async_trait]
+        impl mb::Spdk for Socket<'_> {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+                self.0
+                    .call_method_with_deadline(method, Some(params), Duration::from_secs(5))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
+
+        let socket = Socket(spdk);
+        let raids = match mb::Spdk::call(&socket, "bdev_raid_get_bdevs", json!({ "category": "all" })).await {
+            Ok(raids) => raids,
+            Err(_) => return, // spdk-tgt restarting: the next tick asks again
+        };
+        let now = tokio::time::Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        for raid in raids.as_array().map(|r| r.as_slice()).unwrap_or_default() {
+            let Some(barrier) = Barrier::of_raid(raid) else { continue };
+            if !barrier.pending && !barrier.failed {
+                continue;
+            }
+            let name = raid.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
+            let key = raid.get("uuid").and_then(|u| u.as_str()).unwrap_or(&name).to_string();
+            seen.insert(key.clone());
+            let w = watch.entry(key.clone()).or_insert_with(|| BarrierWatch::new(now));
+            if now < w.next_try {
+                continue;
+            }
+            let handle = crate::identity::parse_raid_name(&name).unwrap_or(&name).to_string();
+
+            let out = mb::step(&socket, &self.driver.kube_client, &self.node_name, raid, w.nowhere).await;
+            w.nowhere = if out.attachment == Some(Attachment::Nowhere) { w.nowhere + 1 } else { 0 };
+            match out.step {
+                Step::Idle => {}
+                Step::Confirmed { seq, newly_stale } => {
+                    info!(raid = %name, seq, stale = ?newly_stale, held = barrier.held,
+                          "[BARRIER] losses recorded, held writes released");
+                    for uuid in &newly_stale {
+                        self.emit_pv_event(&handle, "Warning", "ReplicaStale", &format!(
+                            "Replica {uuid} lost from the serving raid on {}: recorded stale before the \
+                             writes it missed were acknowledged (membership barrier seq {seq})",
+                            self.node_name
+                        )).await;
+                    }
+                    if w.warned {
+                        self.emit_pv_event(&handle, "Normal", "WritesReleased", &format!(
+                            "Held writes on {} released: the leg loss is recorded (membership barrier \
+                             seq {seq})",
+                            self.node_name
+                        )).await;
+                    }
+                    seen.remove(&key); // done with: the watch forgets it
+                    continue;
+                }
+                Step::Failed(why) => {
+                    warn!(raid = %name, reason = %why, "[BARRIER] held writes failed");
+                    self.emit_pv_event(&handle, "Warning", "WritesFailed", &format!(
+                        "Held writes of raid {name} on {} failed: {why}; this node no longer serves the \
+                         volume",
+                        self.node_name
+                    )).await;
+                    // failing stays in force; look again only now and then
+                    w.next_try = now + Duration::from_secs(30);
+                    continue;
+                }
+                Step::Waiting(why) => {
+                    debug!(raid = %name, reason = %why, "[BARRIER] writes held");
+                    w.backoff = Duration::ZERO;
+                }
+                Step::Error(why) => {
+                    w.backoff = (w.backoff * 2).clamp(Duration::from_secs(1), Duration::from_secs(5));
+                    w.next_try = now + w.backoff;
+                    if now >= w.next_log {
+                        warn!(raid = %name, reason = %why, "[BARRIER] losses not recorded yet; writes stay held");
+                        w.next_log = now + Duration::from_secs(60);
+                    }
+                }
+            }
+            if barrier.pending && !w.warned && now.duration_since(w.since) >= Duration::from_secs(5) {
+                w.warned = true;
+                self.emit_pv_event(&handle, "Warning", "WritesHeld", &format!(
+                    "Writes on {} are held: raid {name} lost a leg and the loss is not recorded yet. \
+                     They are released once the volume's sync record marks the leg stale.",
+                    self.node_name
+                )).await;
+            }
+        }
+        watch.retain(|k, _| seen.contains(k));
+    }
+
     /// §10-14 orphan sweep — reap flint lvols/exports whose PV is gone.
     /// See `crate::orphan_sweep` for the safety model (strict parsers,
     /// PV-absence authority, ordered candidacy, strike confirmation).
@@ -6849,7 +7008,7 @@ mod monitor_gate_tests {
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
-    const ME: &str = "node-a";
+    pub(super) const ME: &str = "node-a";
 
     /// SPDK answering every call with `raids` (the monitor's one call is
     /// bdev_raid_get_bdevs).
@@ -6876,7 +7035,7 @@ mod monitor_gate_tests {
         sock.to_string_lossy().into_owned()
     }
 
-    fn status(code: u16) -> Value {
+    pub(super) fn status(code: u16) -> Value {
         json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
                "message": "fake", "reason": "fake", "code": code})
     }
@@ -6887,12 +7046,38 @@ mod monitor_gate_tests {
         pvs: Vec<Value>,
         vas: Option<Vec<Value>>,
     ) -> (kube::Client, Arc<Mutex<Vec<Value>>>) {
+        let (client, api) = fake_api_with(pvs, vas, 200);
+        (client, api.writes)
+    }
+
+    /// What [`fake_api_with`] saw: the PV PATCH bodies it took, the events
+    /// posted, and how many requests came at all.
+    #[derive(Clone)]
+    pub(super) struct ApiLog {
+        pub writes: Arc<Mutex<Vec<Value>>>,
+        pub events: Arc<Mutex<Vec<Value>>>,
+        pub requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// [`fake_api`], answering a PV PATCH with `patch_code` (a failed write
+    /// is not logged).
+    pub(super) fn fake_api_with(
+        pvs: Vec<Value>,
+        vas: Option<Vec<Value>>,
+        patch_code: u16,
+    ) -> (kube::Client, ApiLog) {
         use http_body_util::BodyExt;
-        let writes = Arc::new(Mutex::new(Vec::new()));
-        let log = writes.clone();
+        let api = ApiLog {
+            writes: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let seen = api.clone();
         let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
-            let (pvs, vas, log) = (pvs.clone(), vas.clone(), log.clone());
+            let (pvs, vas, seen) = (pvs.clone(), vas.clone(), seen.clone());
             async move {
+                seen.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let log = seen.writes;
                 let (method, path) = (req.method().to_string(), req.uri().path().to_string());
                 let body = req.into_body().collect().await.unwrap().to_bytes();
                 let pv = path
@@ -6908,12 +7093,15 @@ mod monitor_gate_tests {
                         None => (500, status(500)),
                     },
                     ("GET", _, Some(pv)) => (200, pv),
+                    ("PATCH", _, Some(_)) if patch_code != 200 => (patch_code, status(patch_code)),
                     ("PATCH", _, Some(pv)) => {
                         log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
                         (200, pv)
                     }
                     ("POST", p, _) if p.ends_with("/events") => {
-                        (201, serde_json::from_slice(&body).unwrap())
+                        let event: Value = serde_json::from_slice(&body).unwrap();
+                        seen.events.lock().unwrap().push(event.clone());
+                        (201, event)
                     }
                     _ => (404, status(404)),
                 };
@@ -6926,7 +7114,7 @@ mod monitor_gate_tests {
                 )
             }
         });
-        (kube::Client::new(svc, "default"), writes)
+        (kube::Client::new(svc, "default"), api)
     }
 
     fn replica(node: &str, uuid: &str) -> Value {
@@ -6937,7 +7125,7 @@ mod monitor_gate_tests {
 
     /// A three-replica user PV with no sync record yet: every leg seeds
     /// in_sync.
-    fn pv(name: &str) -> Value {
+    pub(super) fn pv(name: &str) -> Value {
         let replicas =
             json!([replica("node-a", "u-a"), replica("node-b", "u-b"), replica("node-c", "u-c")]);
         json!({"apiVersion": "v1", "kind": "PersistentVolume",
@@ -6959,7 +7147,7 @@ mod monitor_gate_tests {
                     {"name": null, "uuid": null, "is_configured": false}]}])
     }
 
-    fn va(pv: &str, node: &str, attached: bool) -> Value {
+    pub(super) fn va(pv: &str, node: &str, attached: bool) -> Value {
         json!({"apiVersion": "storage.k8s.io/v1", "kind": "VolumeAttachment",
                "metadata": {"name": format!("csi-{pv}-{node}")},
                "spec": {"attacher": "disk.csi.chert.us", "nodeName": node,
@@ -6987,12 +7175,12 @@ mod monitor_gate_tests {
     }
 
     /// The sync record a PV write carries, if it is a record write.
-    fn record_of(write: &Value) -> Option<VolumeSyncRecord> {
+    pub(super) fn record_of(write: &Value) -> Option<VolumeSyncRecord> {
         let s = write["metadata"]["annotations"][SYNC_STATE_ANNOTATION].as_str()?;
         Some(VolumeSyncRecord::from_annotation(s).unwrap())
     }
 
-    fn state(rec: &VolumeSyncRecord, uuid: &str) -> SyncState {
+    pub(super) fn state(rec: &VolumeSyncRecord, uuid: &str) -> SyncState {
         rec.get(uuid).unwrap().sync_state
     }
 
@@ -7051,6 +7239,222 @@ mod monitor_gate_tests {
         // it writes is the user PV's.
         let server_here = vec![va("pvc-1", "node-b", true), va(&backing, ME, true)];
         let writes = tick(raid(&handle), vec![pv("pvc-1")], Some(server_here)).await;
+        let rec = writes.iter().find_map(record_of).expect("a sync record write");
+        assert_eq!(state(&rec, "u-b"), SyncState::Stale);
+    }
+}
+
+#[cfg(test)]
+mod barrier_step_tests {
+    // The membership barrier's step (§12, the record shape) end to end: a fake
+    // API server holds the PV, the attachments and every write; a fake SPDK
+    // records the confirm and the fail. The step records before it confirms,
+    // confirms only the consumer's raid, and fails a raid the volume left.
+    use super::monitor_gate_tests::{fake_api_with, pv, record_of, state, va, ApiLog, ME};
+    use crate::membership_barrier::{self as mb, Attachment, Step};
+    use crate::replica_sync::SyncState;
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    /// SPDK as the step sees it: every call logged, with how many record
+    /// writes the API had taken when it came.
+    struct FakeSpdk {
+        calls: Mutex<Vec<(String, Value, usize)>>,
+        writes: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl mb::Spdk for FakeSpdk {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+            let written = self.writes.lock().unwrap().len();
+            self.calls.lock().unwrap().push((method.to_string(), params, written));
+            Ok(json!(true))
+        }
+    }
+
+    fn remote(index: usize) -> String {
+        crate::replica_sync::expected_remote_base_bdev(&crate::identity::StorageId::of_handle("pvc-1"), index)
+    }
+
+    /// pvc-1's raid on node-a holding writes for the loss of slot 1 (u-b),
+    /// whose removal waits on them: it still reads configured.
+    fn held_raid(handle: &str, settled: bool) -> Value {
+        json!({"name": format!("raid_{handle}"), "uuid": "r-1", "state": "online", "num_base_bdevs": 3,
+               "base_bdevs_list": [
+                   {"name": "u-a", "uuid": "u-a", "is_configured": true},
+                   {"name": remote(1), "uuid": "u-b", "is_configured": true},
+                   {"name": remote(2), "uuid": "u-c", "is_configured": true}],
+               "membership_barrier": {"hold_ms": 0, "seq": 1, "confirmed_seq": 0, "pending": true,
+                   "held": 2, "expired": 0, "failed": false, "settled": settled,
+                   "lost": [{"slot": 1, "name": remote(1), "uuid": "u-b", "seq": 1, "confirmed": false}]}})
+    }
+
+    async fn run(raid: Value, pvs: Vec<Value>, vas: Option<Vec<Value>>, patch: u16, nowhere: u32)
+        -> (mb::Outcome, Vec<(String, Value, usize)>, ApiLog)
+    {
+        let (client, api) = fake_api_with(pvs, vas, patch);
+        let spdk = FakeSpdk { calls: Mutex::new(Vec::new()), writes: api.writes.clone() };
+        let out = mb::step(&spdk, &client, ME, &raid, nowhere).await;
+        let calls = spdk.calls.lock().unwrap().clone();
+        (out, calls, api)
+    }
+
+    #[tokio::test]
+    async fn the_consumer_records_the_loss_then_confirms_it() {
+        let (out, calls, api) =
+            run(held_raid("pvc-1", true), vec![pv("pvc-1")], Some(vec![va("pvc-1", ME, true)]), 200, 0).await;
+        assert_eq!(out.step, Step::Confirmed { seq: 1, newly_stale: vec!["u-b".into()] });
+        assert_eq!(out.attachment, Some(Attachment::Here));
+        let writes = api.writes.lock().unwrap().clone();
+        let rec = writes.iter().find_map(record_of).expect("a sync record write");
+        assert_eq!(state(&rec, "u-a"), SyncState::InSync);
+        assert_eq!(state(&rec, "u-b"), SyncState::Stale);
+        assert_eq!(state(&rec, "u-c"), SyncState::InSync);
+        // one confirm, of this raid's uuid and the seq read, after the write
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, mb::CONFIRM);
+        assert_eq!(calls[0].1, json!({"name": "raid_pvc-1", "uuid": "r-1", "seq": 1}));
+        assert_eq!(calls[0].2, 1, "the confirm came before the record write");
+    }
+
+    #[tokio::test]
+    async fn a_failed_record_write_confirms_nothing() {
+        let (out, calls, _) =
+            run(held_raid("pvc-1", true), vec![pv("pvc-1")], Some(vec![va("pvc-1", ME, true)]), 500, 0).await;
+        assert!(matches!(out.step, Step::Error(_)), "{:?}", out.step);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_attachment_lookup_holds() {
+        // Unlike the monitor, the barrier draws nothing from a failed lookup.
+        let (out, calls, api) = run(held_raid("pvc-1", true), vec![pv("pvc-1")], None, 200, 0).await;
+        assert!(matches!(out.step, Step::Waiting(_)), "{:?}", out.step);
+        assert!(calls.is_empty() && api.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_raid_the_volume_left_fails_its_held_writes() {
+        let (out, calls, api) =
+            run(held_raid("pvc-1", true), vec![pv("pvc-1")], Some(vec![va("pvc-1", "node-b", true)]), 200, 0)
+                .await;
+        assert_eq!(out.step, Step::Failed("the volume is attached to node-b".into()));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, mb::FAIL);
+        assert_eq!(calls[0].1, json!({"name": "raid_pvc-1", "uuid": "r-1"}));
+        assert!(api.writes.lock().unwrap().is_empty(), "a zombie never writes the record");
+    }
+
+    #[tokio::test]
+    async fn attached_nowhere_fails_on_the_second_read() {
+        let detached = Some(vec![va("pvc-1", ME, false)]);
+        let (out, calls, _) = run(held_raid("pvc-1", true), vec![pv("pvc-1")], detached.clone(), 200, 0).await;
+        assert!(matches!(out.step, Step::Waiting(_)), "{:?}", out.step);
+        assert_eq!(out.attachment, Some(Attachment::Nowhere));
+        assert!(calls.is_empty());
+        let (out, calls, _) = run(held_raid("pvc-1", true), vec![pv("pvc-1")], detached, 200, 1).await;
+        assert_eq!(out.step, Step::Failed("the volume is attached nowhere".into()));
+        assert_eq!(calls[0].0, mb::FAIL);
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_report_and_an_idle_raid_touch_nothing() {
+        let (out, calls, api) =
+            run(held_raid("pvc-1", false), vec![pv("pvc-1")], Some(vec![va("pvc-1", ME, true)]), 200, 0).await;
+        assert!(matches!(out.step, Step::Waiting(_)), "{:?}", out.step);
+        assert!(calls.is_empty());
+        assert_eq!(api.requests.load(Ordering::SeqCst), 0, "no Kubernetes call");
+
+        let mut idle = held_raid("pvc-1", true);
+        idle["membership_barrier"]["confirmed_seq"] = json!(1);
+        idle["membership_barrier"]["pending"] = json!(false);
+        let (out, calls, api) = run(idle, vec![pv("pvc-1")], Some(vec![va("pvc-1", ME, true)]), 200, 0).await;
+        assert_eq!(out.step, Step::Idle);
+        assert!(calls.is_empty());
+        assert_eq!(api.requests.load(Ordering::SeqCst), 0, "no Kubernetes call");
+    }
+
+    #[tokio::test]
+    async fn a_volume_whose_pv_is_gone_fails_its_held_writes() {
+        let (out, calls, _) = run(held_raid("pvc-1", true), vec![], Some(vec![va("pvc-1", ME, true)]), 200, 0).await;
+        assert!(matches!(out.step, Step::Failed(_)), "{:?}", out.step);
+        assert_eq!(calls[0].0, mb::FAIL);
+    }
+
+    #[tokio::test]
+    async fn a_raid_the_record_cannot_explain_is_not_confirmed() {
+        let mut raid = held_raid("pvc-1", true);
+        raid["base_bdevs_list"][2] = json!({"name": "stranger", "uuid": "u-x", "is_configured": true});
+        let (out, calls, _) = run(raid, vec![pv("pvc-1")], Some(vec![va("pvc-1", ME, true)]), 200, 0).await;
+        assert!(matches!(&out.step, Step::Error(e) if e.contains("stranger")), "{:?}", out.step);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    /// SPDK on a socket: `bdev_raid_get_bdevs` answers `raids`, anything
+    /// else true; every request is logged.
+    fn dispatching_spdk(dir: &std::path::Path, raids: Value) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = dir.join("spdk.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (raids, seen) = (raids.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut line = String::new();
+                    if BufReader::new(r).read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return; // the client's connect probe
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    seen.lock().unwrap().push(req.clone());
+                    let result =
+                        if req["method"] == "bdev_raid_get_bdevs" { raids } else { json!(true) };
+                    let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                    let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                });
+            }
+        });
+        (sock.to_string_lossy().into_owned(), log)
+    }
+
+    #[tokio::test]
+    async fn the_node_agents_pass_confirms_over_its_socket_and_reports_the_stale_leg() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, rpcs) = dispatching_spdk(dir.path(), json!([held_raid("pvc-1", true)]));
+        let (client, api) = fake_api_with(vec![pv("pvc-1")], Some(vec![va("pvc-1", ME, true)]), 200);
+        let driver =
+            crate::driver::SpdkCsiDriver::new(client, "default".into(), ME.into(), String::new(), "tcp".into(), 4420);
+        let agent = super::NodeAgent::new(ME.into(), sock.clone(), Arc::new(driver));
+        let spdk = crate::spdk_native::SpdkNative::new(Some(sock)).await.unwrap();
+        let mut watch = std::collections::HashMap::new();
+        agent.membership_barrier_pass(&spdk, &mut watch).await;
+
+        let rpcs = rpcs.lock().unwrap().clone();
+        let methods: Vec<&str> = rpcs.iter().map(|r| r["method"].as_str().unwrap()).collect();
+        assert_eq!(methods, vec!["bdev_raid_get_bdevs", mb::CONFIRM], "{rpcs:?}");
+        assert_eq!(rpcs[1]["params"], json!({"name": "raid_pvc-1", "uuid": "r-1", "seq": 1}));
+        let events = api.events.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|e| e["reason"] == "ReplicaStale"
+                && e["message"].as_str().unwrap_or("").contains("u-b")),
+            "{events:?}"
+        );
+        assert!(watch.is_empty(), "a confirmed raid leaves the watch");
+    }
+
+    #[tokio::test]
+    async fn an_rwx_backing_raid_follows_the_nfs_servers_attachment() {
+        // The backing raid is the NFS server's; its record is the user PV's.
+        let handle = crate::identity::backing_handle("pvc-1");
+        let backing = crate::identity::backing_pv_name("pvc-1");
+        let vas = Some(vec![va("pvc-1", "node-b", true), va(&backing, ME, true)]);
+        let (out, calls, api) = run(held_raid(&handle, true), vec![pv("pvc-1")], vas, 200, 0).await;
+        assert_eq!(out.step, Step::Confirmed { seq: 1, newly_stale: vec!["u-b".into()] });
+        assert_eq!(calls[0].1["name"], format!("raid_{handle}"));
+        let writes = api.writes.lock().unwrap().clone();
         let rec = writes.iter().find_map(record_of).expect("a sync record write");
         assert_eq!(state(&rec, "u-b"), SyncState::Stale);
     }

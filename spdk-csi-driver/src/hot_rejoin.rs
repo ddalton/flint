@@ -454,6 +454,16 @@ pub async fn hot_rejoin_volume(
     }) else {
         return Ok(HotRejoinOutcome::NotEligible("raid not online on consumer"));
     };
+    // Membership barrier (§12, the record shape): a raid holding writes for
+    // a leg loss not yet recorded is the node agent's for that second. W1's
+    // quiesce would wait on the held writes, and the add would be refused
+    // for the lost slot until the confirm; the next tick finds it settled.
+    if crate::membership_barrier::holds_writes(raid) {
+        return Ok(HotRejoinOutcome::NotEligible(
+            "the raid holds writes for a leg loss not yet recorded (membership barrier)",
+        ));
+    }
+    let raid = &crate::membership_barrier::healthy_view(raid);
 
     // HotFix "win" (formal/FlintCatchupN.tla): the window's source is a
     // CONFIGURED base of the live raid, not pick_source's record answer. A
@@ -2684,6 +2694,8 @@ async fn source_still_configured(rpc: &dyn CatchupRpc, topo: &Topology<'_>) -> R
         .iter()
         .find(|r| r.get("name").and_then(|n| n.as_str()) == Some(topo.raid_name.as_str()))
         .is_some_and(|raid| {
+            // a base whose loss is unconfirmed is no source (membership barrier)
+            let raid = &crate::membership_barrier::healthy_view(raid);
             replica_sync::raid_holds_replica(raid, topo.volume_id, topo.src_idx, topo.src_rec)
         });
     if held {
@@ -5119,6 +5131,30 @@ mod tests {
         assert!(rpc.has_bdev("node-b", &format!("lvs_node-b/vol_{}_replica_1_hr", VOL)));
         let rec = store.record.lock().unwrap();
         assert!(rec.replicas.iter().all(|r| r.hot_rejoin.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_raid_holding_writes_for_an_unrecorded_loss_waits_for_the_confirm() {
+        // Membership barrier: the node agent records and confirms first; a
+        // window now would quiesce on the held writes.
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        for raid in rpc.world.lock().unwrap().raids.get_mut("consumer").unwrap().iter_mut() {
+            raid["membership_barrier"] = json!({"hold_ms": 0, "seq": 1, "confirmed_seq": 0,
+                "pending": true, "held": 1, "expired": 0, "failed": false, "settled": true,
+                "lost": [{"slot": 0, "name": "x", "uuid": "x", "seq": 1, "confirmed": false}]});
+        }
+        let store = FakeStore::new(stale_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        match out {
+            HotRejoinOutcome::NotEligible(why) => assert!(why.contains("membership barrier"), "{}", why),
+            other => panic!("expected NotEligible, got {:?}", other),
+        }
+        assert!(!rpc.methods_in_order().contains(&"bdev_raid_quiesce".to_string()));
+        assert!(store.record.lock().unwrap().replicas.iter().all(|r| r.hot_rejoin.is_none()));
     }
 
     // -- 7b-4 inline fenced-final-delta tests ---------------------------------

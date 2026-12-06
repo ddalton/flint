@@ -1,0 +1,1684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dilip Dalton <ddalton@cloudera.com>
+Date: Sat, 5 Dec 2026 11:13:06 -0800
+Subject: [PATCH] bdev/raid: membership barrier: hold raid1 writes that miss a
+ lost base until the loss is confirmed
+
+For Flint's catch-up design (spdk-csi-driver/docs/incremental-replica-rebuild.md, rev 7's
+record-before-ack, "the record shape"): raid1 acknowledges a write once every base has
+answered and one has succeeded, and fails a base that refused it afterwards, on the app
+thread. A write that missed a base is acknowledged before anything outside the raid knows
+the base is gone, so a consumer that crashes or moves at that moment leaves legs that missed
+acknowledged writes recorded as in sync.
+
+bdev_raid_create takes membership_barrier (raid1 only) and barrier_hold_ms. With the
+barrier, losing a base from the online raid (a write it failed, a submission it refused, or
+its removal through the fail path, the hot-remove event or bdev_raid_remove_base_bdev)
+counts a loss before that write, or any later one, can complete. A write that missed a base
+(those, or a missing slot) and completes successfully while a loss is unconfirmed is held on
+its channel, in raid_bdev_io_complete's final branch after the split block.
+
+bdev_raid_get_bdevs reports membership_barrier {hold_ms, seq, confirmed_seq, pending, held,
+expired, lost: [{slot, name, uuid, seq, confirmed}], failed, settled}. Every note of a loss is
+bracketed by two counters the report reads on either side, so a settled report names every
+loss its seq counts. The caller records the losses above confirmed_seq and calls
+bdev_raid_confirm_membership(name, seq, uuid), which releases the writes held at or below seq
+with their own status, and answers once every channel has; a uuid that is not the raid's (one
+deleted and created again under the name since the read) is refused with -ESTALE.
+bdev_raid_fail_membership(name, uuid) is for a caller that will not record the losses (Flint:
+the volume has left this consumer): the held writes fail, and so does every later write that
+would be held, until a confirm. A held write fails after barrier_hold_ms when that is set, and
+every held write fails when the raid goes offline, before the unregister, whose users wait for
+outstanding I/O. A slot whose loss is not confirmed refuses a new base with -EAGAIN, not -EBUSY,
+which callers retry at once. A base write that fails from a bdev the raid cannot place fails the
+write, since no loss could name it. With the barrier, a base that refuses a write's
+submission is failed alone and the write goes on to the other bases; stock raid1 counts that
+slot and every later one as failed parts, so those bases never see a write that may still be
+acknowledged.
+
+Reads, writes that reached every base, rebuild I/O and raid bdevs without the barrier are
+unchanged. The barrier is not kept in a superblock: a raid assembled from one has none.
+
+Since v26.09 every RPC decoder is generated from schema/schema.yaml (scripts/genrpc.py), so
+the new parameters and methods are declared there and documented in doc/jsonrpc.md.jinja2.
+
+Flint-only.
+---
+ doc/jsonrpc.md.jinja2                         |  56 +++
+ module/bdev/raid/bdev_raid.c                  | 453 +++++++++++++++++-
+ module/bdev/raid/bdev_raid.h                  |  67 ++-
+ module/bdev/raid/bdev_raid_rpc.c              | 149 +++++-
+ module/bdev/raid/raid1.c                      |  41 ++
+ python/spdk/cli/bdev.py                       |  25 +-
+ schema/schema.yaml                            |  51 ++
+ .../lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c  | 264 ++++++++++
+ test/unit/lib/bdev/raid/raid1.c/raid1_ut.c    | 121 +++++
+ 9 files changed, 1223 insertions(+), 4 deletions(-)
+
+diff --git a/doc/jsonrpc.md.jinja2 b/doc/jsonrpc.md.jinja2
+index 80cd27433..2270af603 100644
+--- a/doc/jsonrpc.md.jinja2
++++ b/doc/jsonrpc.md.jinja2
+@@ -8529,6 +8529,62 @@ Example response:
+ }
+ ~~~
+ 
++### bdev_raid_confirm_membership {#rpc_bdev_raid_confirm_membership}
++
++{{ bdev_raid_confirm_membership_description }}
++
++#### Parameters
++
++{{ bdev_raid_confirm_membership_params }}
++
++#### Response
++
++{{ bdev_raid_confirm_membership_response }}
++
++#### Example
++
++Example request:
++
++{{ example_request("bdev_raid_confirm_membership", "Raid1", "3") }}
++
++Example response:
++
++~~~json
++{
++  "jsonrpc": "2.0",
++  "id": 1,
++  "result": true
++}
++~~~
++
++### bdev_raid_fail_membership {#rpc_bdev_raid_fail_membership}
++
++{{ bdev_raid_fail_membership_description }}
++
++#### Parameters
++
++{{ bdev_raid_fail_membership_params }}
++
++#### Response
++
++{{ bdev_raid_fail_membership_response }}
++
++#### Example
++
++Example request:
++
++{{ example_request("bdev_raid_fail_membership", "Raid1") }}
++
++Example response:
++
++~~~json
++{
++  "jsonrpc": "2.0",
++  "id": 1,
++  "result": true
++}
++~~~
++
+ ### bdev_raid_remove_base_bdev {#rpc_bdev_raid_remove_base_bdev}
+ 
+ {{ bdev_raid_remove_base_bdev_description }}
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index a2d322778..dbe40fae3 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -45,6 +45,14 @@ struct raid_bdev_io_channel {
+ 		struct spdk_io_channel *target_ch;
+ 		struct raid_bdev_io_channel *ch_processed;
+ 	} process;
++
++	/*
++	 * Membership barrier: the completions held on this channel, oldest first, and the
++	 * poller that fails them at hold_ms. Only the registered channel holds: a completion
++	 * on the processed channel is queued on the channel of its bdev_io.
++	 */
++	TAILQ_HEAD(, raid_bdev_io)	barrier_held;
++	struct spdk_poller		*barrier_poller;
+ };
+ 
+ enum raid_bdev_process_state {
+@@ -170,6 +178,306 @@ raid_bdev_channel_get_base_info(struct raid_bdev_io_channel *raid_ch, struct spd
+ 	return NULL;
+ }
+ 
++/*
++ * Membership barrier (raid1 created with membership_barrier).
++ *
++ * Stock raid1 acknowledges a write once every base has answered and one has succeeded, and
++ * fails a base that refused it afterwards, on the app thread: a write that missed a base is
++ * acknowledged before anything outside the raid knows the base is gone. With the barrier,
++ * losing a base from the online raid (a failed write, a base not submitted to, its removal)
++ * counts a loss in fail_seq before that write, or any later one, can complete; and a write
++ * that missed a base (those, or a missing slot) and completes successfully while a loss is
++ * unconfirmed has its completion held on its channel instead. bdev_raid_get_bdevs reports
++ * the losses; the caller records them (Flint: the volume's sync record) and confirms the
++ * sequence it recorded through (bdev_raid_confirm_membership), and the held completions at
++ * or below that sequence are released as they were. A held completion fails after hold_ms
++ * when that is set, and all of them fail when the raid goes offline or when the caller says
++ * it will not record the losses (bdev_raid_fail_membership: the volume has left this
++ * consumer). Reads, writes that reached every base, and raid bdevs without the barrier are
++ * unaffected.
++ */
++#define RAID_BDEV_BARRIER_POLL_US	10000
++
++struct raid_bdev_barrier_ctx {
++	struct raid_bdev	*raid_bdev;
++	bool			fail_all;
++	raid_bdev_action_cb	cb_fn;
++	void			*cb_ctx;
++};
++
++/*
++ * Count the loss of base_info (any thread), once per slot: the slot keeps the sequence the
++ * loss took. The note is bracketed by notes_started and notes_done, so a report that reads
++ * notes_done, then fail_seq and the slots, then notes_started, and finds them equal, saw
++ * every loss fail_seq counts in its slot: no note was under way while it read
++ * (raid_bdev_write_info_json's settled). A write whose failed base the raid cannot identify
++ * is failed instead (raid_io->barrier.unknown), so base_info is never NULL here.
++ */
++void
++raid_bdev_barrier_note_loss(struct raid_bdev *raid_bdev, struct raid_base_bdev_info *base_info)
++{
++	uint64_t zero = 0, seq;
++
++	if (!raid_bdev->barrier.enabled) {
++		return;
++	}
++
++	assert(base_info != NULL);
++	__atomic_add_fetch(&raid_bdev->barrier.notes_started, 1, __ATOMIC_SEQ_CST);
++
++	/* noted already: whoever marked the slot counted the loss before marking it */
++	if (__atomic_load_n(&base_info->barrier_seq, __ATOMIC_SEQ_CST) == 0) {
++		seq = __atomic_add_fetch(&raid_bdev->barrier.fail_seq, 1, __ATOMIC_SEQ_CST);
++		/* a racing noter may win the slot: its count, made first, is the slot's */
++		__atomic_compare_exchange_n(&base_info->barrier_seq, &zero, seq, false,
++					    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++	}
++
++	__atomic_add_fetch(&raid_bdev->barrier.notes_done, 1, __ATOMIC_SEQ_CST);
++}
++
++/* Keep a lost base's name and uuid past the slot's teardown (app thread) */
++static void
++raid_bdev_barrier_note_identity(struct raid_base_bdev_info *base_info)
++{
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++
++	if (__atomic_load_n(&base_info->barrier_seq, __ATOMIC_SEQ_CST) == 0 ||
++	    base_info->barrier_name != NULL || base_info->name == NULL) {
++		return;
++	}
++
++	/* on ENOMEM the report shows the uuid alone */
++	base_info->barrier_name = strdup(base_info->name);
++	spdk_uuid_copy(&base_info->barrier_uuid, &base_info->uuid);
++}
++
++/*
++ * A new base may take a slot whose loss is confirmed; its record is cleared (app thread).
++ * -EAGAIN, not -EBUSY, while it is not: callers retry -EBUSY at once (a quiesce in flight),
++ * and this waits for the caller's own record.
++ */
++static int
++raid_bdev_barrier_take_slot(struct raid_bdev *raid_bdev, struct raid_base_bdev_info *base_info)
++{
++	uint64_t seq = __atomic_load_n(&base_info->barrier_seq, __ATOMIC_SEQ_CST);
++
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++
++	if (seq == 0) {
++		return 0;
++	}
++
++	if (seq > __atomic_load_n(&raid_bdev->barrier.confirmed_seq, __ATOMIC_SEQ_CST)) {
++		return -EAGAIN;
++	}
++
++	__atomic_store_n(&base_info->barrier_seq, 0, __ATOMIC_SEQ_CST);
++	free(base_info->barrier_name);
++	base_info->barrier_name = NULL;
++	spdk_uuid_set_null(&base_info->barrier_uuid);
++
++	return 0;
++}
++
++/*
++ * Complete the held completions that may go (channel thread): confirmed ones with their own
++ * status, ones past hold_ms failed, or, fail_all, every one failed. Oldest first: the
++ * sequence and the deadline both grow along the queue. Returns how many completed.
++ */
++static int
++raid_bdev_barrier_drain(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch,
++			bool fail_all)
++{
++	uint64_t confirmed = __atomic_load_n(&raid_bdev->barrier.confirmed_seq, __ATOMIC_SEQ_CST);
++	uint64_t now = spdk_get_ticks();
++	struct raid_bdev_io *raid_io;
++	enum spdk_bdev_io_status status;
++	int count = 0;
++
++	while ((raid_io = TAILQ_FIRST(&raid_ch->barrier_held)) != NULL) {
++		if (fail_all) {
++			status = SPDK_BDEV_IO_STATUS_FAILED;
++		} else if (raid_io->barrier.seq <= confirmed) {
++			status = raid_io->barrier.status;
++		} else if (raid_io->barrier.deadline <= now) {
++			status = SPDK_BDEV_IO_STATUS_FAILED;
++			__atomic_add_fetch(&raid_bdev->barrier.expired, 1, __ATOMIC_RELAXED);
++		} else {
++			break;
++		}
++
++		TAILQ_REMOVE(&raid_ch->barrier_held, raid_io, barrier.link);
++		__atomic_sub_fetch(&raid_bdev->barrier.held, 1, __ATOMIC_RELAXED);
++		spdk_bdev_io_complete(spdk_bdev_io_from_ctx(raid_io), status);
++		count++;
++	}
++
++	if (TAILQ_EMPTY(&raid_ch->barrier_held) && raid_ch->barrier_poller != NULL) {
++		spdk_poller_unregister(&raid_ch->barrier_poller);
++	}
++
++	return count;
++}
++
++static int
++raid_bdev_barrier_poll(void *arg)
++{
++	struct raid_bdev_io_channel *raid_ch = arg;
++	struct raid_bdev *raid_bdev = spdk_io_channel_get_io_device(spdk_io_channel_from_ctx(raid_ch));
++
++	return raid_bdev_barrier_drain(raid_bdev, raid_ch, false) > 0 ?
++	       SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
++}
++
++/*
++ * A write that missed a base completes successfully: hold it while a loss is unconfirmed.
++ * Returns true when held. For a raid gone offline, or one whose caller has said it will not
++ * record the losses (bdev_raid_fail_membership), *status turns FAILED instead.
++ */
++static bool
++raid_bdev_barrier_hold(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status *status)
++{
++	struct raid_bdev *raid_bdev = raid_io->raid_bdev;
++	struct raid_bdev_io_channel *raid_ch;
++	uint64_t seq;
++
++	seq = __atomic_load_n(&raid_bdev->barrier.fail_seq, __ATOMIC_SEQ_CST);
++	if (seq == __atomic_load_n(&raid_bdev->barrier.confirmed_seq, __ATOMIC_SEQ_CST)) {
++		return false;
++	}
++
++	if (__atomic_load_n(&raid_bdev->barrier.offline, __ATOMIC_SEQ_CST) ||
++	    __atomic_load_n(&raid_bdev->barrier.failing, __ATOMIC_SEQ_CST)) {
++		*status = SPDK_BDEV_IO_STATUS_FAILED;
++		return false;
++	}
++
++	/* the bdev_io's own channel: a split's second part runs on the processed channel */
++	raid_ch = spdk_io_channel_get_ctx(spdk_bdev_io_get_io_channel(spdk_bdev_io_from_ctx(raid_io)));
++
++	raid_io->barrier.status = *status;
++	raid_io->barrier.seq = seq;
++	raid_io->barrier.deadline = raid_bdev->barrier.hold_ms == 0 ? UINT64_MAX :
++				    spdk_get_ticks() + (uint64_t)raid_bdev->barrier.hold_ms * spdk_get_ticks_hz() / 1000;
++	TAILQ_INSERT_TAIL(&raid_ch->barrier_held, raid_io, barrier.link);
++	__atomic_add_fetch(&raid_bdev->barrier.held, 1, __ATOMIC_RELAXED);
++
++	if (raid_bdev->barrier.hold_ms != 0 && raid_ch->barrier_poller == NULL) {
++		/* on failure the next hold retries; until then the hold lasts to the confirm */
++		raid_ch->barrier_poller = SPDK_POLLER_REGISTER(raid_bdev_barrier_poll, raid_ch,
++					  RAID_BDEV_BARRIER_POLL_US);
++	}
++
++	return true;
++}
++
++static void
++raid_bdev_barrier_drain_channel(struct spdk_io_channel_iter *i)
++{
++	struct raid_bdev_barrier_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
++	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
++
++	raid_bdev_barrier_drain(ctx->raid_bdev, spdk_io_channel_get_ctx(ch), ctx->fail_all);
++
++	spdk_for_each_channel_continue(i, 0);
++}
++
++static void
++raid_bdev_barrier_drain_done(struct spdk_io_channel_iter *i, int status)
++{
++	struct raid_bdev_barrier_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
++
++	if (ctx->cb_fn != NULL) {
++		ctx->cb_fn(ctx->cb_ctx, status);
++	}
++	free(ctx);
++}
++
++/* Drain every channel of the online raid (app thread); cb_fn once all have */
++static int
++raid_bdev_barrier_drain_all(struct raid_bdev *raid_bdev, bool fail_all, raid_bdev_action_cb cb_fn,
++			    void *cb_ctx)
++{
++	struct raid_bdev_barrier_ctx *ctx;
++
++	ctx = calloc(1, sizeof(*ctx));
++	if (ctx == NULL) {
++		return -ENOMEM;
++	}
++
++	ctx->raid_bdev = raid_bdev;
++	ctx->fail_all = fail_all;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_ctx = cb_ctx;
++	spdk_for_each_channel(raid_bdev, raid_bdev_barrier_drain_channel, ctx,
++			      raid_bdev_barrier_drain_done);
++
++	return 0;
++}
++
++/*
++ * The caller has recorded every loss through seq (app thread): release the completions held
++ * at or below it. cb_fn runs once every channel has. -EINVAL without the barrier, -ERANGE for
++ * a seq the raid has not reached; a seq already confirmed is accepted and changes nothing but
++ * this: a confirm ends bdev_raid_fail_membership's failing, since the caller records again.
++ */
++int
++raid_bdev_barrier_confirm(struct raid_bdev *raid_bdev, uint64_t seq, raid_bdev_action_cb cb_fn,
++			  void *cb_ctx)
++{
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++	assert(cb_fn != NULL);
++
++	if (!raid_bdev->barrier.enabled) {
++		return -EINVAL;
++	}
++
++	if (seq > __atomic_load_n(&raid_bdev->barrier.fail_seq, __ATOMIC_SEQ_CST)) {
++		return -ERANGE;
++	}
++
++	if (seq > __atomic_load_n(&raid_bdev->barrier.confirmed_seq, __ATOMIC_SEQ_CST)) {
++		__atomic_store_n(&raid_bdev->barrier.confirmed_seq, seq, __ATOMIC_SEQ_CST);
++	}
++	__atomic_store_n(&raid_bdev->barrier.failing, false, __ATOMIC_SEQ_CST);
++
++	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		/* no channels: a raid that is not online holds nothing */
++		cb_fn(cb_ctx, 0);
++		return 0;
++	}
++
++	return raid_bdev_barrier_drain_all(raid_bdev, false, cb_fn, cb_ctx);
++}
++
++/*
++ * The caller will not record this raid's losses (app thread): Flint calls it when the volume
++ * has left this consumer, whose held writes must then fail, not wait for a confirm that never
++ * comes. Every held completion fails, and so does every later one that would be held, until a
++ * confirm. cb_fn runs once every channel has failed its held completions. -EINVAL without the
++ * barrier.
++ */
++int
++raid_bdev_barrier_fail(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb_fn, void *cb_ctx)
++{
++	assert(spdk_get_thread() == spdk_thread_get_app_thread());
++	assert(cb_fn != NULL);
++
++	if (!raid_bdev->barrier.enabled) {
++		return -EINVAL;
++	}
++
++	__atomic_store_n(&raid_bdev->barrier.failing, true, __ATOMIC_SEQ_CST);
++
++	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
++		cb_fn(cb_ctx, 0);
++		return 0;
++	}
++
++	return raid_bdev_barrier_drain_all(raid_bdev, true, cb_fn, cb_ctx);
++}
++
+ /* Function declarations */
+ static void	raid_bdev_examine(struct spdk_bdev *bdev);
+ static int	raid_bdev_init(void);
+@@ -266,6 +574,9 @@ raid_bdev_create_cb(void *io_device, void *ctx_buf)
+ 
+ 	assert(raid_bdev != NULL);
+ 
++	TAILQ_INIT(&raid_ch->barrier_held);
++	raid_ch->barrier_poller = NULL;
++
+ 	raid_ch->base_channel = calloc(raid_bdev->num_base_bdevs, sizeof(struct spdk_io_channel *));
+ 	if (!raid_ch->base_channel) {
+ 		SPDK_ERRLOG("Unable to allocate base bdevs io channel\n");
+@@ -346,6 +657,9 @@ raid_bdev_destroy_cb(void *io_device, void *ctx_buf)
+ 	assert(raid_ch != NULL);
+ 	assert(raid_ch->base_channel);
+ 
++	/* a channel goes away with no I/O outstanding; fail anything still held regardless */
++	raid_bdev_barrier_drain(raid_bdev, raid_ch, true);
++
+ 	if (raid_ch->module_channel) {
+ 		spdk_put_io_channel(raid_ch->module_channel);
+ 	}
+@@ -384,6 +698,7 @@ raid_bdev_cleanup(struct raid_bdev *raid_bdev)
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+ 		assert(base_info->desc == NULL);
+ 		free(base_info->name);
++		free(base_info->barrier_name);
+ 	}
+ 
+ 	TAILQ_REMOVE(&g_raid_bdev_list, raid_bdev, global_link);
+@@ -678,6 +993,17 @@ raid_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status sta
+ 				status = SPDK_BDEV_IO_STATUS_FAILED;
+ 			}
+ 		}
++		/*
++		 * Membership barrier: after the split block, so the hold sees the whole I/O; a
++		 * process I/O takes completion_cb above and is never held.
++		 */
++		if (spdk_unlikely(raid_io->barrier.unknown)) {
++			status = SPDK_BDEV_IO_STATUS_FAILED;
++		}
++		if (spdk_unlikely(raid_io->barrier.degraded) && status == SPDK_BDEV_IO_STATUS_SUCCESS &&
++		    raid_bdev_barrier_hold(raid_io, &status)) {
++			return;
++		}
+ 		spdk_bdev_io_complete(bdev_io, status);
+ 	}
+ }
+@@ -949,6 +1275,8 @@ raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel *rai
+ 	raid_io->base_bdev_io_submitted = 0;
+ 	raid_io->completion_cb = NULL;
+ 	raid_io->split.offset = RAID_OFFSET_BLOCKS_INVALID;
++	raid_io->barrier.degraded = false;
++	raid_io->barrier.unknown = false;
+ 
+ 	raid_bdev_io_set_default_status(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+ }
+@@ -1136,6 +1464,54 @@ raid_bdev_write_info_json(struct raid_bdev *raid_bdev, struct spdk_json_write_ct
+ 		spdk_json_write_object_end(w);
+ 	}
+ 	spdk_json_write_array_end(w);
++	if (raid_bdev->barrier.enabled) {
++		/* notes_done first, notes_started last: see raid_bdev_barrier_note_loss */
++		uint64_t notes_done = __atomic_load_n(&raid_bdev->barrier.notes_done, __ATOMIC_SEQ_CST);
++		uint64_t fail_seq = __atomic_load_n(&raid_bdev->barrier.fail_seq, __ATOMIC_SEQ_CST);
++		uint64_t confirmed = __atomic_load_n(&raid_bdev->barrier.confirmed_seq, __ATOMIC_SEQ_CST);
++
++		/*
++		 * The caller records each lost base whose seq is above confirmed_seq, then confirms
++		 * seq; only a settled report names every loss seq counts.
++		 */
++		spdk_json_write_named_object_begin(w, "membership_barrier");
++		spdk_json_write_named_uint32(w, "hold_ms", raid_bdev->barrier.hold_ms);
++		spdk_json_write_named_uint64(w, "seq", fail_seq);
++		spdk_json_write_named_uint64(w, "confirmed_seq", confirmed);
++		spdk_json_write_named_bool(w, "pending", fail_seq != confirmed);
++		spdk_json_write_named_uint64(w, "held",
++					     __atomic_load_n(&raid_bdev->barrier.held, __ATOMIC_RELAXED));
++		spdk_json_write_named_uint64(w, "expired",
++					     __atomic_load_n(&raid_bdev->barrier.expired, __ATOMIC_RELAXED));
++		spdk_json_write_named_array_begin(w, "lost");
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			uint64_t seq = __atomic_load_n(&base_info->barrier_seq, __ATOMIC_SEQ_CST);
++			const char *name = base_info->barrier_name ? base_info->barrier_name : base_info->name;
++
++			if (seq == 0) {
++				continue;
++			}
++			spdk_json_write_object_begin(w);
++			spdk_json_write_named_uint32(w, "slot", raid_bdev_base_bdev_slot(base_info));
++			spdk_json_write_name(w, "name");
++			if (name) {
++				spdk_json_write_string(w, name);
++			} else {
++				spdk_json_write_null(w);
++			}
++			spdk_json_write_named_uuid(w, "uuid", base_info->barrier_name ? &base_info->barrier_uuid :
++						   &base_info->uuid);
++			spdk_json_write_named_uint64(w, "seq", seq);
++			spdk_json_write_named_bool(w, "confirmed", seq <= confirmed);
++			spdk_json_write_object_end(w);
++		}
++		spdk_json_write_array_end(w);
++		spdk_json_write_named_bool(w, "failed",
++					   __atomic_load_n(&raid_bdev->barrier.failing, __ATOMIC_SEQ_CST));
++		spdk_json_write_named_bool(w, "settled", notes_done ==
++					   __atomic_load_n(&raid_bdev->barrier.notes_started, __ATOMIC_SEQ_CST));
++		spdk_json_write_object_end(w);
++	}
+ }
+ 
+ /*
+@@ -1196,6 +1572,10 @@ raid_bdev_write_config_json(struct spdk_bdev *bdev, struct spdk_json_write_ctx *
+ 		spdk_json_write_named_uint32(w, "strip_size_kb", raid_bdev->strip_size_kb);
+ 	}
+ 	spdk_json_write_named_string(w, "raid_level", raid_bdev_level_to_str(raid_bdev->level));
++	if (raid_bdev->barrier.enabled) {
++		spdk_json_write_named_bool(w, "membership_barrier", true);
++		spdk_json_write_named_uint32(w, "barrier_hold_ms", raid_bdev->barrier.hold_ms);
++	}
+ 
+ 	spdk_json_write_named_array_begin(w, "base_bdevs");
+ 	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
+@@ -1704,6 +2084,9 @@ static int raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info,
+  * level - raid level
+  * superblock_enabled - true if raid should have superblock
+  * uuid - uuid to set for the bdev
++ * membership_barrier - hold the writes that miss a lost base until the loss is confirmed
++ * (raid1 only; see raid_bdev_barrier_note_loss)
++ * barrier_hold_ms - fail a held write after this long; 0 = hold until confirmed
+  * cb_fn - callback function
+  * cb_arg - argument to callback function
+  * returns:
+@@ -1713,7 +2096,8 @@ static int raid_bdev_configure_base_bdev(struct raid_base_bdev_info *base_info,
+ int
+ raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 		 char **base_bdev_names, enum spdk_bdev_raid_level level, bool superblock_enabled,
+-		 const struct spdk_uuid *uuid, raid_bdev_action_cb cb_fn, void *cb_ctx)
++		 const struct spdk_uuid *uuid, bool membership_barrier, uint32_t barrier_hold_ms,
++		 raid_bdev_action_cb cb_fn, void *cb_ctx)
+ {
+ 	struct raid_bdev_create_ctx *ctx;
+ 	struct raid_bdev *raid_bdev;
+@@ -1724,12 +2108,21 @@ raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 	assert(uuid != NULL);
+ 	assert(cb_fn != NULL);
+ 
++	if (membership_barrier && level != SPDK_BDEV_RAID_LEVEL_RAID1) {
++		SPDK_ERRLOG("membership_barrier is for raid1 only\n");
++		return -EINVAL;
++	}
++
+ 	rc = _raid_bdev_create(name, strip_size, num_base_bdevs, level, superblock_enabled, uuid,
+ 			       &raid_bdev);
+ 	if (rc != 0) {
+ 		return rc;
+ 	}
+ 
++	/* before any base is added: no loss of the online raid goes uncounted */
++	raid_bdev->barrier.enabled = membership_barrier;
++	raid_bdev->barrier.hold_ms = barrier_hold_ms;
++
+ 	if (superblock_enabled && spdk_uuid_is_null(uuid)) {
+ 		/* we need to have the uuid to store in the superblock before the bdev is registered */
+ 		spdk_uuid_generate(&raid_bdev->bdev.uuid);
+@@ -1904,6 +2297,7 @@ raid_bdev_configure_cont(struct raid_bdev *raid_bdev)
+ 	}
+ 
+ 	raid_bdev->state = SPDK_BDEV_RAID_STATE_ONLINE;
++	__atomic_store_n(&raid_bdev->barrier.offline, false, __ATOMIC_SEQ_CST);
+ 
+ 	/*
+ 	 * Open the bdev internally to delay unregistering if we need to stop a background process
+@@ -2050,9 +2444,26 @@ raid_bdev_configure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb, void *c
+  * returns:
+  * none
+  */
++struct raid_bdev_unregister_ctx {
++	struct raid_bdev	*raid_bdev;
++	raid_bdev_action_cb	cb_fn;
++	void			*cb_arg;
++};
++
++static void
++raid_bdev_deconfigure_barrier_done(void *_ctx, int status)
++{
++	struct raid_bdev_unregister_ctx *ctx = _ctx;
++
++	spdk_bdev_unregister(&ctx->raid_bdev->bdev, ctx->cb_fn, ctx->cb_arg);
++	free(ctx);
++}
++
+ static void
+ raid_bdev_deconfigure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb_fn, void *cb_arg)
+ {
++	struct raid_bdev_unregister_ctx *ctx;
++
+ 	if (raid_bdev->state != SPDK_BDEV_RAID_STATE_ONLINE) {
+ 		if (cb_fn) {
+ 			cb_fn(cb_arg, 0);
+@@ -2063,6 +2474,26 @@ raid_bdev_deconfigure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb_fn, vo
+ 	raid_bdev->state = SPDK_BDEV_RAID_STATE_OFFLINE;
+ 	SPDK_DEBUGLOG(bdev_raid, "raid bdev state changing from online to offline\n");
+ 
++	if (raid_bdev->barrier.enabled) {
++		/*
++		 * Membership barrier: fail what is held, and what would be, before the unregister,
++		 * whose users wait for every outstanding I/O. On ENOMEM the held completions still
++		 * fail at hold_ms.
++		 */
++		__atomic_store_n(&raid_bdev->barrier.offline, true, __ATOMIC_SEQ_CST);
++		ctx = calloc(1, sizeof(*ctx));
++		if (ctx != NULL) {
++			ctx->raid_bdev = raid_bdev;
++			ctx->cb_fn = cb_fn;
++			ctx->cb_arg = cb_arg;
++			if (raid_bdev_barrier_drain_all(raid_bdev, true, raid_bdev_deconfigure_barrier_done,
++							ctx) == 0) {
++				return;
++			}
++			free(ctx);
++		}
++	}
++
+ 	spdk_bdev_unregister(&raid_bdev->bdev, cb_fn, cb_arg);
+ }
+ 
+@@ -2371,6 +2802,15 @@ _raid_bdev_remove_base_bdev(struct raid_base_bdev_info *base_info,
+ 		raid_bdev->num_base_bdevs_operational--;
+ 		raid_bdev_deconfigure(raid_bdev, cb_fn, cb_ctx);
+ 	} else {
++		/*
++		 * Membership barrier: count the loss before the removal's quiesce, so every write
++		 * that misses this base from here on is held until the loss is confirmed. The
++		 * quiesce waits for the writes held already: the removal completes after the
++		 * confirm, or after hold_ms.
++		 */
++		raid_bdev_barrier_note_loss(raid_bdev, base_info);
++		raid_bdev_barrier_note_identity(base_info);
++
+ 		base_info->remove_cb = cb_fn;
+ 		base_info->remove_cb_ctx = cb_ctx;
+ 
+@@ -3781,6 +4221,17 @@ raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+ 		assert(base_info->desc == NULL);
+ 	}
+ 
++	/* Membership barrier: the slot's last loss must be confirmed before a base replaces it */
++	rc = raid_bdev_barrier_take_slot(raid_bdev, base_info);
++	if (rc != 0) {
++		SPDK_ERRLOG("slot %u of raid bdev '%s' lost base bdev '%s' at membership seq %" PRIu64
++			    ", not confirmed yet: confirm it before adding '%s'\n",
++			    raid_bdev_base_bdev_slot(base_info), raid_bdev->bdev.name,
++			    base_info->barrier_name ? base_info->barrier_name : "(unknown)",
++			    __atomic_load_n(&base_info->barrier_seq, __ATOMIC_SEQ_CST), name);
++		return rc;
++	}
++
+ 	base_info->name = strdup(name);
+ 	if (base_info->name == NULL) {
+ 		return -ENOMEM;
+diff --git a/module/bdev/raid/bdev_raid.h b/module/bdev/raid/bdev_raid.h
+index eb899f16d..9c3240cc8 100644
+--- a/module/bdev/raid/bdev_raid.h
++++ b/module/bdev/raid/bdev_raid.h
+@@ -91,6 +91,17 @@ struct raid_base_bdev_info {
+ 
+ 	/* context of the callback */
+ 	void			*configure_cb_ctx;
++
++	/*
++	 * Membership barrier (raid1 created with membership_barrier): the raid's fail_seq
++	 * when this slot's base was lost from the online raid, by a failed write or by its
++	 * removal; 0 while it has not been. Written once (atomically, from any thread),
++	 * cleared when the slot takes a new base. barrier_name and barrier_uuid keep the
++	 * lost base's identity after the slot's resources are freed, for bdev_raid_get_bdevs.
++	 */
++	uint64_t		barrier_seq;
++	char			*barrier_name;
++	struct spdk_uuid	barrier_uuid;
+ };
+ 
+ struct raid_bdev_io;
+@@ -138,6 +149,22 @@ struct raid_bdev_io {
+ 		struct iovec		*iov;
+ 		struct iovec		iov_copy;
+ 	} split;
++
++	/*
++	 * Membership barrier: degraded is set when this write misses a base (a failed base
++	 * write, a missing slot, a base not submitted to); a split's re-submission keeps it.
++	 * unknown is set when a base failed the write and the raid cannot tell which: the
++	 * write fails, since no loss it could be held for names that base. The rest describe
++	 * the completion while it is held.
++	 */
++	struct {
++		bool				degraded;
++		bool				unknown;
++		enum spdk_bdev_io_status	status;
++		uint64_t			seq;
++		uint64_t			deadline;
++		TAILQ_ENTRY(raid_bdev_io)	link;
++	} barrier;
+ };
+ 
+ struct raid_bdev_process_request {
+@@ -233,6 +260,39 @@ struct raid_bdev {
+ 	/* Callback and context for raid_bdev destruction */
+ 	raid_bdev_action_cb		destroy_cb;
+ 	void				*destroy_cb_ctx;
++
++	/*
++	 * Membership barrier (raid1 only, set at creation): when the online raid loses a base,
++	 * the write completions that missed it are held until the caller confirms the loss is
++	 * recorded (bdev_raid_confirm_membership), so no write acknowledges on fewer bases than
++	 * the caller's record names. fail_seq counts the losses, confirmed_seq the losses
++	 * confirmed; a loss is pending while they differ. The counters are atomics, read on
++	 * every thread; confirmed_seq is written only on the app thread.
++	 */
++	struct {
++		bool		enabled;
++		/* a held completion fails after this long; 0 = held until confirmed */
++		uint32_t	hold_ms;
++		uint64_t	fail_seq;
++		uint64_t	confirmed_seq;
++		/*
++		 * Bracket every note of a loss (any thread): equal, read around a report, the
++		 * report saw every loss fail_seq counts in its slot (bdev_raid_get_bdevs' settled)
++		 */
++		uint64_t	notes_started;
++		uint64_t	notes_done;
++		/* set when the raid goes offline: a completion that would be held fails */
++		bool		offline;
++		/*
++		 * Set by bdev_raid_fail_membership, cleared by a confirm: the caller will not
++		 * record the losses (the volume has left this consumer), so a completion that
++		 * would be held fails
++		 */
++		bool		failing;
++		/* completions held now, and failed at hold_ms, for bdev_raid_get_bdevs */
++		uint64_t	held;
++		uint64_t	expired;
++	} barrier;
+ };
+ 
+ #define RAID_FOR_EACH_BASE_BDEV(r, i) \
+@@ -247,7 +307,11 @@ extern struct raid_all_tailq		g_raid_bdev_list;
+ 
+ int raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 		     char **base_bdev_names, enum spdk_bdev_raid_level level, bool superblock_enabled,
+-		     const struct spdk_uuid *uuid, raid_bdev_action_cb cb_fn, void *cb_ctx);
++		     const struct spdk_uuid *uuid, bool membership_barrier, uint32_t barrier_hold_ms,
++		     raid_bdev_action_cb cb_fn, void *cb_ctx);
++int raid_bdev_barrier_confirm(struct raid_bdev *raid_bdev, uint64_t seq,
++			      raid_bdev_action_cb cb_fn, void *cb_ctx);
++int raid_bdev_barrier_fail(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb_fn, void *cb_ctx);
+ void raid_bdev_delete(struct raid_bdev *raid_bdev, bool clear_sb, raid_bdev_action_cb cb_fn,
+ 		      void *cb_ctx);
+ int raid_bdev_add_base_bdev(struct raid_bdev *raid_bdev, const char *name,
+@@ -367,6 +431,7 @@ void raid_bdev_io_init(struct raid_bdev_io *raid_io, struct raid_bdev_io_channel
+ 		       uint64_t num_blocks, struct iovec *iovs, int iovcnt, void *md_buf,
+ 		       struct spdk_memory_domain *memory_domain, void *memory_domain_ctx);
+ void raid_bdev_fail_base_bdev(struct raid_base_bdev_info *base_info);
++void raid_bdev_barrier_note_loss(struct raid_bdev *raid_bdev, struct raid_base_bdev_info *base_info);
+ 
+ static inline uint8_t
+ raid_bdev_base_bdev_slot(struct raid_base_bdev_info *base_info)
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index fcc617553..05e604f9d 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -131,7 +131,8 @@ rpc_bdev_raid_create(struct spdk_jsonrpc_request *request,
+ 
+ 	rc = raid_bdev_create(ctx->name, ctx->strip_size_kb, num_base_bdevs,
+ 			      ctx->base_bdevs.items, (enum spdk_bdev_raid_level)ctx->raid_level,
+-			      ctx->superblock, &ctx->uuid, rpc_bdev_raid_create_cb, ctx);
++			      ctx->superblock, &ctx->uuid, ctx->membership_barrier, ctx->barrier_hold_ms,
++			      rpc_bdev_raid_create_cb, ctx);
+ 	if (rc != 0) {
+ 		spdk_jsonrpc_send_error_response_fmt(request, rc,
+ 						     "Failed to create RAID bdev %s: %s",
+@@ -870,6 +871,152 @@ err:
+ }
+ SPDK_RPC_REGISTER("bdev_raid_remove_base_bdev", rpc_bdev_raid_remove_base_bdev, SPDK_RPC_RUNTIME)
+ 
++static void
++rpc_bdev_raid_confirm_membership_done(void *ctx, int status)
++{
++	struct spdk_jsonrpc_request *request = ctx;
++
++	if (status != 0) {
++		spdk_jsonrpc_send_error_response_fmt(request, status,
++						     "Failed to release the held writes: %s",
++						     spdk_strerror(-status));
++		return;
++	}
++
++	spdk_jsonrpc_send_bool_response(request, true);
++}
++
++/*
++ * The raid a membership RPC names, or NULL with the error sent. uuid, when given, must be
++ * the raid's own (bdev_raid_get_bdevs' uuid): a raid deleted and created again under the
++ * same name between the caller's read and its call is another raid, whose losses the caller
++ * has not read (-ESTALE).
++ */
++static struct raid_bdev *
++rpc_bdev_raid_membership_target(struct spdk_jsonrpc_request *request, const char *name,
++				const struct spdk_uuid *uuid)
++{
++	struct raid_bdev *raid_bdev = raid_bdev_find_by_name(name);
++	char want[SPDK_UUID_STRING_LEN], have[SPDK_UUID_STRING_LEN];
++
++	if (raid_bdev == NULL) {
++		spdk_jsonrpc_send_error_response_fmt(request, -ENODEV, "raid bdev %s not found", name);
++		return NULL;
++	}
++
++	if (!spdk_uuid_is_null(uuid) && spdk_uuid_compare(uuid, &raid_bdev->bdev.uuid) != 0) {
++		spdk_uuid_fmt_lower(want, sizeof(want), uuid);
++		spdk_uuid_fmt_lower(have, sizeof(have), &raid_bdev->bdev.uuid);
++		spdk_jsonrpc_send_error_response_fmt(request, -ESTALE,
++						     "raid bdev %s is %s, not %s: it was created again", name, have, want);
++		return NULL;
++	}
++
++	return raid_bdev;
++}
++
++/*
++ * bdev_raid_confirm_membership: the caller has recorded every base loss of a raid created
++ * with membership_barrier through seq (bdev_raid_get_bdevs' membership_barrier.seq when it
++ * read the losses); the writes held at or below it are released, and the response comes
++ * once they are.
++ */
++static void
++rpc_bdev_raid_confirm_membership(struct spdk_jsonrpc_request *request,
++				 const struct spdk_json_val *params)
++{
++	struct rpc_bdev_raid_confirm_membership_ctx req = {};
++	struct raid_bdev *raid_bdev;
++	int rc;
++
++	if (spdk_json_decode_object(params, rpc_bdev_raid_confirm_membership_decoders,
++				    SPDK_COUNTOF(rpc_bdev_raid_confirm_membership_decoders),
++				    &req)) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_PARSE_ERROR,
++						 "spdk_json_decode_object failed");
++		goto cleanup;
++	}
++
++	raid_bdev = rpc_bdev_raid_membership_target(request, req.name, &req.uuid);
++	if (raid_bdev == NULL) {
++		goto cleanup;
++	}
++
++	rc = raid_bdev_barrier_confirm(raid_bdev, req.seq, rpc_bdev_raid_confirm_membership_done,
++				       request);
++	if (rc == -EINVAL) {
++		spdk_jsonrpc_send_error_response_fmt(request, rc,
++						     "raid bdev %s was not created with membership_barrier",
++						     req.name);
++	} else if (rc == -ERANGE) {
++		spdk_jsonrpc_send_error_response_fmt(request, rc,
++						     "raid bdev %s has not reached membership seq %" PRIu64,
++						     req.name, req.seq);
++	} else if (rc != 0) {
++		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
++	}
++
++cleanup:
++	free_rpc_bdev_raid_confirm_membership(&req);
++}
++SPDK_RPC_REGISTER("bdev_raid_confirm_membership", rpc_bdev_raid_confirm_membership,
++		  SPDK_RPC_RUNTIME)
++
++static void
++rpc_bdev_raid_fail_membership_done(void *ctx, int status)
++{
++	struct spdk_jsonrpc_request *request = ctx;
++
++	if (status != 0) {
++		spdk_jsonrpc_send_error_response_fmt(request, status, "Failed to fail the held writes: %s",
++						     spdk_strerror(-status));
++		return;
++	}
++
++	spdk_jsonrpc_send_bool_response(request, true);
++}
++
++/*
++ * bdev_raid_fail_membership: the caller will not record the base losses of a raid created
++ * with membership_barrier (Flint: the volume has left this consumer); the held writes fail,
++ * and so does every later write that would be held, until a confirm. The response comes once
++ * the held writes have failed.
++ */
++static void
++rpc_bdev_raid_fail_membership(struct spdk_jsonrpc_request *request,
++			      const struct spdk_json_val *params)
++{
++	struct rpc_bdev_raid_fail_membership_ctx req = {};
++	struct raid_bdev *raid_bdev;
++	int rc;
++
++	if (spdk_json_decode_object(params, rpc_bdev_raid_fail_membership_decoders,
++				    SPDK_COUNTOF(rpc_bdev_raid_fail_membership_decoders),
++				    &req)) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_PARSE_ERROR,
++						 "spdk_json_decode_object failed");
++		goto cleanup;
++	}
++
++	raid_bdev = rpc_bdev_raid_membership_target(request, req.name, &req.uuid);
++	if (raid_bdev == NULL) {
++		goto cleanup;
++	}
++
++	rc = raid_bdev_barrier_fail(raid_bdev, rpc_bdev_raid_fail_membership_done, request);
++	if (rc == -EINVAL) {
++		spdk_jsonrpc_send_error_response_fmt(request, rc,
++						     "raid bdev %s was not created with membership_barrier",
++						     req.name);
++	} else if (rc != 0) {
++		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
++	}
++
++cleanup:
++	free_rpc_bdev_raid_fail_membership(&req);
++}
++SPDK_RPC_REGISTER("bdev_raid_fail_membership", rpc_bdev_raid_fail_membership, SPDK_RPC_RUNTIME)
++
+ static void
+ rpc_bdev_raid_set_options(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
+ {
+diff --git a/module/bdev/raid/raid1.c b/module/bdev/raid/raid1.c
+index 5d449c9d6..fcea4e6e0 100644
+--- a/module/bdev/raid/raid1.c
++++ b/module/bdev/raid/raid1.c
+@@ -57,8 +57,18 @@ raid1_write_bdev_io_completion(struct spdk_bdev_io *bdev_io, bool success, void
+ 		struct raid_base_bdev_info *base_info;
+ 
+ 		base_info = raid_bdev_channel_get_base_info(raid_io->raid_ch, bdev_io->bdev);
++		/*
++		 * Membership barrier: count the loss before this part completes, so the write,
++		 * and every one completing from now on that misses the base, is held. A base the
++		 * raid cannot identify has no slot to name in the loss the caller records, so the
++		 * write fails instead.
++		 */
++		raid_io->barrier.degraded = true;
+ 		if (base_info) {
++			raid_bdev_barrier_note_loss(raid_io->raid_bdev, base_info);
+ 			raid_bdev_fail_base_bdev(base_info);
++		} else if (raid_io->raid_bdev->barrier.enabled) {
++			raid_io->barrier.unknown = true;
+ 		}
+ 	}
+ 
+@@ -272,6 +282,21 @@ raid1_submit_read_request(struct raid_bdev_io *raid_io)
+ 	return ret;
+ }
+ 
++/*
++ * Membership barrier: base_info refused the submission of this write (not -ENOMEM). Stock
++ * raid1 then counts that slot and every later one as failed parts, so the write may still be
++ * acknowledged on the earlier bases while the rest never see it and stay in the raid. With the
++ * barrier the refusing base alone is lost and failed, as one that fails the write is, and the
++ * caller goes on to the other bases.
++ */
++static void
++raid1_barrier_submit_failed(struct raid_bdev_io *raid_io, struct raid_base_bdev_info *base_info)
++{
++	raid_io->barrier.degraded = true;
++	raid_bdev_barrier_note_loss(raid_io->raid_bdev, base_info);
++	raid_bdev_fail_base_bdev(base_info);
++}
++
+ static int
+ raid1_submit_write_request(struct raid_bdev_io *raid_io)
+ {
+@@ -295,6 +320,7 @@ raid1_submit_write_request(struct raid_bdev_io *raid_io)
+ 
+ 		if (base_ch == NULL) {
+ 			/* skip a missing base bdev's slot */
++			raid_io->barrier.degraded = true;
+ 			raid_io->base_bdev_io_submitted++;
+ 			raid_bdev_io_complete_part(raid_io, 1, SPDK_BDEV_IO_STATUS_FAILED);
+ 			continue;
+@@ -310,6 +336,13 @@ raid1_submit_write_request(struct raid_bdev_io *raid_io)
+ 				return 0;
+ 			}
+ 
++			if (raid_bdev->barrier.enabled) {
++				raid1_barrier_submit_failed(raid_io, base_info);
++				raid_io->base_bdev_io_submitted++;
++				raid_bdev_io_complete_part(raid_io, 1, SPDK_BDEV_IO_STATUS_FAILED);
++				continue;
++			}
++
+ 			base_bdev_io_not_submitted = raid_bdev->num_base_bdevs -
+ 						     raid_io->base_bdev_io_submitted;
+ 			raid_bdev_io_complete_part(raid_io, base_bdev_io_not_submitted,
+@@ -388,6 +421,7 @@ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 
+ 		if (base_ch == NULL) {
+ 			/* skip a missing base bdev's slot */
++			raid_io->barrier.degraded = true;
+ 			raid_io->base_bdev_io_submitted++;
+ 			raid_bdev_io_complete_part(raid_io, 1, SPDK_BDEV_IO_STATUS_FAILED);
+ 			continue;
+@@ -419,6 +453,13 @@ raid1_submit_null_payload_request(struct raid_bdev_io *raid_io)
+ 				return;
+ 			}
+ 
++			if (raid_bdev->barrier.enabled) {
++				raid1_barrier_submit_failed(raid_io, base_info);
++				raid_io->base_bdev_io_submitted++;
++				raid_bdev_io_complete_part(raid_io, 1, SPDK_BDEV_IO_STATUS_FAILED);
++				continue;
++			}
++
+ 			base_bdev_io_not_submitted = raid_bdev->num_base_bdevs -
+ 						     raid_io->base_bdev_io_submitted;
+ 			raid_bdev_io_complete_part(raid_io, base_bdev_io_not_submitted,
+diff --git a/python/spdk/cli/bdev.py b/python/spdk/cli/bdev.py
+index e43c52a32..2022f23f1 100644
+--- a/python/spdk/cli/bdev.py
++++ b/python/spdk/cli/bdev.py
+@@ -791,7 +791,9 @@ def add_parser(subparsers):
+                                   raid_level=args.raid_level,
+                                   base_bdevs=args.base_bdevs,
+                                   uuid=args.uuid,
+-                                  superblock=args.superblock)
++                                  superblock=args.superblock,
++                                  membership_barrier=args.membership_barrier,
++                                  barrier_hold_ms=args.barrier_hold_ms)
+     p = subparsers.add_parser('bdev_raid_create', help='Create new raid bdev')
+     p.add_argument('-n', '--name', help='raid bdev name', required=True)
+     p.add_argument('-z', '--strip-size-kb', help='strip size in KB', type=int)
+@@ -800,6 +802,10 @@ def add_parser(subparsers):
+     p.add_argument('--uuid', help='UUID for this raid bdev')
+     p.add_argument('-s', '--superblock', help='information about raid bdev will be stored in superblock on each base bdev, '
+                                               'disabled by default due to backward compatibility', action='store_true')
++    p.add_argument('--membership-barrier', dest='membership_barrier', action='store_true',
++                   help='raid1: hold the writes that miss a lost base until bdev_raid_confirm_membership')
++    p.add_argument('--barrier-hold-ms', dest='barrier_hold_ms', type=int,
++                   help='with --membership-barrier: fail a held write after this many ms (default 0: hold until confirmed)')
+     p.set_defaults(func=bdev_raid_create)
+ 
+     def bdev_raid_delete(args):
+@@ -857,6 +863,23 @@ def add_parser(subparsers):
+     p.add_argument('name', help='base bdev name')
+     p.set_defaults(func=bdev_raid_remove_base_bdev)
+ 
++    def bdev_raid_confirm_membership(args):
++        args.client.bdev_raid_confirm_membership(name=args.name, seq=args.seq, uuid=args.uuid)
++    p = subparsers.add_parser('bdev_raid_confirm_membership',
++                              help='Confirm a membership_barrier raid bdev\'s base bdev losses through seq are recorded')
++    p.add_argument('name', help='raid bdev name')
++    p.add_argument('seq', help='the membership_barrier seq the losses were recorded through', type=int)
++    p.add_argument('-u', '--uuid', help='refuse unless the raid bdev still has this uuid (bdev_raid_get_bdevs)')
++    p.set_defaults(func=bdev_raid_confirm_membership)
++
++    def bdev_raid_fail_membership(args):
++        args.client.bdev_raid_fail_membership(name=args.name, uuid=args.uuid)
++    p = subparsers.add_parser('bdev_raid_fail_membership',
++                              help='Fail a membership_barrier raid bdev\'s held writes: its losses will not be recorded')
++    p.add_argument('name', help='raid bdev name')
++    p.add_argument('-u', '--uuid', help='refuse unless the raid bdev still has this uuid (bdev_raid_get_bdevs)')
++    p.set_defaults(func=bdev_raid_fail_membership)
++
+     # split
+     def bdev_split_create(args):
+         print_array(args.client.bdev_split_create(
+diff --git a/schema/schema.yaml b/schema/schema.yaml
+index 7061266a2..2202c77a0 100644
+--- a/schema/schema.yaml
++++ b/schema/schema.yaml
+@@ -4794,6 +4794,15 @@ methods:
+       - name: superblock
+         type: boolean
+         description: 'If set, information about raid bdev will be stored in superblock on each base bdev (default: `false`)'
++      - name: membership_barrier
++        type: boolean
++        description: |
++          raid1 only. If set, when the online raid loses a base bdev (a failed write, a base not written to, its removal),
++          a write that missed it is not acknowledged until the loss is confirmed with bdev_raid_confirm_membership;
++          bdev_raid_get_bdevs reports the losses under membership_barrier (default: `false`). Not kept in a superblock.
++      - name: barrier_hold_ms
++        type: uint32
++        description: 'With membership_barrier: fail a held write after this many milliseconds; 0 holds it until confirmed (default: `0`)'
+   - name: bdev_raid_delete
+     description: Removes RAID bdev.
+     result:
+@@ -4879,6 +4888,48 @@ methods:
+         type: string
+         required: true
+         description: Base bdev name in RAID
++  - name: bdev_raid_confirm_membership
++    description: |
++      Confirm that every base bdev loss of a raid bdev created with membership_barrier, through seq, is recorded
++      by the caller, and release the writes held for those losses. The caller reads the losses from
++      bdev_raid_get_bdevs (membership_barrier.lost, each with its seq), records the ones above confirmed_seq, and
++      confirms the membership_barrier.seq it read. The response comes once the held writes are released.
++    result:
++      type: boolean
++      description: true on success
++    params:
++      - name: name
++        type: string
++        required: true
++        description: RAID bdev name
++      - name: seq
++        type: uint64
++        required: true
++        description: "The loss sequence recorded through. Fails with -ERANGE above the raid's own seq; at or below confirmed_seq it changes nothing"
++      - name: uuid
++        type: uuid
++        description: >-
++          The raid bdev's uuid as bdev_raid_get_bdevs reported it with the losses. When given, a raid bdev whose
++          uuid differs (deleted and created again under the same name since the read) is refused with -ESTALE
++  - name: bdev_raid_fail_membership
++    description: |
++      Declare that the base bdev losses of a raid bdev created with membership_barrier will not be recorded (Flint:
++      the volume has left this consumer). The writes held for them fail, and so does every later write that would be
++      held, until bdev_raid_confirm_membership; bdev_raid_get_bdevs reports membership_barrier.failed meanwhile. The
++      response comes once the held writes have failed.
++    result:
++      type: boolean
++      description: true on success
++    params:
++      - name: name
++        type: string
++        required: true
++        description: RAID bdev name
++      - name: uuid
++        type: uuid
++        description: >-
++          The raid bdev's uuid as bdev_raid_get_bdevs reported it. When given, a raid bdev whose uuid differs is
++          refused with -ESTALE
+   - name: bdev_split_create
+     description: This is used to split an underlying block device and create several smaller equal-sized vbdevs.
+     params:
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index f2453dc93..4fc958fdf 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -39,6 +39,7 @@ struct io_output {
+ struct io_output *g_io_output = NULL;
+ uint32_t g_io_output_index;
+ uint32_t g_io_comp_status;
++uint32_t g_io_comp_count;
+ bool g_child_io_status_flag;
+ void *g_rpc_req;
+ uint32_t g_rpc_req_size;
+@@ -353,6 +354,14 @@ void
+ spdk_bdev_io_complete(struct spdk_bdev_io *bdev_io, enum spdk_bdev_io_status status)
+ {
+ 	g_io_comp_status = ((status == SPDK_BDEV_IO_STATUS_SUCCESS) ? true : false);
++	g_io_comp_count++;
++}
++
++struct spdk_io_channel *
++spdk_bdev_io_get_io_channel(struct spdk_bdev_io *bdev_io)
++{
++	/* the tests point internal.ch at the raid channel's context */
++	return spdk_io_channel_from_ctx(bdev_io->internal.ch);
+ }
+ 
+ static void
+@@ -486,9 +495,18 @@ spdk_json_write_named_string(struct spdk_json_write_ctx *w, const char *name, co
+ 	return 0;
+ }
+ 
++/* membership_barrier's settled and failed in the last report; -1 before one */
++static int g_json_barrier_settled = -1;
++static int g_json_barrier_failed = -1;
++
+ int
+ spdk_json_write_named_bool(struct spdk_json_write_ctx *w, const char *name, bool val)
+ {
++	if (strcmp(name, "settled") == 0) {
++		g_json_barrier_settled = val;
++	} else if (strcmp(name, "failed") == 0) {
++		g_json_barrier_failed = val;
++	}
+ 	if (!g_test_multi_raids) {
+ 		struct rpc_bdev_raid_create_ctx *req = g_rpc_req;
+ 		if (strcmp(name, "superblock") == 0) {
+@@ -852,6 +870,8 @@ create_test_req(struct rpc_bdev_raid_create_ctx *r, const char *raid_name,
+ 	r->strip_size_kb = (g_strip_size * g_block_len) / 1024;
+ 	r->raid_level = 123;
+ 	r->superblock = superblock_enabled;
++	r->membership_barrier = false;
++	r->barrier_hold_ms = 0;
+ 	r->base_bdevs.count = g_max_base_drives;
+ 	for (i = 0; i < g_max_base_drives; i++, bbdev_idx++) {
+ 		snprintf(name, 16, "%s%u%s", "Nvme", bbdev_idx, "n1");
+@@ -1791,6 +1811,249 @@ test_raid_io_split(void)
+ 	reset_globals();
+ }
+ 
++static void
++ut_barrier_confirm_cb(void *ctx, int status)
++{
++	int *rc = ctx;
++
++	*rc = status;
++}
++
++static void
++test_raid_membership_barrier(void)
++{
++	struct rpc_bdev_raid_create_ctx req;
++	struct rpc_bdev_raid_delete_ctx destroy_req;
++	struct raid_bdev *pbdev;
++	struct spdk_io_channel *ch;
++	struct raid_bdev_io_channel *raid_ch;
++	struct spdk_bdev_io *bdev_io;
++	struct raid_bdev_io *raid_io, *unknown;
++	struct spdk_bdev_io *unknown_io;
++	struct raid_base_bdev_info *lost;
++	uint32_t count;
++	int rc;
++
++	set_globals();
++	CU_ASSERT(raid_bdev_init() == 0);
++
++	create_raid_bdev_create_req(&req, "raid1", 0, true, 0, false);
++	rpc_bdev_raid_create(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	verify_raid_bdev(&req, true, SPDK_BDEV_RAID_STATE_ONLINE);
++	pbdev = raid_bdev_find_by_name("raid1");
++	SPDK_CU_ASSERT_FATAL(pbdev != NULL);
++	SPDK_CU_ASSERT_FATAL(pbdev->num_base_bdevs >= 4);
++	lost = &pbdev->base_bdev_info[1];
++
++	/* off: no loss is counted, and confirm is refused */
++	raid_bdev_barrier_note_loss(pbdev, lost);
++	CU_ASSERT(pbdev->barrier.fail_seq == 0);
++	CU_ASSERT(lost->barrier_seq == 0);
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 0, ut_barrier_confirm_cb, &rc) == -EINVAL);
++	CU_ASSERT(raid_bdev_barrier_fail(pbdev, ut_barrier_confirm_cb, &rc) == -EINVAL);
++
++	/* the test module is not raid1: switch the barrier on as raid_bdev_create does */
++	pbdev->barrier.enabled = true;
++	pbdev->barrier.hold_ms = 0;
++
++	ch = spdk_get_io_channel(pbdev);
++	SPDK_CU_ASSERT_FATAL(ch != NULL);
++	raid_ch = spdk_io_channel_get_ctx(ch);
++	bdev_io = calloc(1, sizeof(struct spdk_bdev_io) + sizeof(struct raid_bdev_io));
++	SPDK_CU_ASSERT_FATAL(bdev_io != NULL);
++	bdev_io_initialize(bdev_io, ch, &pbdev->bdev, 0, 1, SPDK_BDEV_IO_TYPE_WRITE);
++	raid_io = (struct raid_bdev_io *)bdev_io->driver_ctx;
++
++#define UT_BARRIER_WRITE(degraded_, status_) do { \
++		raid_bdev_io_init(raid_io, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 0, 1, NULL, 0, NULL, NULL, NULL); \
++		raid_io->barrier.degraded = (degraded_); \
++		raid_bdev_io_complete(raid_io, (status_)); \
++	} while (0)
++
++	/* no loss yet: a degraded write acknowledges */
++	count = g_io_comp_count;
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 1);
++	CU_ASSERT(g_io_comp_status == true);
++
++	/* a loss, counted once per slot */
++	raid_bdev_barrier_note_loss(pbdev, lost);
++	raid_bdev_barrier_note_loss(pbdev, lost);
++	CU_ASSERT(pbdev->barrier.fail_seq == 1);
++	CU_ASSERT(lost->barrier_seq == 1);
++
++	/* every note is bracketed: a report taken while one is under way is not settled */
++	CU_ASSERT(pbdev->barrier.notes_started == 2);
++	CU_ASSERT(pbdev->barrier.notes_done == 2);
++	CU_ASSERT(raid_bdev_dump_info_json(pbdev, NULL) == 0);
++	CU_ASSERT(g_json_barrier_settled == 1);
++	CU_ASSERT(g_json_barrier_failed == 0);
++	pbdev->barrier.notes_started++;
++	CU_ASSERT(raid_bdev_dump_info_json(pbdev, NULL) == 0);
++	CU_ASSERT(g_json_barrier_settled == 0);
++	pbdev->barrier.notes_done++;
++	CU_ASSERT(raid_bdev_dump_info_json(pbdev, NULL) == 0);
++	CU_ASSERT(g_json_barrier_settled == 1);
++
++	/* a write that reached every base, and a failed one, complete; a degraded success is held */
++	count = g_io_comp_count;
++	UT_BARRIER_WRITE(false, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 1);
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_io_comp_count == count + 2);
++	CU_ASSERT(g_io_comp_status == false);
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 2);
++	CU_ASSERT(pbdev->barrier.held == 1);
++	CU_ASSERT(TAILQ_FIRST(&raid_ch->barrier_held) == raid_io);
++	CU_ASSERT(raid_io->barrier.seq == 1);
++	CU_ASSERT(raid_ch->barrier_poller == NULL);
++
++	/* a write whose failed base the raid could not identify fails rather than being held */
++	unknown_io = calloc(1, sizeof(struct spdk_bdev_io) + sizeof(struct raid_bdev_io));
++	SPDK_CU_ASSERT_FATAL(unknown_io != NULL);
++	bdev_io_initialize(unknown_io, ch, &pbdev->bdev, 0, 1, SPDK_BDEV_IO_TYPE_WRITE);
++	unknown = (struct raid_bdev_io *)unknown_io->driver_ctx;
++	raid_bdev_io_init(unknown, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 0, 1, NULL, 0, NULL, NULL, NULL);
++	unknown->barrier.degraded = true;
++	unknown->barrier.unknown = true;
++	raid_bdev_io_complete(unknown, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 3);
++	CU_ASSERT(g_io_comp_status == false);
++	CU_ASSERT(pbdev->barrier.held == 1);
++	free(unknown_io);
++	count++;
++
++	/* the slot cannot take a new base before its loss is confirmed: -EAGAIN, not -EBUSY */
++	CU_ASSERT(raid_bdev_barrier_take_slot(pbdev, lost) == -EAGAIN);
++
++	/* a confirm beyond the raid's seq fails; one at the confirmed seq releases nothing */
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 2, ut_barrier_confirm_cb, &rc) == -ERANGE);
++	rc = 1;
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 0, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_io_comp_count == count + 2);
++
++	/* confirming the loss releases the held write with its own status */
++	rc = 1;
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 1, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_io_comp_count == count + 3);
++	CU_ASSERT(g_io_comp_status == true);
++	CU_ASSERT(pbdev->barrier.held == 0);
++	CU_ASSERT(TAILQ_EMPTY(&raid_ch->barrier_held));
++	CU_ASSERT(pbdev->barrier.confirmed_seq == 1);
++
++	/* confirmed: a degraded write acknowledges again, and the slot may take a new base */
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 4);
++	CU_ASSERT(raid_bdev_barrier_take_slot(pbdev, lost) == 0);
++	CU_ASSERT(lost->barrier_seq == 0);
++	CU_ASSERT(lost->barrier_name == NULL);
++
++	/* a write held under a newer loss waits for that one's confirm */
++	raid_bdev_barrier_note_loss(pbdev, &pbdev->base_bdev_info[2]);
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(raid_io->barrier.seq == 2);
++	raid_bdev_barrier_note_loss(pbdev, &pbdev->base_bdev_info[0]);
++	CU_ASSERT(pbdev->barrier.fail_seq == 3);
++	count = g_io_comp_count;
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 1, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(g_io_comp_count == count);
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 2, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(g_io_comp_count == count + 1);
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 3, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++
++	/* hold_ms: a held write fails once it expires, and the poller goes with the last one */
++	pbdev->barrier.hold_ms = 100;
++	raid_bdev_barrier_note_loss(pbdev, &pbdev->base_bdev_info[3]);
++	count = g_io_comp_count;
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count);
++	CU_ASSERT(raid_ch->barrier_poller != NULL);
++	spdk_delay_us(50 * 1000);
++	poll_app_thread();
++	CU_ASSERT(g_io_comp_count == count);
++	spdk_delay_us(60 * 1000);
++	poll_app_thread();
++	CU_ASSERT(g_io_comp_count == count + 1);
++	CU_ASSERT(g_io_comp_status == false);
++	CU_ASSERT(pbdev->barrier.expired == 1);
++	CU_ASSERT(raid_ch->barrier_poller == NULL);
++
++	/* failing every channel's held writes, as going offline does */
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 1);
++	rc = 1;
++	CU_ASSERT(raid_bdev_barrier_drain_all(pbdev, true, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_io_comp_count == count + 2);
++	CU_ASSERT(g_io_comp_status == false);
++	CU_ASSERT(raid_ch->barrier_poller == NULL);
++
++	/* offline: what would be held fails at once */
++	pbdev->barrier.offline = true;
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 3);
++	CU_ASSERT(g_io_comp_status == false);
++	CU_ASSERT(TAILQ_EMPTY(&raid_ch->barrier_held));
++	pbdev->barrier.offline = false;
++
++	/* fail_membership: the held writes fail, and later ones fail at once, until a confirm */
++	pbdev->barrier.hold_ms = 0;
++	raid_bdev_barrier_note_loss(pbdev, lost);
++	CU_ASSERT(pbdev->barrier.fail_seq == 5);
++	count = g_io_comp_count;
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count);
++	rc = 1;
++	CU_ASSERT(raid_bdev_barrier_fail(pbdev, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(g_io_comp_count == count + 1);
++	CU_ASSERT(g_io_comp_status == false);
++	CU_ASSERT(raid_bdev_dump_info_json(pbdev, NULL) == 0);
++	CU_ASSERT(g_json_barrier_failed == 1);
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 2);
++	CU_ASSERT(g_io_comp_status == false);
++	CU_ASSERT(TAILQ_EMPTY(&raid_ch->barrier_held));
++	rc = 1;
++	CU_ASSERT(raid_bdev_barrier_confirm(pbdev, 5, ut_barrier_confirm_cb, &rc) == 0);
++	poll_app_thread();
++	CU_ASSERT(rc == 0);
++	CU_ASSERT(pbdev->barrier.failing == false);
++	CU_ASSERT(raid_bdev_dump_info_json(pbdev, NULL) == 0);
++	CU_ASSERT(g_json_barrier_failed == 0);
++	UT_BARRIER_WRITE(true, SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_comp_count == count + 3);
++	CU_ASSERT(g_io_comp_status == true);
++#undef UT_BARRIER_WRITE
++
++	free(bdev_io);
++	spdk_put_io_channel(ch);
++	poll_app_thread();
++	free_test_req(&req);
++
++	/* with the barrier, going offline drains every channel first: the delete completes async */
++	create_raid_bdev_delete_req(&destroy_req, "raid1", 0);
++	rpc_bdev_raid_delete(NULL, NULL);
++	poll_app_thread();
++	CU_ASSERT(g_rpc_err == 0);
++	verify_raid_bdev_present("raid1", false);
++
++	raid_bdev_exit();
++	base_bdevs_cleanup();
++	reset_globals();
++}
++
+ static int
+ test_new_thread_fn(struct spdk_thread *thread)
+ {
+@@ -1834,6 +2097,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid_io_split);
+ 	CU_ADD_TEST(suite, test_raid_process);
+ 	CU_ADD_TEST(suite, test_raid_process_with_qos);
++	CU_ADD_TEST(suite, test_raid_membership_barrier);
+ 
+ 	spdk_thread_lib_init(test_new_thread_fn, 0);
+ 	g_app_thread = spdk_thread_create("app_thread", NULL);
+diff --git a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+index 67cba9b14..915484c6b 100644
+--- a/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
++++ b/test/unit/lib/bdev/raid/raid1.c/raid1_ut.c
+@@ -15,6 +15,9 @@
+ static enum spdk_bdev_io_status g_io_status;
+ static struct spdk_bdev_desc *g_last_io_desc;
+ static spdk_bdev_io_completion_cb g_last_io_cb;
++static bool g_io_degraded;
++static bool g_io_unknown;
++static struct spdk_bdev_desc *g_fail_submit_desc;
+ 
+ DEFINE_STUB_V(raid_bdev_module_list_add, (struct raid_bdev_module *raid_module));
+ DEFINE_STUB_V(raid_bdev_module_stop_done, (struct raid_bdev *raid_bdev));
+@@ -56,6 +59,10 @@ spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc,
+ 			    struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
+ 			    spdk_bdev_io_completion_cb cb, void *cb_arg, struct spdk_bdev_ext_io_opts *opts)
+ {
++	if (desc == g_fail_submit_desc) {
++		return -EIO;
++	}
++
+ 	g_last_io_desc = desc;
+ 	g_last_io_cb = cb;
+ 
+@@ -68,6 +75,9 @@ raid_bdev_fail_base_bdev(struct raid_base_bdev_info *base_info)
+ 	base_info->is_failed = true;
+ }
+ 
++DEFINE_STUB_V(raid_bdev_barrier_note_loss, (struct raid_bdev *raid_bdev,
++		struct raid_base_bdev_info *base_info));
++
+ static int
+ test_setup(void)
+ {
+@@ -175,6 +185,8 @@ void
+ raid_test_bdev_io_complete(struct raid_bdev_io *raid_io, enum spdk_bdev_io_status status)
+ {
+ 	g_io_status = status;
++	g_io_degraded = raid_io->barrier.degraded;
++	g_io_unknown = raid_io->barrier.unknown;
+ 
+ 	put_raid_io(raid_io);
+ }
+@@ -270,6 +282,18 @@ _test_raid1_write_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 	struct spdk_bdev_io bdev_io = {};
+ 	bool bdev_io_success;
+ 
++	/* every completion succeeded: the write reached every base */
++	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
++	raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
++	raid1_submit_write_request(raid_io);
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		bdev_io.bdev = base_info->desc->bdev;
++		raid1_write_bdev_io_completion(&bdev_io, true, raid_io);
++	}
++	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_degraded == false);
++
+ 	/* first completion failed */
+ 	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
+ 	raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
+@@ -287,6 +311,7 @@ _test_raid1_write_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel
+ 		CU_ASSERT(base_info->is_failed == !bdev_io_success);
+ 	}
+ 	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_degraded == true);
+ 
+ 	/* all except first completion failed */
+ 	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
+@@ -327,6 +352,100 @@ test_raid1_write_error(void)
+ 	run_for_each_raid1_config(_test_raid1_write_error);
+ }
+ 
++static void
++_test_raid1_barrier_submit_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch)
++{
++	struct raid1_info *r1_info = raid_bdev->module_private;
++	struct raid_bdev_io *raid_io;
++	struct raid_base_bdev_info *base_info;
++	struct spdk_bdev_io bdev_io = {};
++
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		base_info->is_failed = false;
++	}
++	g_fail_submit_desc = raid_bdev->base_bdev_info[0].desc;
++
++	/* stock: slot 0 refuses the submission, and the request ends with every slot failed */
++	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
++	raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
++	raid1_submit_write_request(raid_io);
++	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(raid_bdev->base_bdev_info[0].is_failed == false);
++
++	/* membership barrier: slot 0 alone is failed, and the other bases take the write */
++	raid_bdev->barrier.enabled = true;
++	g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
++	raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
++	raid1_submit_write_request(raid_io);
++	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_PENDING);
++	CU_ASSERT(raid_bdev->base_bdev_info[0].is_failed == true);
++	CU_ASSERT(raid_io->base_bdev_io_submitted == raid_bdev->num_base_bdevs);
++	CU_ASSERT(raid_io->barrier.degraded == true);
++	RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++		if (raid_bdev_base_bdev_slot(base_info) == 0) {
++			continue;
++		}
++		CU_ASSERT(base_info->is_failed == false);
++		bdev_io.bdev = base_info->desc->bdev;
++		raid1_write_bdev_io_completion(&bdev_io, true, raid_io);
++	}
++	CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_io_degraded == true);
++
++	raid_bdev->barrier.enabled = false;
++	g_fail_submit_desc = NULL;
++}
++
++static void
++test_raid1_barrier_submit_error(void)
++{
++	run_for_each_raid1_config(_test_raid1_barrier_submit_error);
++}
++
++static void
++_test_raid1_barrier_unknown_base(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch)
++{
++	struct raid1_info *r1_info = raid_bdev->module_private;
++	struct raid_bdev_io *raid_io;
++	struct raid_base_bdev_info *base_info;
++	struct spdk_bdev_io bdev_io = {};
++	struct spdk_bdev unknown = {};
++	int pass;
++
++	/*
++	 * Slot 0's part fails from a bdev the raid cannot place (no base info). Stock: no base is
++	 * failed and the write acknowledges on the others. Membership barrier: the write is marked
++	 * to fail (bdev_raid.c fails it at completion), since the loss could name no slot.
++	 */
++	for (pass = 0; pass < 2; pass++) {
++		raid_bdev->barrier.enabled = pass == 1;
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			base_info->is_failed = false;
++		}
++		g_io_status = SPDK_BDEV_IO_STATUS_PENDING;
++		raid_io = get_raid_io(r1_info, raid_ch, SPDK_BDEV_IO_TYPE_WRITE, 64);
++		raid1_submit_write_request(raid_io);
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			bool first = raid_bdev_base_bdev_slot(base_info) == 0;
++
++			bdev_io.bdev = first ? &unknown : base_info->desc->bdev;
++			raid1_write_bdev_io_completion(&bdev_io, !first, raid_io);
++			CU_ASSERT(base_info->is_failed == false);
++		}
++		CU_ASSERT(g_io_status == SPDK_BDEV_IO_STATUS_SUCCESS);
++		CU_ASSERT(g_io_degraded == true);
++		CU_ASSERT(g_io_unknown == (pass == 1));
++	}
++
++	raid_bdev->barrier.enabled = false;
++}
++
++static void
++test_raid1_barrier_unknown_base(void)
++{
++	run_for_each_raid1_config(_test_raid1_barrier_unknown_base);
++}
++
+ static void
+ _test_raid1_read_error(struct raid_bdev *raid_bdev, struct raid_bdev_io_channel *raid_ch)
+ {
+@@ -520,6 +639,8 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_raid1_start);
+ 	CU_ADD_TEST(suite, test_raid1_read_balancing);
+ 	CU_ADD_TEST(suite, test_raid1_write_error);
++	CU_ADD_TEST(suite, test_raid1_barrier_submit_error);
++	CU_ADD_TEST(suite, test_raid1_barrier_unknown_base);
+ 	CU_ADD_TEST(suite, test_raid1_read_error);
+ 
+ 	allocate_threads(1);

@@ -105,6 +105,35 @@ in_sync) with zero acked-write loss — see
 `tests-replica-rebuild/replica-rebuild/README.md` for requirements and
 isolation rules.
 
+### SPDK on kind (`kind-spdk.sh`), and its single-host limits
+
+`./kind-spdk.sh` runs the SPDK suites against this tree on a 3-node kind
+cluster whose SPDK targets share one disk, as one LVM logical volume per node.
+The script's header has the environment variables.
+- **The disk.** A host with no spare disk can pass a loop device over a
+  file. `CONFIRM_WIPE` is then the backing file's path.
+- **A shared host.** `NODE_MEMORY` and `NODE_CPU_SHARES` cap the node
+  containers. Don't use a cpuset: spdk_tgt takes SPDK's default reactor mask,
+  CPU 0, and fails to start outside it.
+- **One kernel.** Every node's NVMe-oF kernel initiator lives in the host
+  kernel, and the nodes share its `/dev` and `/sys`. A node service that
+  stages a volume while another node's kernel controller for the same
+  volume is still live can find that controller and use it. It did once in
+  the barrier drill's runs, and the new node then read through the old
+  node's raid. Separate hosts don't share this.
+- **A read-only `/sys`.** A kind node mounts `/sys` read-only, so no node
+  service there can delete a kernel controller or set its
+  `fast_io_fail_tmo`. A controller left behind goes when the kernel gives up
+  reconnecting, at `ctrl_loss_tmo`.
+
+`SUITES=barrier` runs `kind-barrier-drill.sh`: the raid1 membership barrier
+(series patch 0014) with a frozen sync record, and a consumer fenced off
+when its volume moves. It needs `SPDK_BASE` built with 0014. The fenced drill
+reads back only once the old raid is gone, so no read can come through the
+old consumer's path. With `CONTROL=1` and `HELM_EXTRA="--set
+driver.membershipBarrier=disabled"`, it runs as a control: it passes when
+its checks catch the missing barrier.
+
 ### Pre-requisites
 
 Both StorageClasses must exist before running:

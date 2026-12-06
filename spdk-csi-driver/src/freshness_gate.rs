@@ -139,6 +139,25 @@ pub fn headed_for_direct_serve(
     total_replicas > 1 && attached_bases + rescuable_stale < 2
 }
 
+/// Does the membership barrier leave the gate nothing to defer for?
+///
+/// Under the barrier (series patch 0014, `membership_barrier.rs`) a raid
+/// acknowledges no write that missed a leg until the leg's loss is in the
+/// sync record, so every leg the record calls `in_sync` holds every acked
+/// write at ack time. An assembly that attaches one of them serves no
+/// trailing lineage, whichever writers are missing, and that includes the
+/// single-survivor direct serve. This is the configuration
+/// `docs/incremental-replica-rebuild.md` §5 verified: record-before-ack with
+/// the defer dropped held `Inv_NoNewLoss` on the zombie move, the consumer
+/// crash and the lost mark, where the defer's wait is itself a seam.
+///
+/// With no `in_sync` leg attached, the stage is headed for the forced-stale
+/// fallback, which serves stale legs alone. The model never stages that way,
+/// so the gate keeps that case.
+pub fn defer_dropped_by_barrier(barrier: bool, attached_in_sync: usize) -> bool {
+    barrier && attached_in_sync > 0
+}
+
 /// The gate. `missing` is the set of recorded/corroborated writer legs that
 /// did not attach this tick; `deadline_passed` is the persisted wall-clock
 /// defer bound (driver.rs owns the annotation).
@@ -470,6 +489,20 @@ mod tests {
         // Three legs down to one, nothing rescuable: still the degrade.
         assert!(headed_for_direct_serve(3, 1, 0));
         assert!(!headed_for_direct_serve(3, 2, 0));
+    }
+
+    #[test]
+    fn the_barrier_drops_the_defer_only_while_an_in_sync_leg_attaches() {
+        // One in-sync leg attached under the barrier holds every acked
+        // write: no defer, even headed for the direct serve.
+        assert!(defer_dropped_by_barrier(true, 1));
+        assert!(defer_dropped_by_barrier(true, 2));
+        // No in-sync leg attached: the forced-stale fallback would serve
+        // stale legs alone, so the gate keeps its defer.
+        assert!(!defer_dropped_by_barrier(true, 0));
+        // Without the barrier F36c is unchanged.
+        assert!(!defer_dropped_by_barrier(false, 1));
+        assert!(!defer_dropped_by_barrier(false, 0));
     }
 
     #[test]

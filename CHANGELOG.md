@@ -12,6 +12,79 @@ covered by the stability guarantee.
 
 ## [Unreleased]
 
+### Added
+
+- **The raid1 membership barrier: a lost leg is recorded before the
+  writes that missed it are acknowledged** (2026-12-05; series patch 0014,
+  `membership_barrier.rs`, chart `driver.membershipBarrier`, env
+  `FLINT_MEMBERSHIP_BARRIER`, default on).
+
+  Until now raid1 acknowledged a write that one leg missed, and the node
+  agent's 60 s monitor marked that leg stale a minute or more later. A
+  consumer crash or pod move inside that window let the next NodeStage
+  trust the record and assemble the leg that missed acknowledged writes
+  (§6's survivor divergence in `docs/incremental-replica-rebuild.md`,
+  `Inv_NoNewLoss` violated at depth 9).
+
+  Patch 0014 makes raid1 hold such a write until the loss is confirmed.
+  NodeStage creates every raid1 with the barrier and no timeout of its own
+  (`barrier_hold_ms: 0`, as md keeps a failed member's writes blocked
+  until its metadata is updated) when the node's spdk-tgt has the patch,
+  which it learns by probing `rpc_get_methods`. An older spdk-tgt is served
+  exactly as before. The node agent then works each raid that holds writes,
+  once a second, acting only on a settled report:
+  - **This node serves the volume** (its VolumeAttachment names this node):
+    the agent marks stale every in-sync leg no healthy base backs, then
+    confirms.
+  - **Another node serves it, the volume is detached, or the PV is gone:**
+    the agent fails the held writes, so a consumer the volume has left
+    acknowledges nothing.
+  - **The lookup fails:** the writes stay held.
+
+  With the barrier:
+  - the stage's assembly record write must land before the raid serves;
+  - F36c's last-writer defer is dropped while an in-sync leg attaches
+    (with none attached it defers as before);
+  - NodeUnstage confirms a pending loss before the unmount and returns
+    Unavailable while it can't. A raid whose held writes were already
+    failed, for a consumer the volume has left, unstages at once;
+  - hot rejoin and the maintenance drain skip a raid that holds writes.
+
+  The cost: one sync-record write per leg loss in the path of the writes
+  in flight, and a stall of those writes while the API server is
+  unreachable. The record shape is §5's arm (b), the configuration the
+  model verified (`Inv_NoNewLoss` held on the zombie move, the consumer
+  crash and the lost mark, with the defer dropped). Drilled on kind, with
+  a control run without the barrier; not yet on separate hosts.
+
+  Tests:
+  - `bdev_raid_ut` and `raid1_ut` (16 and 6 tests, valgrind clean) and
+    every suite `spdk-patches.sh test` runs;
+  - `scripts/spdk-barrier-live.sh` on an x86 image (writes held,
+    released, timed out and failed; a wrong-uuid confirm refused);
+  - `membership_barrier`, `replica_sync::healthy_set_*`,
+    `node_agent::barrier_step_tests`,
+    `freshness_gate::the_barrier_drops_the_defer_only_while_an_in_sync_leg_attaches`,
+    `hot_rejoin::a_raid_holding_writes_for_an_unrecorded_loss_waits_for_the_confirm`
+    and `membership_barrier::an_unstage_waits_only_for_a_loss_it_can_still_record`;
+  - `tests/system/kind-barrier-drill.sh` on kind (`kind-spdk.sh
+    SUITES=barrier`), two drills:
+    - **record:** the sync record frozen while the remote leg is cut. No
+      write was acknowledged until the record could be written; then the
+      leg read stale and every acknowledged write read back.
+    - **fenced:** the consumer's node lost its kubelet and the volume
+      moved. The old consumer's writes failed, none was acknowledged after
+      the move, and every write it had acknowledged read back on the new
+      node.
+
+    The drill found that the old node's unstage waited for ever; that is
+    fixed. The control (`CONTROL=1`, `driver.membershipBarrier: disabled`)
+    catches the missing barrier in both drills:
+    - **record:** 2,408 writes were acknowledged while the frozen record
+      still called the cut leg in sync.
+    - **fenced:** 32,014 of the 35,460 writes the old consumer
+      acknowledged were missing on the new node.
+
 ## [1.64.0] - 2026-11-24
 
 The CSI driver moves, and every image and chart moves with it. A
