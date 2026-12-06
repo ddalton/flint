@@ -105,6 +105,28 @@ in_sync) with zero acked-write loss — see
 `tests-replica-rebuild/replica-rebuild/README.md` for requirements and
 isolation rules.
 
+### SPDK on kind (`kind-spdk.sh`), and its single-host limits
+
+`./kind-spdk.sh` runs the SPDK suites against this tree on a 3-node kind
+cluster whose SPDK targets share one disk, as one LVM logical volume per node.
+The script's header has the environment variables.
+- **The disk.** A host with no spare disk can pass a loop device over a
+  file. `CONFIRM_WIPE` is then the backing file's path.
+- **A shared host.** `NODE_MEMORY` and `NODE_CPU_SHARES` cap the node
+  containers. Don't use a cpuset: spdk_tgt takes SPDK's default reactor mask,
+  CPU 0, and fails to start outside it.
+- **One kernel.** Every node's NVMe-oF kernel initiator lives in the host
+  kernel, and the nodes share its `/dev` and `/sys`. A node service that
+  stages a volume while another node's kernel controller for the same
+  volume is still live finds that controller and uses it. So a drill that
+  keeps an old consumer running while the volume moves reads, on the new
+  node, through the old node's raid. Separate hosts don't share this.
+
+`SUITES=barrier` runs `kind-barrier-drill.sh`: the raid1 membership barrier
+(series patch 0014) with a frozen sync record, and a consumer fenced off
+when its volume moves. It needs `SPDK_BASE` built with 0014, and the fenced
+drill reads back only after the old consumer's controller is gone.
+
 ### Pre-requisites
 
 Both StorageClasses must exist before running:

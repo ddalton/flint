@@ -46,15 +46,17 @@ covered by the stability guarantee.
   - F36c's last-writer defer is dropped while an in-sync leg attaches
     (with none attached it defers as before);
   - NodeUnstage confirms a pending loss before the unmount and returns
-    Unavailable while it can't;
+    Unavailable while it can't. A raid whose held writes were already
+    failed, for a consumer the volume has left, unstages at once;
   - hot rejoin and the maintenance drain skip a raid that holds writes.
 
   The cost: one sync-record write per leg loss in the path of the writes
   in flight, and a stall of those writes while the API server is
   unreachable. The record shape is §5's arm (b), the configuration the
   model verified (`Inv_NoNewLoss` held on the zombie move, the consumer
-  crash and the lost mark, with the defer dropped). Not yet drilled on a
-  cluster.
+  crash and the lost mark, with the defer dropped). Drilled on kind; not
+  yet on separate hosts, and not yet against a control run without the
+  barrier.
 
   Tests:
   - `bdev_raid_ut` and `raid1_ut` (16 and 6 tests, valgrind clean) and
@@ -63,9 +65,21 @@ covered by the stability guarantee.
     released, timed out and failed; a wrong-uuid confirm refused);
   - `membership_barrier`, `replica_sync::healthy_set_*`,
     `node_agent::barrier_step_tests`,
-    `freshness_gate::the_barrier_drops_the_defer_only_while_an_in_sync_leg_attaches`
-    and
-    `hot_rejoin::a_raid_holding_writes_for_an_unrecorded_loss_waits_for_the_confirm`.
+    `freshness_gate::the_barrier_drops_the_defer_only_while_an_in_sync_leg_attaches`,
+    `hot_rejoin::a_raid_holding_writes_for_an_unrecorded_loss_waits_for_the_confirm`
+    and `membership_barrier::an_unstage_waits_only_for_a_loss_it_can_still_record`;
+  - `tests/system/kind-barrier-drill.sh` on kind (`kind-spdk.sh
+    SUITES=barrier`), two drills:
+    - **record:** the sync record frozen while the remote leg is cut. No
+      write was acknowledged until the record could be written; then the
+      leg read stale and every acknowledged write read back.
+    - **fenced:** the consumer's node lost its kubelet and the volume
+      moved. The old consumer's writes failed, none was acknowledged after
+      the move, and every write it had acknowledged read back on the new
+      node.
+
+    The drill found that the old node's unstage waited for ever; that is
+    fixed.
 
 ## [1.64.0] - 2026-11-24
 
