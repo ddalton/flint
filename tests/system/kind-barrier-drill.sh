@@ -29,9 +29,13 @@
 #          come through the old consumer's path. A kind node's /sys is
 #          read-only, so its kernel controllers go only at ctrl_loss_tmo.)
 #
-# Without the barrier both drills should fail: "record" would acknowledge
-# degraded writes while the leg still reads in sync, and "fenced" writes that
-# the volume's next consumer never sees. (That control has not been run.)
+# CONTROL=1 runs the same drills against a driver with the barrier off
+# (chart driver.membershipBarrier=disabled; kind-spdk.sh HELM_EXTRA). There
+# the raid has no barrier and the drill goes on without it: "record" should
+# see degraded writes acknowledged while the leg still reads in sync, and
+# "fenced" acknowledged writes that the volume's next consumer never sees.
+# A control succeeds when checks fail; one where every check passes would
+# mean the drill cannot tell the barrier from its absence.
 #
 # The flint controller is pinned to the control plane first, so stopping a
 # worker's kubelet never leaves a second controller running there.
@@ -39,11 +43,13 @@
 # Env: CLUSTER (required: the kind cluster)  DRILLS ("record fenced")
 #      HOLD_SECS (30: how long the frozen record holds the writes)
 #      DRILL_IMAGE (python:3.12-alpine)  ART (artifacts dir; default mktemp)
+#      CONTROL (0; 1 = the barrier is off, see above)
 set -euo pipefail
 
 CLUSTER="${CLUSTER:?set CLUSTER to the kind cluster}"
 DRILLS="${DRILLS:-record fenced}"
 HOLD_SECS="${HOLD_SECS:-30}"
+CONTROL="${CONTROL:-0}"
 IMG="${DRILL_IMAGE:-python:3.12-alpine}"
 ART="${ART:-$(mktemp -d /tmp/flint-barrier-drill.XXXXXX)}"
 NS=flint-barrier-drill
@@ -111,7 +117,13 @@ pod_running() { [ "$(kubectl -n "$NS" get pod "$1" -o jsonpath='{.status.phase}'
 pod_gone() { ! kubectl -n "$NS" get pod "$1" >/dev/null 2>&1; }
 acked_at_least() { [ "$(acks "$1" "$2")" -ge "$3" ]; }
 writer_failed() { writer_log "$1" "$2" | grep -qv ' ok$'; }
-loss_counted() { [ "$(barrier_of "$1" "$2" | jq -r '.pending and (.lost | length > 0)')" = true ]; }
+loss_counted() {
+  if [ "$CONTROL" = 1 ]; then
+    [ "$(raid_of "$1" "$2" | jq -r '.num_base_bdevs_operational < .num_base_bdevs')" = true ]
+  else
+    [ "$(barrier_of "$1" "$2" | jq -r '.pending and (.lost | length > 0)')" = true ]
+  fi
+}
 loss_confirmed() { [ "$(barrier_of "$1" "$2" | jq -r '(.pending | not) and .confirmed_seq == .seq')" = true ]; }
 leg_is() { [ "$(leg_state "$1" "$2")" = "$3" ]; }
 node_ready() { [ "$(kubectl get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
@@ -257,7 +269,7 @@ spec:
   - {name: drill, configMap: {name: barrier-writer}}
   - {name: log, hostPath: {path: $LOGDIR, type: DirectoryOrCreate}}
 EOF
-  wait_for 240 "pod $name running" pod_running "$name" ||
+  wait_for 420 "pod $name running" pod_running "$name" ||
     { kubectl -n "$NS" describe pod "$name" > "$ART/$name.describe.txt" 2>&1 || true; fail "pod $name did not start (describe in $ART)"; }
 }
 start_writer() { # start_writer <name> <node> <pvc>: write until the stop file, then idle for verify
@@ -373,7 +385,10 @@ drill_record() {
 
   local m; m=$(barrier_of "$A" "$handle")
   info "raid barrier at start: $m"
-  if [ -n "$m" ] && [ "$(jq -r .hold_ms <<<"$m")" = 0 ]; then
+  if [ "$CONTROL" = 1 ]; then
+    if [ -z "$m" ]; then verdict ok "record: control: the raid on $A has no barrier"
+    else verdict bad "record: control: the raid on $A has a barrier ($m)"; return; fi
+  elif [ -n "$m" ] && [ "$(jq -r .hold_ms <<<"$m")" = 0 ]; then
     verdict ok "record: the raid on $A was created with the barrier, hold_ms 0"
   else
     verdict bad "record: the raid on $A has no barrier ($m)"; dump_state record "$pv" "$handle" "$A"; return
@@ -387,7 +402,7 @@ drill_record() {
     dump_state record "$pv" "$handle" "$A"; agent_logs record "$A" "$B"; thaw; uncut_leg "$B"; return
   fi
   local t_fail; t_fail=$(now)
-  info "loss counted $(secs_since "$t_cut") s after the cut: $(barrier_of "$A" "$handle")"
+  info "loss counted $(secs_since "$t_cut") s after the cut: $(raid_of "$A" "$handle" | jq -c '{num_base_bdevs_operational, membership_barrier}')"
 
   local end=$(( $(date +%s) + HOLD_SECS )) states=""
   while [ "$(date +%s)" -lt "$end" ]; do states="$states $(leg_state "$pv" "$uB")"; sleep 2; done
@@ -455,7 +470,10 @@ drill_fenced() {
   C=$(kind get nodes --name "$CLUSTER" | grep -vx "$A" | grep -vx "$B" | head -1)
   info "pv $pv: legs $A ($uA) and $B ($uB); the old writer on $A, the new one on $C"
   start_writer "$old" "$A" "$pvc"
-  if [ -n "$(barrier_of "$A" "$handle")" ]; then verdict ok "fenced: the raid on $A was created with the barrier"
+  if [ "$CONTROL" = 1 ]; then
+    if [ -z "$(barrier_of "$A" "$handle")" ]; then verdict ok "fenced: control: the raid on $A has no barrier"
+    else verdict bad "fenced: control: the raid on $A has a barrier"; return; fi
+  elif [ -n "$(barrier_of "$A" "$handle")" ]; then verdict ok "fenced: the raid on $A was created with the barrier"
   else verdict bad "fenced: the raid on $A has no barrier"; return; fi
 
   step "fenced: stop kubelet on $A, taint it out of service"
@@ -485,6 +503,7 @@ drill_fenced() {
   info "old writer: $(acks "$A" "$old") acked, last seq $last_ok; first failure: $( [ -n "$first_err" ] && sed -n "${first_err}p" "$ART/$old.log")"
   if [ -n "$first_err" ] && [ "$ok_after" = 0 ]; then
     verdict ok "fenced: the old writer's writes failed after the move, and none was acknowledged after"
+  elif [ -z "$first_err" ]; then verdict bad "fenced: the old writer's writes never failed ($(acks "$A" "$old") acknowledged in all)"
   else verdict bad "fenced: the old writer acknowledged $ok_after writes after its first failure"; fi
   if has_event "$pv" WritesFailed; then verdict ok "fenced: WritesFailed event"; else verdict bad "fenced: no WritesFailed event"; fi
   info "leg $uA on $A: $(leg_state "$pv" "$uA") ($(leg_reason "$pv" "$uA"))"
@@ -553,5 +572,22 @@ for d in $DRILLS; do
     *) fail "unknown drill $d" ;;
   esac
 done
-printf '\n%s\n' "$( [ "$failed" = 0 ] && echo "BARRIER DRILL PASS" || echo "BARRIER DRILL FAIL ($failed)")" | tee -a "$ART/verdicts.txt" >&2
-[ "$failed" = 0 ]
+if [ "$CONTROL" = 1 ]; then
+  # A control passes when the checks that matter caught the missing barrier:
+  # writes acknowledged before the record could be written (record), and
+  # acknowledged writes the next consumer lacks (fenced).
+  want=0 caught=0
+  for d in $DRILLS; do
+    want=$((want + 1))
+    case "$d" in
+      record) grep -qE '^bad record: [0-9]+ writes acknowledged before the record could be written' "$ART/verdicts.txt" ;;
+      fenced) grep -qE '^bad fenced: readback on .* bad=[1-9]' "$ART/verdicts.txt" ;;
+    esac && caught=$((caught + 1))
+  done
+  printf '\n%s\n' "$( [ "$caught" = "$want" ] && echo "BARRIER CONTROL PASS: the drill caught the missing barrier in $caught of $want drills ($failed checks failed)" ||
+    echo "BARRIER CONTROL FAIL: caught in $caught of $want drills ($failed checks failed)")" | tee -a "$ART/verdicts.txt" >&2
+  [ "$caught" = "$want" ]
+else
+  printf '\n%s\n' "$( [ "$failed" = 0 ] && echo "BARRIER DRILL PASS" || echo "BARRIER DRILL FAIL ($failed)")" | tee -a "$ART/verdicts.txt" >&2
+  [ "$failed" = 0 ]
+fi

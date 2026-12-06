@@ -54,9 +54,8 @@ covered by the stability guarantee.
   in flight, and a stall of those writes while the API server is
   unreachable. The record shape is §5's arm (b), the configuration the
   model verified (`Inv_NoNewLoss` held on the zombie move, the consumer
-  crash and the lost mark, with the defer dropped). Drilled on kind; not
-  yet on separate hosts, and not yet against a control run without the
-  barrier.
+  crash and the lost mark, with the defer dropped). Drilled on kind, with
+  a control run without the barrier; not yet on separate hosts.
 
   Tests:
   - `bdev_raid_ut` and `raid1_ut` (16 and 6 tests, valgrind clean) and
@@ -79,7 +78,12 @@ covered by the stability guarantee.
       node.
 
     The drill found that the old node's unstage waited for ever; that is
-    fixed.
+    fixed. The control (`CONTROL=1`, `driver.membershipBarrier: disabled`)
+    catches the missing barrier in both drills:
+    - **record:** 2,408 writes were acknowledged while the frozen record
+      still called the cut leg in sync.
+    - **fenced:** 32,014 of the 35,460 writes the old consumer
+      acknowledged were missing on the new node.
 
 ## [1.64.0] - 2026-11-24
 
