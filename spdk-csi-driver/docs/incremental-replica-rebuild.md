@@ -2277,12 +2277,36 @@ that cannot reach the API server stalls; it does not lose durability.
 - `scripts/spdk-barrier-live.sh` on an x86 image: real writes held,
   confirmed, timed out and failed;
 - the driver's unit tests (`membership_barrier`, `replica_sync`,
-  `node_agent::barrier_step_tests`, `hot_rejoin`, `freshness_gate`).
+  `node_agent::barrier_step_tests`, `hot_rejoin`, `freshness_gate`);
+- `tests/system/kind-barrier-drill.sh` on kind. It ran on troveval on
+  2026-12-05, with images of `a30dc8a6` carrying 0014, on two-replica block
+  volumes:
+  - **record.** A ValidatingAdmissionPolicy froze the sync record, and the
+    remote leg's NVMe-oF was dropped. The raid counted the loss 40 s after
+    the cut. For the 30 s the record stayed frozen, no write was
+    acknowledged, the leg read `in_sync`, and `WritesHeld` fired. After the
+    thaw the leg was marked stale ("membership barrier seq 1"), and the held
+    writes completed 4.9 s later. All 766 acknowledged writes read back.
+  - **fenced.** Kubelet was stopped on the consumer's node, the node was
+    given the out-of-service taint, and the volume moved to the third node
+    with the old writer still running. Staging there fenced the old
+    consumer off the remote leg. Its next write failed with EIO 21.7 s
+    after it was issued, and no later write was acknowledged
+    (`WritesFailed`). Its leg was recorded stale. When the old node came
+    back, its unstage went through. All 3,191 writes the old consumer had
+    acknowledged read back on the new node through a fresh stage, and the
+    new node served writes.
+  - **The bug it found.** That unstage had waited for ever on a raid whose
+    writes were already failed. It is fixed:
+    `membership_barrier::unstage_may_proceed`.
 
 Not yet:
-- a kind or cloud drill that cuts a leg under a write stream and checks
-  the record before the acknowledgement;
-- the same drill for a fenced consumer, checking that its writes fail.
+- a control run without the barrier, showing that the drill's checks catch
+  the loss;
+- a cloud drill on separate hosts. kind's nodes share one kernel
+  (`tests/system/README.md`), and troveval runs with `nvme_core.io_timeout`
+  at its maximum, as AWS images do. A host with the 30 s default would time
+  out a write held longer than that, then retry it.
 
 ### The guarantee, and the correction
 
