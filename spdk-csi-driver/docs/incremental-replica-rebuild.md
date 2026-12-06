@@ -2299,10 +2299,18 @@ that cannot reach the API server stalls; it does not lose durability.
   - **The bug it found.** That unstage had waited for ever on a raid whose
     writes were already failed. It is fixed:
     `membership_barrier::unstage_may_proceed`.
+  - **The control** (`CONTROL=1`, chart `driver.membershipBarrier:
+    disabled`, the same images). Both drills caught the missing barrier:
+    - In "record", the raid dropped the leg 39 s after the cut and went on
+      acknowledging: 2,408 writes were acknowledged while the frozen record
+      still called the leg `in_sync`. The 60 s monitor marked it stale only
+      after the thaw.
+    - In "fenced", the old consumer's writes never failed, and 32,014 of
+      the 35,460 it acknowledged were missing on the new node. They had
+      landed on its own leg alone. The new node's stage waited out F36c's
+      180 s defer first; without the barrier, that defer is back.
 
 Not yet:
-- a control run without the barrier, showing that the drill's checks catch
-  the loss;
 - a cloud drill on separate hosts. kind's nodes share one kernel
   (`tests/system/README.md`), and troveval runs with `nvme_core.io_timeout`
   at its maximum, as AWS images do. A host with the 30 s default would time

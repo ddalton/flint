@@ -118,14 +118,21 @@ The script's header has the environment variables.
 - **One kernel.** Every node's NVMe-oF kernel initiator lives in the host
   kernel, and the nodes share its `/dev` and `/sys`. A node service that
   stages a volume while another node's kernel controller for the same
-  volume is still live finds that controller and uses it. So a drill that
-  keeps an old consumer running while the volume moves reads, on the new
-  node, through the old node's raid. Separate hosts don't share this.
+  volume is still live can find that controller and use it. It did once in
+  the barrier drill's runs, and the new node then read through the old
+  node's raid. Separate hosts don't share this.
+- **A read-only `/sys`.** A kind node mounts `/sys` read-only, so no node
+  service there can delete a kernel controller or set its
+  `fast_io_fail_tmo`. A controller left behind goes when the kernel gives up
+  reconnecting, at `ctrl_loss_tmo`.
 
 `SUITES=barrier` runs `kind-barrier-drill.sh`: the raid1 membership barrier
 (series patch 0014) with a frozen sync record, and a consumer fenced off
-when its volume moves. It needs `SPDK_BASE` built with 0014, and the fenced
-drill reads back only after the old consumer's controller is gone.
+when its volume moves. It needs `SPDK_BASE` built with 0014. The fenced drill
+reads back only once the old raid is gone, so no read can come through the
+old consumer's path. With `CONTROL=1` and `HELM_EXTRA="--set
+driver.membershipBarrier=disabled"`, it runs as a control: it passes when
+its checks catch the missing barrier.
 
 ### Pre-requisites
 
