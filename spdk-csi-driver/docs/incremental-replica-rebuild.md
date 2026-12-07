@@ -2213,6 +2213,46 @@ covered:
   rules out. So the arms run with it off. Under record-before-ack its
   marks are redundant.
 
+**The capture, the resize, and both faults at once (2026-12-07).** Both
+gaps above are closed in the model:
+- **The capture as shipped.** `FlintCatchupSG` rev 21 gates the capture
+  as the code does (the raid online, every configured base a record
+  writer), and rev 22 makes its write best effort with no trust confirm.
+  The code's capture reaches the same states as the capture off, at every
+  arm both ran, so the 2026-12-06 results cover it.
+- **The crash and the zombie move together,** the proof's setting. The
+  record shape holds at two and three replicas (so far up to three
+  replicas, two failures, two epochs: 441,531,712 states; three epochs is
+  queued).
+- **The resize, as the code does it with no stamp.** Rev 22 models:
+  - no reserve and no move;
+  - the belt checked once, when the request starts;
+  - the legs grown one at a time, each with a best-effort high-water
+    write;
+  - the leg-size guard on every stage, the moved pod's restage included,
+    with its floor max(capacity, high-water) skipped when the PV read
+    fails;
+  - NodeExpandVolume's fs grow as a write through the raid.
+
+  Every arm holds the data and resize invariants at two replicas. The
+  same arms fail with no barrier (`Inv_NoNewLoss`), with no guard
+  (`Inv_ShortNeverServes`), and with the fs grown before the request is
+  acked (`Inv_FsLegsFit`). Rev 19's late-node finding (F2) needs no fix
+  here, unlike in the stamp shape. A NodeExpandVolume that runs during a
+  later request can grow the fs past an in-sync leg the raid has dropped,
+  but growing an fs is itself a write, and the barrier holds every write
+  until that leg is marked stale. Three replicas are queued.
+
+Results: `formal/results/2026-12-07-record-r21/` and
+`formal/results/2026-12-07-record-resize/RESULTS.md`. That file also
+records a liveness gap in SPDK, which the model doesn't cover:
+`raid1_resize` sizes the array from every open base, so a grow during
+0014's hold keeps the old size, and nothing re-runs the resize when the
+lost base goes. The proof of the record shape has begun: the invariant's
+44 conjuncts hold from Init up to three replicas and two failures
+(`formal/results/2026-12-07-record-peel/`; plan:
+`formal/FlintCatchupRProof-PLAN.md`).
+
 **SPDK** (series patch 0014):
 - **Create.** `bdev_raid_create` takes `membership_barrier` (raid1 only)
   and `barrier_hold_ms`.

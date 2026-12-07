@@ -57,7 +57,12 @@ covered by the stability guarantee.
   crash and the lost mark, with the defer dropped). Checked again on the
   model's final rules at two and three replicas, with up to two failures,
   over the full space, up to 8.8 B states; without the barrier the same
-  arms fail at depth 6 or 7. Resize is not yet modelled for this shape.
+  arms fail at depth 6 or 7. The model has since added the unstage
+  capture as shipped, the crash with the zombie move, and the volume
+  resize as the code does it with no stamp (leg-size guard on every
+  stage, high-water floor, fs grown behind the barrier). All of it holds
+  at two replicas, and the capture and the two faults also hold at three;
+  the resize at three replicas is queued. A proof of the shape has begun.
   Drilled on kind, with a control run without the barrier; not yet on
   separate hosts.
 
