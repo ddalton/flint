@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let proxy = match &cfg.kube {
         None => Proxy::new(&cfg).await.map_err(anyhow::Error::msg)?,
         Some(k) => {
-            let client = kube::Client::try_default().await?;
+            let client = spdk_csi_driver::kube_client().await?;
             let p = Proxy::new_with(&cfg, std::sync::Arc::new(KubeWaker { client: client.clone() }))
                 .await
                 .map_err(anyhow::Error::msg)?;

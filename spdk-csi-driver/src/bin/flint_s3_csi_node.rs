@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
     spdk_csi_driver::install_crypto_provider();
 
     let mut cfg = Config::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let client = kube::Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
     match Api::<k8s_openapi::api::core::v1::Node>::all(client.clone()).get(&cfg.node_name).await {
         Ok(n) => cfg.node_uid = n.metadata.uid,
         Err(e) => warn!("cannot read Node {} (workers will carry no ownerReference): {e}", cfg.node_name),

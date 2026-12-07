@@ -290,7 +290,7 @@ pub async fn watch(nodes: &'static AttachedNodes, pv: String, domain: Option<Str
     // refused forever. See `crate::install_crypto_provider`.
     crate::install_crypto_provider();
     let client = loop {
-        match kube::Client::try_default().await {
+        match crate::kube_client().await {
             Ok(c) => break c,
             Err(e) => {
                 tracing::error!("❌ {ENV}: no Kubernetes API ({e}); every node is refused until it answers");
@@ -383,7 +383,7 @@ pub async fn watch_pnfs(nodes: &'static AttachedNodes, volumes: Option<&'static 
 
     crate::install_crypto_provider();
     let client = loop {
-        match kube::Client::try_default().await {
+        match crate::kube_client().await {
             Ok(c) => break c,
             Err(e) => {
                 tracing::error!("❌ {ENV}: no Kubernetes API ({e}); every node is refused until it answers");

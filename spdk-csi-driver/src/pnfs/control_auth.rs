@@ -122,7 +122,7 @@ impl Reviewer for KubeReviewer {
         use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec};
         let api: kube::Api<TokenReview> = kube::Api::all(self.client.clone());
         let tr = TokenReview {
-            spec: TokenReviewSpec { token: Some(token.to_string()), audiences: Some(vec![self.audience.to_string()]) },
+            spec: TokenReviewSpec { token: token.to_string(), audiences: Some(vec![self.audience.to_string()]) },
             ..Default::default()
         };
         let created = api.create(&kube::api::PostParams::default(), &tr).await;
@@ -227,7 +227,7 @@ pub async fn policy_from_env(audience: &'static str) -> Result<Option<Arc<Policy
         .or_else(|| std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace").ok())
         .map(|n| n.trim().to_string())
         .ok_or_else(|| format!("{MODE_ENV}=serviceaccount needs POD_NAMESPACE"))?;
-    let client = kube::Client::try_default().await.map_err(|e| format!("{MODE_ENV}: no Kubernetes API: {e}"))?;
+    let client = crate::kube_client().await.map_err(|e| format!("{MODE_ENV}: no Kubernetes API: {e}"))?;
     Ok(Some(Policy::new(Arc::new(KubeReviewer { client, audience, namespace }))))
 }
 

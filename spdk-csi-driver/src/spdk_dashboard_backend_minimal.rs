@@ -3618,7 +3618,7 @@ pub async fn start_minimal_dashboard_backend(port: u16) -> Result<(), Box<dyn st
     println!("🚀 [MINIMAL_DASHBOARD] Starting minimal state dashboard backend on port {}", port);
     println!("   Architecture: Cache-free, parallel node queries for real-time data");
     
-    let kube_client = Client::try_default().await?;
+    let kube_client = crate::kube_client().await?;
     let target_namespace = get_current_namespace().await?;
     
     let app_state = AppState {

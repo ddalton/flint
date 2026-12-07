@@ -35,7 +35,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Secret, Servi
 use kube::runtime::events::{Recorder, Reporter};
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{watcher, Controller};
-use kube::{Api, Client, ResourceExt};
+use kube::{Api, ResourceExt};
 use spdk_csi_driver::lite_operator::{bootstrap, conflict, crd::{FlintShare, IdleSpec}, error_chain, trigger_backoff, reconcile, render};
 use spdk_csi_driver::orchestrator_lease::{self, KubeLeaseOps, LeaseConfig};
 use tracing::{info, warn};
@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
     // the process default has to be chosen explicitly or the client
     // construction below panics outright.
     spdk_csi_driver::install_crypto_provider();
-    let client = Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
 
     if args.manage_crd {
         match bootstrap::ensure_crd(&client).await? {

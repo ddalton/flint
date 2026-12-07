@@ -37,7 +37,7 @@ use std::time::Duration;
 use clap::Parser;
 use futures::StreamExt;
 use kube::runtime::{reflector, watcher, WatchStreamExt};
-use kube::{Api, Client};
+use kube::Api;
 use spdk_csi_driver::lite_gateway::derive::{self, Binding, Minter};
 use spdk_csi_driver::forge_operator::crd::FlintRepo;
 use warp::Filter;
@@ -325,7 +325,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let _refresher = inbound.as_ref().map(|i| token::spawn_refresher(i.clone()));
 
-    let client = Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
 
     // The file API, and everything it needs. In git-only mode NOTHING
     // in here runs: no `FlintShare` list, no watch, no cache — so a
@@ -697,7 +697,7 @@ async fn derive_for(minter: &Minter, r#ref: &str) -> anyhow::Result<String> {
     let (ns, name) = r#ref
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("--derive-for wants <namespace>/<name>, got {ref:?}", r#ref = r#ref))?;
-    let client = Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
     let share = kube::Api::<FlintShare>::namespaced(client, ns)
         .get(name)
         .await

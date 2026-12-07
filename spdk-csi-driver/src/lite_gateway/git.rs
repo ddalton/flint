@@ -274,7 +274,7 @@ impl Reviewer for KubeReviewer {
         let api: Api<TokenReview> = Api::all(self.client.clone());
         let tr = TokenReview {
             spec: TokenReviewSpec {
-                token: Some(token.to_string()),
+                token: token.to_string(),
                 audiences: Some(vec![self.audience.clone()]),
             },
             ..Default::default()

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use kube::{Api, Client};
+use kube::Api;
 use k8s_openapi::api::core::v1::ConfigMap;
 use tracing::{debug, info};
 
@@ -15,7 +15,7 @@ pub struct ReservedDevices {
 impl ReservedDevices {
     /// Load reserved devices from ConfigMap
     pub async fn load(namespace: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let client = Client::try_default().await?;
+        let client = crate::kube_client().await?;
         let configmaps: Api<ConfigMap> = Api::namespaced(client, namespace);
 
         let mut reserved_pci_addresses = HashSet::new();
