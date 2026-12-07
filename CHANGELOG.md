@@ -198,6 +198,15 @@ covered by the stability guarantee.
     the lite operator's `controller error:` line gives the watch failure
     once, where kube 3 needed the source chain to show it at all.
   - The restart gate ran again on a driver built with kube 4.2.1.
+- **serde_json 1.0.157 in every lockfile, for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650** (2026-12-07; the six `Cargo.lock`s that have it).
+  Both came out on 2026-12-06 and turn on serde_json's private `RawValue`
+  marker key in untrusted input: one lets a `RawValue` deserialized from a
+  `Map` hold text that is not a single JSON value, the other gets past the
+  128-level nesting limit and can overflow the stack while parsing a
+  `Value`. flint parses JSON from the network (the S3 and lite gateway
+  APIs, the node agent's), so these are fixed, not accepted. The driver
+  moves from 1.0.140, the other crates from 1.0.151.
 
 ## [1.64.0] - 2026-11-24
 
