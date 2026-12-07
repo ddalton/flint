@@ -63,7 +63,10 @@ FLINT_HOT_REJOIN=enabled
 
 Running with `FLINT_CATCHUP` disabled on a multi-replica cluster is
 actively hazardous: a restage with a never-healed stale replica falls back
-to the 1.3.0 forced-stale-admission path (mixed stale/current reads,
+to the forced-stale-admission path. Since 2026-12-07 it admits a stale
+replica only when no in-sync replica attached, and serves it alone,
+missing its tail (evented `StaleReplicaAdmitted`); before, it served it
+beside the in-sync replica (mixed stale/current reads,
 evented as a divergence hazard). This was observed live during 7b-0
 validation.
 

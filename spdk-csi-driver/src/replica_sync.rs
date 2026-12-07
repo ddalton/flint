@@ -1585,13 +1585,36 @@ pub fn is_rwx_pv(pv: &PersistentVolume) -> bool {
 /// hot-rejoin artifact or a leg under a live maintenance mark (the 07-29
 /// StaleFloor guards), and — 2026-10-27 — never a head that does not hold
 /// the volume's lineage ([`ReplicaSyncRecord::head_not_built`]). A leg with
-/// no record entry keeps the legacy answer (admissible). This governs both
-/// the fallback's pool (filling to two bases) and its last-resort serve
-/// (one admitted leg serving alone): there is one loop, and this is its gate.
+/// no record entry keeps the legacy answer (admissible). It gates the
+/// fallback's last-resort serve (one admitted leg serving alone; see
+/// [`forced_stale_quota`] for when, and how many).
 pub fn forced_stale_admissible(rec: Option<&ReplicaSyncRecord>, now_rfc3339: &str) -> bool {
     match rec {
         None => true,
         Some(r) => r.hot_rejoin.is_none() && !r.maint_drain_live(now_rfc3339) && !r.head_not_built(),
+    }
+}
+
+/// Pure: how many stale legs may the stage's forced-stale fallback admit
+/// when `attached` legs (in-sync, or standbys the stage equalized) are
+/// already in the assembly? One, and only when none is; else none.
+///
+/// raid1 spreads reads across its members, so a stale member beside an
+/// attached one serves neither image. On EC2 (2026-12-07, a 2-replica
+/// filesystem volume restaged right after one leg was recorded stale) the
+/// stage's `fsck -fp` read the root directory from the in-sync leg and the
+/// inode table from the stale one (whose copy predates those inodes),
+/// CLEARED all 201 entries, and raid1 wrote that repair to BOTH legs: the
+/// in-sync copy lost every file. The fallback filled to two bases because
+/// assembly once needed two; since ea948edb (2026-07-17) one attached leg
+/// assembles alone, so filling to two only ever mixed. With nothing attached, ONE
+/// stale leg serving alone is a consistent older image (its missed tail is
+/// the evented availability trade); a second stale leg would mix again.
+pub fn forced_stale_quota(attached: usize) -> usize {
+    if attached == 0 {
+        1
+    } else {
+        0
     }
 }
 
@@ -2242,6 +2265,15 @@ mod tests {
         record.replicas.iter_mut().find(|r| r.lvol_uuid == "u2").unwrap().empty_head = true;
         assert!(record.mark_in_sync("u2", "epoch-v-2", "admitted", "t2"));
         assert!(!record.get("u2").unwrap().empty_head);
+    }
+
+    #[test]
+    fn the_forced_stale_fallback_never_mixes_a_stale_leg_into_an_assembly() {
+        // Nothing attached: one stale leg may serve alone (never two).
+        assert_eq!(forced_stale_quota(0), 1);
+        // Any attached leg serves alone; a stale one beside it mixes images.
+        assert_eq!(forced_stale_quota(1), 0);
+        assert_eq!(forced_stale_quota(2), 0);
     }
 
     #[test]

@@ -1661,8 +1661,11 @@ Rejected alternatives:
      uuid in volumeAttributes addresses nothing post-revert — this ends
      the phase-3 export-trample asymmetry). Stale replicas stay out;
      standbys go through admission. Two fallbacks keep availability:
-     stale replicas are force-admitted (loudly, evented) when exclusions
-     would drop the assembly below the 2-base minimum.
+     when exclusions leave no leg to assemble, ONE stale replica is
+     force-admitted (loudly, evented) and serves alone. Until 2026-12-07
+     this filled to two bases, so a stale leg served beside an in-sync
+     one, and a restage's `fsck -fp` could wipe a filesystem through
+     that mix (CHANGELOG; `replica_sync::forced_stale_quota`).
    - **Final delta** (`admit_standbys_at_stage`, called between the
      survivor attaches and `bdev_raid_create`): every attached survivor's
      export fence now admits exactly the staging node and the raid does

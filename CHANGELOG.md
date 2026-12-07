@@ -96,6 +96,34 @@ covered by the stability guarantee.
     - **fenced:** 32,014 of the 35,460 writes the old consumer
       acknowledged were missing on the new node.
 
+### Fixed
+
+- **A restage no longer serves a stale replica beside an in-sync one,
+  which could wipe a filesystem volume** (2026-12-07;
+  `spdk-csi-driver/src/driver.rs`, `replica_sync::forced_stale_quota`).
+  When a stage leaves a stale replica out, a last-resort fallback keeps
+  the volume available. It admitted stale replicas until the raid had two
+  bases, a rule from when assembly needed two. Since 2026-07-17 one
+  attached in-sync leg assembles alone, so the fill only ever put a stale
+  leg beside an in-sync one. raid1 reads from either leg, so the volume
+  served a mix of the two images.
+  - Found on EC2 while testing PR #92: a two-replica filesystem volume was
+    restaged right after one leg had been recorded stale. The stage's
+    `fsck -fp` read the root directory from the in-sync leg and the inode
+    table from the stale one, cleared all 201 entries, and raid1 wrote
+    that repair to both legs. The in-sync copy lost every file name; the
+    data blocks stayed on disk with nothing pointing at them.
+  - The fallback now admits a stale replica only when no leg attached,
+    and then exactly one, serving alone: an older but consistent image,
+    evented by `StaleReplicaAdmitted` as before. With the fix, the same
+    drill serves the in-sync leg alone and reads all 200 files back.
+  - The models had the same rule. `formal/FlintReplication.tla` keeps the
+    old fill behind `StaleFloorMixes` and adds `Inv_StaleServesAlone`,
+    which the fill must violate (`FlintReplicationGateRealStaleMix.cfg`)
+    and the fix keeps. `formal/FlintLocalLeg.tla` keeps it behind
+    `StageFillsToTwo` for the configs that model the code before
+    2026-10-28: their violations need the fill.
+
 ## [1.64.0] - 2026-11-24
 
 The CSI driver moves, and every image and chart moves with it. A
