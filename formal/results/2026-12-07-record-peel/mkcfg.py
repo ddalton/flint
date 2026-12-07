@@ -80,6 +80,17 @@ for size, (n, f, e) in SIZES.items():
         lines += [f'INVARIANT {" ".join(inv)}', 'CHECK_DEADLOCK FALSE', 'SYMMETRY Perms', 'VIEW ViewVars']
         ARMS.append((f'Peel_{size}_{cap}', '\n'.join(lines) + '\n'))
 
+# RFrozen (FlintCatchupSGRFrozen.tla): the stamp's variables keep their Init values, for the proof
+for size in ('R2f1e2', 'R3f1e2'):
+    n, f, e = SIZES[size]
+    c = dict(FULL); c.update(RES); c.update(RECORD); c.update(CODECAP)
+    lines = [f'\\* the stamp frozen (RFrozen), {size}, the code\'s capture, crash and zombie on, SymV',
+             '\\* expect: pass', '\\* spec: FlintCatchupSGRFrozen.tla', 'SPECIFICATION Spec', 'CONSTANTS']
+    lines += [f'  {kk} = {val(v)}' for kk, v in dict(sizes(n, f, 1, e, 1, 3), Reps=REPS[n]).items()]
+    lines += ['  MaxSz = 2'] + [f'  {kk} = {val(v)}' for kk, v in sorted(c.items())]
+    lines += ['INVARIANT RFrozen', 'CHECK_DEADLOCK FALSE', 'SYMMETRY Perms', 'VIEW ViewVars']
+    ARMS.append((f'Frozen_{size}', '\n'.join(lines) + '\n'))
+
 if __name__ == '__main__':
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cfg')
     os.makedirs(out, exist_ok=True)

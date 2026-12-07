@@ -2248,10 +2248,21 @@ Results: `formal/results/2026-12-07-record-r21/` and
 records a liveness gap in SPDK, which the model doesn't cover:
 `raid1_resize` sizes the array from every open base, so a grow during
 0014's hold keeps the old size, and nothing re-runs the resize when the
-lost base goes. The proof of the record shape has begun: the invariant's
-44 conjuncts hold from Init up to three replicas and two failures
-(`formal/results/2026-12-07-record-peel/`; plan:
-`formal/FlintCatchupRProof-PLAN.md`).
+lost base goes.
+
+**The record shape, proved (2026-12-07).** `FlintCatchupRProof.tla`
+proves in TLAPS that `FlintCatchupSG` rev 22 never loses an acked write
+(`Inv_NoNewLoss`, `Inv_MembersHold`, `Inv_RaidHolds`), for any finite
+number of replicas, blocks, writes, epochs and failures. The setting is the
+record shape (no stamp, the barrier on, no defer) with the code's capture,
+the consumer crash and the zombie move both on, and the final rules. All
+13,394 obligations check on a fresh cache. The proof is of safety only. The
+resize is model-checked, not proved, and liveness is not covered. The
+inductive invariant's conjuncts were each checked from Init first
+(`formal/results/2026-12-07-record-peel/`). Record:
+`formal/rproof/RESULTS.md`; plan: `formal/FlintCatchupRProof-PLAN.md`.
+The controls, each flipping one premise (the barrier, the capture's gate,
+the monitor's guard), are running.
 
 **SPDK** (series patch 0014):
 - **Create.** `bdev_raid_create` takes `membership_barrier` (raid1 only)

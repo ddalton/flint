@@ -319,9 +319,11 @@ R_HoldIn    == \A r \in InSyncR : \A x \in Blocks : head[r][x] >= acked[x]
 \* the last record-in_sync leg is never marked (LastFails with MonitorGuard and InWriteGuard; the gated capture
 \* keeps the raid's members, which are in_sync; an assembly keeps its own)
 R_InSyncNE  == InSyncR # {}
-\* the moved pod's immediate stage marks the zombie's leg stale (AssemblyMark: its leg is excluded), so the zombie
-\* writes a stale leg only
-R_ZxStale   == zx # 0 => dState[zx] # "insync"
+\* the moved pod's immediate stage marks the zombie's leg stale (AssemblyMark: its leg is excluded), and while the
+\* zombie lives nothing moves its leg on (LocalLegGuard keeps catch-up off it), so the zombie writes a stale leg only
+\* (2026-12-07, the zombie agent's NEEDS-INV: "stale", not just "not in sync": a standby zombie leg breaks
+\* I_StandbyLegal at the zombie's write)
+R_ZxStale   == zx # 0 => dState[zx] = "stale"
 \* the zombie's leg is outside the live raid
 R_ZxOut     == zx # 0 => zx \notin members
 \* the zombie's junk is only on its leg's head (LocalLegGuard keeps catch-up off it while the zombie lives, and a

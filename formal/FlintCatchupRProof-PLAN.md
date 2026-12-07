@@ -5,6 +5,10 @@ built") is the catch-up's approach; PR 88's stamp shape is set aside. The stamp 
 (`FlintCatchupSProof.tla`) fixes the stamp on and so covers nothing here. This is the plan for the
 record shape's own proof.
 
+**Status (2026-12-07).** Proved: the record run `rec1` checked all 13,394 obligations of
+`FlintCatchupRProof.tla` (`880f20ad`) on a fresh cache, with none failed. The controls are running.
+See `rproof/RESULTS.md`.
+
 ## Claim
 
 THEOREM Safety == Spec => [](Inv_NoNewLoss /\ Inv_MembersHold /\ Inv_RaidHolds)

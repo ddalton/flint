@@ -1,0 +1,17 @@
+RECORD rec1 2026-12-07T19:48:20Z | FlintCatchupRProof 880f20ad FlintCatchupRInd ed7a367f FlintCatchupSG fc704f84 | ranges 3227-3691 3692-4316 4997-5640 5641-6187 6675-7388 2141-2920 4317-4996 7389-8026 1-819 820-1413 1414-1955 1956-2140 2921-3226 6188-6674 8027-8193 | parallel 3
+RESULT rec1-3227-3691 rc=0 wall=389s | TALLY {'proved': 210, 'trivial': 567} total 777 | FAILED none
+RESULT rec1-4997-5640 rc=0 wall=635s | TALLY {'proved': 306, 'trivial': 627} total 933 | FAILED none
+RESULT rec1-3692-4316 rc=0 wall=708s | TALLY {'proved': 343, 'trivial': 925} total 1268 | FAILED none
+RESULT rec1-5641-6187 rc=0 wall=723s | TALLY {'proved': 273, 'trivial': 787} total 1060 | FAILED none
+RESULT rec1-2141-2920 rc=0 wall=751s | TALLY {'proved': 438, 'trivial': 1189} total 1627 | FAILED none
+RESULT rec1-6675-7388 rc=0 wall=987s | TALLY {'proved': 364, 'trivial': 910} total 1274 | FAILED none
+RESULT rec1-4317-4996 rc=0 wall=678s | TALLY {'proved': 332, 'trivial': 851} total 1183 | FAILED none
+RESULT rec1-1-819 rc=0 wall=303s | TALLY {'proved': 305, 'trivial': 716} total 1021 | FAILED none
+RESULT rec1-820-1413 rc=0 wall=256s | TALLY {'proved': 195, 'trivial': 356} total 551 | FAILED none
+RESULT rec1-1956-2140 rc=0 wall=112s | TALLY {'proved': 84, 'trivial': 52} total 136 | FAILED none
+RESULT rec1-7389-8026 rc=0 wall=765s | TALLY {'proved': 301, 'trivial': 717} total 1018 | FAILED none
+RESULT rec1-1414-1955 rc=0 wall=308s | TALLY {'proved': 230, 'trivial': 597} total 827 | FAILED none
+RESULT rec1-2921-3226 rc=0 wall=245s | TALLY {'proved': 164, 'trivial': 305} total 469 | FAILED none
+RESULT rec1-8027-8193 rc=0 wall=266s | TALLY {'proved': 93, 'trivial': 292} total 385 | FAILED none
+RESULT rec1-6188-6674 rc=0 wall=547s | TALLY {'proved': 265, 'trivial': 600} total 865 | FAILED none
+RECORD-END rec1 2026-12-07T20:34:44Z

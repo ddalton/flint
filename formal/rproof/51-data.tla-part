@@ -1,0 +1,778 @@
+(* (R) the data plane: a write submitted, acked (record-before-ack:        *)
+(* R_HoldIn'), landed, dropped. Each lemma is one Next disjunct, copied    *)
+(* verbatim (existentials as NEW): ASSUME IndAll, <disjunct> PROVE         *)
+(* IndAll'. Ported from FlintCatchupSProof's 51-inv-data (the stamp layer  *)
+(* gone: R_HoldIn, R_InSyncNE, I_Hold, I_MembersS and RFrozen in its place).*)
+
+\* a leg's stamp keeps its validity while the stamps and the record's confirmations stay
+LEMMA DAT_ValidSame ==
+  ASSUME UNCHANGED <<stamp, sole>> PROVE \A q \in R : Valid(stamp[q])' <=> Valid(stamp[q])
+BY DEF Valid, Majority, SolePairs
+
+\* the acked-value orderings, when the acked maps, the snapshots and every catching-up head stay
+LEMMA DAT_FHL ==
+  ASSUME I_WHiC, I_HeadLoC, I_HeadLoA, I_HeadHiC,
+         UNCHANGED <<acked, cutAck, sPres, sCon, dState, reverted, mark>>,
+         \A q \in R : CatchingUp(q) => head'[q] = head[q]
+  PROVE  I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC'
+<1>1. \A x \in Blocks : AckW(x)' = AckW(x) BY DEF AckW
+<1>2. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY DEF CatchingUp, HiOf
+<1>3. I_WHiC' BY <1>1 DEF I_WHiC
+<1>4. I_HeadLoC' BY <1>1, <1>2 DEF I_HeadLoC
+<1>5. I_HeadLoA' BY <1>2 DEF I_HeadLoA
+<1>6. I_HeadHiC' BY <1>1, <1>2 DEF I_HeadHiC
+<1>. QED BY <1>3, <1>4, <1>5, <1>6
+
+\* a leg catching up has its epoch below nextSeq (a standby's mark, a stale leg's revert = its base)
+LEMMA DAT_HiLt ==
+  ASSUME TypeOKT, I_Session, I_Reverted, NEW r \in R, CatchingUp(r)
+  PROVE  HiOf(r) \in Int /\ HiOf(r) < nextSeq
+<1>0. nextSeq \in Nat /\ mark[r] \in Nat /\ reverted[r] \in Int /\ sb[r] \in Int BY Basics
+<1>1. SessionOK(r) /\ RevOK(r) BY DEF I_Session, I_Reverted
+<1>2. CASE dState[r] = "standby" BY <1>0, <1>1, <1>2 DEF SessionOK, HiOf
+<1>3. CASE dState[r] # "standby"
+  <2>1. dState[r] = "stale" /\ reverted[r] # -1 BY <1>3 DEF CatchingUp
+  <2>2. sb[r] = reverted[r] BY <1>1, <2>1 DEF RevOK
+  <2>3. sb[r] < nextSeq BY <1>1, <2>1, <2>2 DEF SessionOK
+  <2>. QED BY <1>0, <1>3, <2>2, <2>3 DEF HiOf
+<1>. QED BY <1>2, <1>3
+
+\* a snapshot holding a write in flight's version (or more) is at that write's epoch or later, so at nextSeq - 1 or later
+LEMMA DAT_SnapHi ==
+  ASSUME TypeOKT, I_PendTop, I_SnapPend, I_Pend, NEW w \in pend, NEW q \in R, NEW p \in sPres[q],
+         w.v <= sCon[q][p][w.b]
+  PROVE  w.cutAt <= p /\ w.cutAt >= nextSeq - 1 /\ w.cutAt \in Nat /\ p \in Nat
+<1>0. p \in Epochs /\ Epochs \subseteq Nat BY Basics
+<1>1. w.b \in Blocks /\ w.v \in Nat /\ w.cutAt \in Nat /\ sCon[q][p][w.b] \in Nat /\ nextSeq \in Nat BY <1>0, Nats
+<1>2. sCon[q][p][w.b] <= w.v BY DEF I_PendTop
+<1>3. sCon[q][p][w.b] = w.v BY <1>1, <1>2
+<1>4. w.cutAt <= p BY <1>3 DEF I_SnapPend
+<1>5. w.cutAt >= nextSeq - 1 BY DEF I_Pend
+<1>. QED BY <1>0, <1>1, <1>4, <1>5
+
+-----------------------------------------------------------------------------
+LEMMA I_SubmitR ==
+  ASSUME IndAll, NEW x \in Blocks, Submit(x) /\ NoStamp
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>K. TypeOKT BY <1>0, TypeOKParts
+<1>a. /\ I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+      /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+  BY <1>0 DEF IndT
+<1>b. /\ I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+      /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+  BY <1>0 DEF IndS
+<1>c. /\ I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+      /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+  BY <1>0 DEF IndN
+<1>d. R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen BY <1>0 DEF IndR
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY <1>K, Basics
+<1>u. /\ UNCHANGED <<head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<acked, fails, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY DEF Submit, trustVars
+<1>s. UNCHANGED stampVars /\ UNCHANGED sGhost BY DEF NoStamp
+<1>s2. UNCHANGED <<rmemA, badAck, zjv, zpost>> BY <1>s DEF stampVars, sGhost
+<1>. DEFINE nw == [b |-> x, v |-> ver + 1, to |-> members, landed |-> {},
+                   dropped |-> {}, recAt |-> Latest, cutAt |-> nextSeq]
+<1>p. /\ attached /\ ~Pending(x) /\ ver < MaxVer
+      /\ ver' = ver + 1 /\ pend' = pend \cup {nw}
+  BY DEF Submit
+<1>v. ver \in Nat /\ nextSeq \in Nat BY <1>K, Groups DEF TyScalar, Vers
+<1>n. \A q \in R : head[q][x] # ver + 1 /\ \A e \in sPres[q] : sCon[q][e][x] # ver + 1
+  BY <1>a, <1>K, <1>T, <1>v, Groups DEF I_Vers, TyHead, TySnap, Vers
+<1>1. TypeOK' BY <1>0, S_TySubmit
+<1>t. IndT'
+  <2>1. /\ I_Lineage' /\ I_Chain' /\ I_Reverted' /\ I_Session' /\ Inv_TrustComplete' /\ I_Hold' /\ I_Fresh'
+    BY <1>a, <1>u, F_Lineage, F_Chain, F_Reverted, F_Session, F_TC, F_Hold, F_Fresh
+  <2>3. I_Pend'
+    <3>0. TypeOKT /\ I_Pend /\ I_Vers /\ I_RangesS BY <1>a, <1>b, <1>K
+    <3>N. /\ ver \in Nat /\ nextSeq \in Nat /\ acked[x] \in Nat
+          /\ \A w \in pend : w.v \in Nat /\ w.cutAt \in Nat
+      BY <3>0, Nats
+    <3>1. ver + 1 > acked[x] BY <3>0, <3>N DEF I_Vers
+    <3>2. \A w \in pend : w.b # x BY <1>p DEF Pending
+    <3>3. cutK # 0 => nextSeq >= cutK BY <3>0, <3>N DEF I_RangesS
+    <3>4. \A w1, w2 \in pend' : w1.b = w2.b => w1 = w2 BY <3>0, <3>2, <1>p DEF I_Pend
+    <3>5. ASSUME NEW w \in pend'
+          PROVE  /\ w.v > acked'[w.b] /\ w.v <= ver'
+                 /\ w.landed \cap w.dropped = {}
+                 /\ w.landed \cup w.dropped \subseteq w.to
+                 /\ members' \subseteq w.to \ w.dropped
+                 /\ \A q \in w.landed \cap members' : head'[q][w.b] = w.v
+                 /\ w.cutAt <= nextSeq' /\ w.cutAt >= nextSeq' - 1
+                 /\ cutK' # 0 => w.cutAt >= cutK'
+      <4>1. CASE w = nw BY <4>1, <3>1, <3>3, <3>N, <1>p, <1>u
+      <4>2. CASE w \in pend BY <4>2, <3>0, <3>N, <1>p, <1>u DEF I_Pend
+      <4>. QED BY <4>1, <4>2, <1>p
+    <3>. QED BY <3>4, <3>5 DEF I_Pend
+  <2>4. I_PendSeen' BY <1>a, <1>T, <1>u, <1>p, <1>n DEF I_PendSeen
+  <2>5. I_Vers'
+    <3>1. ver \in Nat /\ (\A y \in Blocks : acked[y] \in Nat)
+          /\ (\A q \in R : \A y \in Blocks : head[q][y] \in Nat)
+          /\ (\A q \in R : \A e \in Epochs : \A y \in Blocks : sCon[q][e][y] \in Nat)
+      BY <1>K, Nats
+    <3>2. \A q \in R : sPres[q] \subseteq Epochs BY <1>K, Groups DEF TySnap
+    <3>. QED BY <1>a, <1>T, <1>u, <1>p, <3>1, <3>2 DEF I_Vers
+  <2>6. I_HeadPend' BY <1>a, <1>T, <1>u, <1>p, <1>n DEF I_HeadPend, CatchingUp, HiOf
+  <2>. QED BY <2>1, <2>3, <2>4, <2>5, <2>6 DEF IndT
+<1>S. IndS'
+  <2>1. /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_WHiS' /\ I_AckMono'
+        /\ I_HeadLoS'
+    BY <1>b, <1>u, F_MembersS, F_HoldAtt, F_NoBadLoss, F_AckedHeld, F_AckedEverS, F_WHiS, F_AckMono, F_HeadLoS
+  <2>2. I_RangesS' BY <1>b, <1>u, <1>p DEF I_RangesS
+  <2>3. I_FreshS2' BY <1>b, <1>u, <1>s2, F_FreshS2
+  <2>4. I_LegalS'
+    <3>1. \A y \in Blocks : PendVal(y) \subseteq PendVal(y)' BY <1>p DEF PendVal
+    <3>. QED BY <1>b, <1>u, <1>s2, <3>1 DEF I_LegalS, LegalV
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4 DEF IndS
+<1>vd. \A q \in R : Valid(stamp[q])' <=> Valid(stamp[q])
+  <2>1. UNCHANGED <<stamp, sole>> BY <1>s DEF stampVars
+  <2>. QED BY <2>1, DAT_ValidSame
+<1>N. IndN'
+  <2>1. J_ZxSb' /\ J_ZCut' /\ J_ZxOut' BY <1>c, <1>u, F_ZxSb, F_ZCut, F_ZxOut
+  <2>2. I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' BY <1>c, <1>u, DAT_FHL
+  <2>3. I_SnapPend' BY <1>c, <1>u, <1>p, <1>n DEF I_SnapPend
+  <2>4. \A y \in Blocks : PendVal(y) \subseteq PendVal(y)' BY <1>p DEF PendVal
+  <2>5. I_StandbyLegal' BY <1>c, <1>u, <2>4 DEF I_StandbyLegal
+  <2>6. I_SnapLegal' BY <1>c, <1>u, <2>4 DEF I_SnapLegal
+  <2>7. I_CutLegal' /\ I_InSyncLegal' BY <1>c, <1>u, <2>4 DEF I_CutLegal, I_InSyncLegal, InSyncR
+  <2>8. I_ValidLegal' BY <1>c, <1>u, <2>4, <1>vd DEF I_ValidLegal, InSyncR
+  <2>9. I_PendTop'
+    <3>1. \A q \in R : head[q][x] <= ver /\ \A e \in sPres[q] : sCon[q][e][x] <= ver BY <1>a DEF I_Vers
+    <3>2. \A q \in R : head[q][x] \in Nat /\ \A e \in sPres[q] : sCon[q][e][x] \in Nat BY <1>K, <1>T, Nats
+    <3>3. \A q \in R : head[q][x] <= ver + 1 /\ \A e \in sPres[q] : sCon[q][e][x] <= ver + 1
+      BY <3>1, <3>2, <1>v
+    <3>. QED BY <3>3, <1>c, <1>u, <1>p DEF I_PendTop
+  <2>10. I_PendNext' BY <1>c, <1>u, <1>p DEF I_PendNext
+  <2>. QED BY <2>1, <2>2, <2>3, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10 DEF IndN
+<1>R. IndR'
+  <2>1. R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' BY <1>d, <1>u, F_HoldIn, F_InSyncNE, F_ZxStale, F_ZxOutR
+  <2>2. RFrozen' BY <1>d, <1>s, F_FrozenNoStamp
+  <2>. QED BY <2>1, <2>2 DEF IndR
+<1>. QED BY <1>1, <1>t, <1>S, <1>N, <1>R, IndSplitP
+
+-----------------------------------------------------------------------------
+\* I_CompleteR's step, in two cases: the write landed somewhere (acked: record-before-ack) or nowhere (it fails)
+DAT_Comp(w) ==
+  Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+              /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+
+LEMMA DAT_CompleteAck ==
+  ASSUME IndAll, NEW w \in pend, DAT_Comp(w), w.landed # {}
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>K. TypeOKT BY <1>0, TypeOKParts
+<1>a. /\ I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+      /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+  BY <1>0 DEF IndT
+<1>b. /\ I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+      /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+  BY <1>0 DEF IndS
+<1>c. /\ I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+      /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+  BY <1>0 DEF IndN
+<1>d. R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen BY <1>0 DEF IndR
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY <1>K, Basics
+<1>cc. Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+       /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+  BY DEF DAT_Comp
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<fails, riskRec, badAdmit, badLoss, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY <1>cc DEF Complete, trustVars
+<1>cb. badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp))) BY DEF DAT_Comp
+<1>s00. ~Stamp BY Record
+<1>s0. badAck' = badAck BY <1>cb, <1>s00, <1>d DEF RFrozen
+<1>s. NoStamp BY <1>cc, <1>s0 DEF NoStamp, sGhost
+<1>s2. UNCHANGED <<rmemA, badAck, zjv, zpost>> BY <1>s DEF NoStamp, stampVars, sGhost
+<1>L0. w.landed \in SUBSET R /\ w.b \in Blocks BY <1>K, Nats
+<1>L. (Cardinality(w.landed) >= WriteQuorum) <=> w.landed # {} BY <1>L0, OneLanding
+<1>p. /\ w.landed \cup w.dropped = w.to /\ pend' = pend \ {w}
+      /\ acked' = [acked EXCEPT ![w.b] = w.v]
+      /\ ackedEver' = [ackedEver EXCEPT ![w.b] = @ \cup {w.v}]
+      /\ InSyncR \subseteq members
+  BY <1>cc, <1>L, Record DEF Complete
+<1>at. attached BY <1>b DEF I_RangesS
+<1>o. \A u \in pend : u # w => u.b # w.b BY <1>a DEF I_Pend
+<1>g. w.v > acked[w.b] /\ w.v \in Nat /\ acked[w.b] \in Nat /\ w.v <= ver /\ w.b \in Blocks
+  BY <1>a, <1>K, Nats DEF I_Pend
+<1>m. members \subseteq w.landed BY <1>a, <1>p DEF I_Pend
+<1>hm. \A q \in members : head[q][w.b] = w.v BY <1>a, <1>m DEF I_Pend
+<1>eq. members = InSyncR BY <1>b, <1>at, <1>p DEF I_MembersS
+<1>ne. InSyncR # {} BY <1>d DEF R_InSyncNE
+<1>dm. acked \in [Blocks -> Vers] /\ ackedEver \in [Blocks -> SUBSET Vers] BY <1>K, Groups DEF TyPend
+<1>ak. /\ \A y \in Blocks : y # w.b => acked'[y] = acked[y] /\ ackedEver'[y] = ackedEver[y]
+       /\ acked'[w.b] = w.v /\ ackedEver'[w.b] = ackedEver[w.b] \cup {w.v}
+  BY <1>p, <1>g, <1>dm
+<1>1. TypeOK' BY <1>0, <1>cc, S_TyComplete
+<1>t. IndT'
+  <2>1. /\ I_Lineage' /\ I_Chain' /\ I_Reverted' /\ I_Session' /\ Inv_TrustComplete' /\ I_Fresh'
+    BY <1>a, <1>u, F_Lineage, F_Chain, F_Reverted, F_Session, F_TC, F_Fresh
+  <2>2. I_Pend'
+    <3>1. \A u \in pend' : acked'[u.b] = acked[u.b] BY <1>p, <1>o, <1>ak, <1>K, Nats
+    <3>. QED BY <1>a, <1>T, <1>u, <1>p, <3>1 DEF I_Pend
+  <2>3. I_Hold'
+    <3>. SUFFICES ASSUME NEW q \in members, NEW y \in Blocks PROVE head[q][y] >= acked'[y]
+      BY <1>u, <1>at DEF I_Hold
+    <3>1. CASE y = w.b BY <3>1, <1>ak, <1>hm, <1>g
+    <3>2. CASE y # w.b BY <3>2, <1>ak, <1>a, <1>at DEF I_Hold
+    <3>. QED BY <3>1, <3>2
+  <2>4. I_PendSeen' /\ I_HeadPend' BY <1>a, <1>u, <1>p DEF I_PendSeen, I_HeadPend, CatchingUp, HiOf
+  <2>5. I_Vers'
+    <3>1. \A y \in Blocks : acked'[y] <= ver BY <1>ak, <1>g, <1>a DEF I_Vers
+    <3>. QED BY <3>1, <1>a, <1>u DEF I_Vers
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF IndT
+<1>S. IndS'
+  <2>1. /\ I_MembersS' /\ I_NoBadLoss' /\ I_WHiS' /\ I_HeadLoS'
+    BY <1>b, <1>u, F_MembersS, F_NoBadLoss, F_WHiS, F_HeadLoS
+  <2>2. I_RangesS' BY <1>b, <1>u, <1>p, <1>at DEF I_RangesS
+  <2>3. I_FreshS2' BY <1>b, <1>u, <1>s2, F_FreshS2
+  <2>4. I_HoldAtt'
+    <3>. SUFFICES ASSUME attached, NEW q \in members, NEW y \in Blocks PROVE head[q][y] >= acked'[y]
+      BY <1>u DEF I_HoldAtt
+    <3>1. CASE y = w.b BY <3>1, <1>ak, <1>hm, <1>g
+    <3>2. CASE y # w.b BY <3>2, <1>ak, <1>b DEF I_HoldAtt
+    <3>. QED BY <3>1, <3>2
+  <2>5. Inv_AckedHeld'
+    <3>. SUFFICES ASSUME NEW y \in Blocks PROVE \E q \in R : dState[q] = "insync" /\ head[q][y] >= acked'[y]
+      BY <1>u DEF Inv_AckedHeld
+    <3>1. CASE y = w.b
+      <4>1. PICK q \in InSyncR : TRUE BY <1>ne
+      <4>2. q \in R /\ dState[q] = "insync" /\ q \in members BY <4>1, <1>eq DEF InSyncR
+      <4>. QED BY <3>1, <4>2, <1>ak, <1>hm, <1>g
+    <3>2. CASE y # w.b BY <3>2, <1>ak, <1>b DEF Inv_AckedHeld
+    <3>. QED BY <3>1, <3>2
+  <2>6. I_AckedEverS'
+    <3>. SUFFICES ASSUME NEW y \in Blocks PROVE acked'[y] \in ackedEver'[y] /\ 0 \in ackedEver'[y]
+      BY DEF I_AckedEverS
+    <3>1. CASE y = w.b BY <3>1, <1>ak, <1>b DEF I_AckedEverS
+    <3>2. CASE y # w.b BY <3>2, <1>ak, <1>b DEF I_AckedEverS
+    <3>. QED BY <3>1, <3>2
+  <2>7. I_AckMono'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW e \in sPres[q], NEW y \in Blocks PROVE cutAck[q][e][y] <= acked'[y]
+      BY <1>u DEF I_AckMono
+    <3>0. e \in Epochs BY <1>T
+    <3>N. cutAck[q][e][y] \in Nat /\ acked[y] \in Nat BY <3>0, <1>K, Nats
+    <3>1. cutAck[q][e][y] <= acked[y] BY <1>b DEF I_AckMono
+    <3>2. CASE y = w.b BY <3>2, <3>1, <3>N, <1>ak, <1>g
+    <3>3. CASE y # w.b BY <3>3, <3>1, <1>ak
+    <3>. QED BY <3>2, <3>3
+  <2>8. I_LegalS'
+    <3>1. \A y \in Blocks : y # w.b => PendVal(y)' = PendVal(y) BY <1>p DEF PendVal
+    <3>2. PendVal(w.b) = {w.v} /\ PendVal(w.b)' = {} BY <1>p, <1>o DEF PendVal
+    <3>3. \A y \in Blocks : LegalV(y)' = LegalV(y) BY <3>1, <3>2, <1>ak, <1>s2 DEF LegalV
+    <3>. QED BY <1>b, <1>u, <3>3 DEF I_LegalS
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF IndS
+<1>vd. \A q \in R : Valid(stamp[q])' <=> Valid(stamp[q])
+  <2>1. UNCHANGED <<stamp, sole>> BY <1>s DEF NoStamp, stampVars
+  <2>. QED BY <2>1, DAT_ValidSame
+<1>N. IndN'
+  <2>1. J_ZxSb' /\ J_ZCut' /\ J_ZxOut' BY <1>c, <1>u, F_ZxSb, F_ZCut, F_ZxOut
+  <2>2. I_SnapPend' /\ I_PendTop' /\ I_PendNext' BY <1>c, <1>u, <1>p DEF I_SnapPend, I_PendTop, I_PendNext
+  <2>3. I_StandbyLegal' /\ I_SnapLegal' /\ I_CutLegal' /\ I_InSyncLegal' /\ I_ValidLegal'
+    <3>1. \A y \in Blocks : y # w.b => PendVal(y)' = PendVal(y) BY <1>p DEF PendVal
+    <3>2. PendVal(w.b) = {w.v} /\ PendVal(w.b)' = {} BY <1>p, <1>o DEF PendVal
+    <3>3. \A y \in Blocks : ackedEver'[y] \cup PendVal(y)' = ackedEver[y] \cup PendVal(y)
+      BY <3>1, <3>2, <1>ak
+    <3>4. I_StandbyLegal' /\ I_SnapLegal' BY <3>3, <1>c, <1>u DEF I_StandbyLegal, I_SnapLegal
+    <3>5. I_CutLegal' /\ I_InSyncLegal' BY <3>3, <1>c, <1>u DEF I_CutLegal, I_InSyncLegal, InSyncR
+    <3>6. I_ValidLegal' BY <3>3, <1>c, <1>u, <1>vd DEF I_ValidLegal, InSyncR
+    <3>. QED BY <3>4, <3>5, <3>6
+  <2>a. \A y \in Blocks : \A v \in AckW(y)' : v \in AckW(y) \/ (y = w.b /\ v = w.v) BY <1>ak, <1>u DEF AckW
+  <2>c. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+  <2>4. I_WHiC'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW q2 \in R, NEW p \in sPres[q], NEW e2 \in sPres[q2], p < e2,
+                        NEW y \in Blocks, NEW v \in AckW(y)', v <= sCon[q][p][y]
+                 PROVE  v <= cutAck[q2][e2][y]
+      BY <1>u DEF I_WHiC
+    <3>1. CASE v \in AckW(y) BY <3>1, <1>c DEF I_WHiC
+    <3>2. CASE y = w.b /\ v = w.v
+      <4>0. w.v <= sCon[q][p][w.b] BY <3>2
+      <4>1. w.cutAt <= p /\ w.cutAt >= nextSeq - 1 /\ w.cutAt \in Nat /\ p \in Nat
+        BY <4>0, <1>K, <1>a, <1>c, DAT_SnapHi
+      <4>2. e2 <= nextSeq /\ e2 \in Nat BY <1>b, <1>T DEF I_RangesS
+      <4>3. e2 = nextSeq BY <4>1, <4>2, <1>T
+      <4>4. w.cutAt = nextSeq BY <4>3, <1>c DEF I_PendNext
+      <4>. QED BY <4>1, <4>2, <4>3, <4>4, <1>T
+    <3>. QED BY <3>1, <3>2, <2>a
+  <2>5. I_HeadLoC'
+    <3>. SUFFICES ASSUME NEW r \in R, CatchingUp(r), NEW q \in R, NEW p \in sPres[q], p < HiOf(r),
+                        NEW y \in Blocks, NEW v \in AckW(y)', v <= sCon[q][p][y]
+                 PROVE  v <= head[r][y]
+      BY <1>u, <2>c DEF I_HeadLoC
+    <3>1. CASE v \in AckW(y) BY <3>1, <1>c DEF I_HeadLoC
+    <3>2. CASE y = w.b /\ v = w.v
+      <4>0. w.v <= sCon[q][p][w.b] BY <3>2
+      <4>1. w.cutAt <= p /\ w.cutAt >= nextSeq - 1 /\ w.cutAt \in Nat /\ p \in Nat
+        BY <4>0, <1>K, <1>a, <1>c, DAT_SnapHi
+      <4>2. HiOf(r) \in Int /\ HiOf(r) < nextSeq BY <1>K, <1>a, DAT_HiLt
+      <4>. QED BY <4>1, <4>2, <1>T
+    <3>. QED BY <3>1, <3>2, <2>a
+  <2>6. I_HeadLoA'
+    <3>. SUFFICES ASSUME NEW r \in R, CatchingUp(r), NEW q \in R, NEW p \in sPres[q], p < HiOf(r),
+                        NEW y \in Blocks, acked'[y] <= sCon[q][p][y]
+                 PROVE  acked'[y] <= head[r][y]
+      BY <1>u, <2>c DEF I_HeadLoA
+    <3>1. CASE y # w.b BY <3>1, <1>ak, <1>c DEF I_HeadLoA
+    <3>2. CASE y = w.b
+      <4>0. w.v <= sCon[q][p][w.b] BY <3>2, <1>ak
+      <4>1. w.cutAt <= p /\ w.cutAt >= nextSeq - 1 /\ w.cutAt \in Nat /\ p \in Nat
+        BY <4>0, <1>K, <1>a, <1>c, DAT_SnapHi
+      <4>2. HiOf(r) \in Int /\ HiOf(r) < nextSeq BY <1>K, <1>a, DAT_HiLt
+      <4>. QED BY <4>1, <4>2, <1>T
+    <3>. QED BY <3>1, <3>2
+  <2>7. I_HeadHiC'
+    <3>. SUFFICES ASSUME NEW r \in R, CatchingUp(r), NEW q2 \in R, NEW e2 \in sPres[q2], e2 > HiOf(r),
+                        NEW y \in Blocks, NEW v \in AckW(y)', v <= head[r][y]
+                 PROVE  v <= cutAck[q2][e2][y]
+      BY <1>u, <2>c DEF I_HeadHiC
+    <3>1. CASE v \in AckW(y) BY <3>1, <1>c DEF I_HeadHiC
+    <3>2. CASE y = w.b /\ v = w.v
+      <4>0. head[r][w.b] \in Nat /\ head[r][w.b] <= w.v BY <1>K, <1>c, <1>g, Nats DEF I_PendTop
+      <4>1. head[r][w.b] = w.v BY <4>0, <3>2, <1>g
+      <4>2. w.cutAt <= HiOf(r) BY <4>1, <1>a DEF I_HeadPend
+      <4>3. HiOf(r) \in Int /\ HiOf(r) < nextSeq BY <1>K, <1>a, DAT_HiLt
+      <4>4. w.cutAt >= nextSeq - 1 /\ w.cutAt \in Nat BY <1>a, <1>K, Nats DEF I_Pend
+      <4>5. e2 <= nextSeq /\ e2 \in Nat BY <1>b, <1>T DEF I_RangesS
+      <4>6. e2 = nextSeq BY <4>2, <4>3, <4>4, <4>5, <1>T
+      <4>7. w.cutAt = nextSeq BY <4>6, <1>c DEF I_PendNext
+      <4>. QED BY <4>2, <4>3, <4>7, <1>T
+    <3>. QED BY <3>1, <3>2, <2>a
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF IndN
+<1>R. IndR'
+  <2>1. R_HoldIn'
+    <3>. SUFFICES ASSUME NEW q \in InSyncR, NEW y \in Blocks PROVE head[q][y] >= acked'[y]
+      BY <1>u DEF R_HoldIn, InSyncR
+    <3>1. CASE y = w.b BY <3>1, <1>ak, <1>hm, <1>eq, <1>g
+    <3>2. CASE y # w.b BY <3>2, <1>ak, <1>d DEF R_HoldIn
+    <3>. QED BY <3>1, <3>2
+  <2>2. R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' BY <1>d, <1>u, F_InSyncNE, F_ZxStale, F_ZxOutR
+  <2>3. RFrozen' BY <1>d, <1>s, F_FrozenNoStamp
+  <2>. QED BY <2>1, <2>2, <2>3 DEF IndR
+<1>. QED BY <1>1, <1>t, <1>S, <1>N, <1>R, IndSplitP
+
+LEMMA DAT_CompleteNone ==
+  ASSUME IndAll, NEW w \in pend, DAT_Comp(w), w.landed = {}
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>K. TypeOKT BY <1>0, TypeOKParts
+<1>a. /\ I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+      /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+  BY <1>0 DEF IndT
+<1>b. /\ I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+      /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+  BY <1>0 DEF IndS
+<1>c. /\ I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+      /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+  BY <1>0 DEF IndN
+<1>d. R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen BY <1>0 DEF IndR
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+  BY <1>K, Basics
+<1>cc. Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+       /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+  BY DEF DAT_Comp
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<fails, riskRec, badAdmit, badLoss, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY <1>cc DEF Complete, trustVars
+<1>cb. badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp))) BY DEF DAT_Comp
+<1>s00. ~Stamp BY Record
+<1>s0. badAck' = badAck BY <1>cb, <1>s00, <1>d DEF RFrozen
+<1>s. NoStamp BY <1>cc, <1>s0 DEF NoStamp, sGhost
+<1>s2. UNCHANGED <<rmemA, badAck, zjv, zpost>> BY <1>s DEF NoStamp, stampVars, sGhost
+<1>L0. w.landed \in SUBSET R BY <1>K, Nats
+<1>L. (Cardinality(w.landed) >= WriteQuorum) <=> w.landed # {} BY <1>L0, OneLanding
+<1>p. /\ pend' = pend \ {w} /\ acked' = acked /\ ackedEver' = ackedEver
+  BY <1>cc, <1>L DEF Complete
+<1>u2. UNCHANGED <<acked, ackedEver>> BY <1>p
+<1>at. attached BY <1>b DEF I_RangesS
+<1>nl. \A q \in R : head[q][w.b] # w.v /\ \A e \in sPres[q] : sCon[q][e][w.b] # w.v
+  BY <1>a DEF I_PendSeen
+<1>pv. \A y \in Blocks : \A v \in PendVal(y) : (y = w.b => v # w.v) => v \in PendVal(y)'
+  <2>. SUFFICES ASSUME NEW y \in Blocks, NEW v \in PendVal(y), y = w.b => v # w.v PROVE v \in PendVal(y)'
+    OBVIOUS
+  <2>1. PICK u \in pend : u.b = y /\ u.v = v BY DEF PendVal
+  <2>2. u # w BY <2>1
+  <2>3. u \in pend' BY <2>2, <1>p
+  <2>. QED BY <2>1, <2>3 DEF PendVal
+<1>av. \A y \in Blocks : \A v \in ackedEver[y] \cup PendVal(y) :
+         (y = w.b => v # w.v) => v \in ackedEver'[y] \cup PendVal(y)'
+  BY <1>pv, <1>p
+<1>lv. \A y \in Blocks : \A v \in LegalV(y) : (y = w.b => v # w.v) => v \in LegalV(y)'
+  BY <1>pv, <1>p, <1>s2 DEF LegalV
+<1>1. TypeOK' BY <1>0, <1>cc, S_TyComplete
+<1>t. IndT'
+  <2>1. /\ I_Lineage' /\ I_Chain' /\ I_Reverted' /\ I_Session' /\ Inv_TrustComplete' /\ I_Hold' /\ I_Fresh' /\ I_Vers'
+    BY <1>a, <1>u, <1>u2, F_Lineage, F_Chain, F_Reverted, F_Session, F_TC, F_Hold, F_Fresh, F_Vers
+  <2>2. I_Pend' BY <1>a, <1>u, <1>p DEF I_Pend
+  <2>3. I_PendSeen' BY <1>a, <1>u, <1>p DEF I_PendSeen
+  <2>4. I_HeadPend' BY <1>a, <1>u, <1>p DEF I_HeadPend, CatchingUp, HiOf
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4 DEF IndT
+<1>S. IndS'
+  <2>1. /\ I_MembersS' /\ I_HoldAtt' /\ I_AckedEverS' /\ I_WHiS' /\ I_AckMono' /\ I_HeadLoS' /\ I_NoBadLoss' /\ Inv_AckedHeld'
+    BY <1>b, <1>u, <1>u2, F_MembersS, F_HoldAtt, F_AckedEverS, F_WHiS, F_AckMono, F_HeadLoS, F_NoBadLoss, F_AckedHeld
+  <2>2. I_RangesS' BY <1>b, <1>u, <1>p, <1>at DEF I_RangesS
+  <2>3. I_FreshS2' BY <1>b, <1>u, <1>u2, <1>s2, F_FreshS2
+  <2>4. I_LegalS'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW x \in Blocks
+                  PROVE  /\ head[q][x] \in LegalV(x)'
+                         /\ \A e \in sPres[q] : sCon[q][e][x] \in LegalV(x)'
+      BY <1>u DEF I_LegalS
+    <3>1. head[q][x] \in LegalV(x) BY <1>b DEF I_LegalS
+    <3>2. \A e \in sPres[q] : sCon[q][e][x] \in LegalV(x) BY <1>b DEF I_LegalS
+    <3>3. x = w.b => head[q][x] # w.v BY <1>nl
+    <3>4. \A e \in sPres[q] : x = w.b => sCon[q][e][x] # w.v BY <1>nl
+    <3>. QED BY <3>1, <3>2, <3>3, <3>4, <1>lv
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4 DEF IndS
+<1>vd. \A q \in R : Valid(stamp[q])' <=> Valid(stamp[q])
+  <2>1. UNCHANGED <<stamp, sole>> BY <1>s DEF NoStamp, stampVars
+  <2>. QED BY <2>1, DAT_ValidSame
+<1>N. IndN'
+  <2>1. J_ZxSb' /\ J_ZCut' /\ J_ZxOut' BY <1>c, <1>u, F_ZxSb, F_ZCut, F_ZxOut
+  <2>2. I_SnapPend' /\ I_PendTop' /\ I_PendNext' BY <1>c, <1>u, <1>p DEF I_SnapPend, I_PendTop, I_PendNext
+  <2>3. I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC'
+    BY <1>c, <1>u, <1>u2, F_WHiC, F_HeadLoC, F_HeadLoA, F_HeadHiC
+  <2>4. I_StandbyLegal'
+    <3>. SUFFICES ASSUME NEW q \in R, dState[q] = "standby", NEW x \in Blocks
+                  PROVE  head[q][x] \in ackedEver'[x] \cup PendVal(x)'
+      BY <1>u DEF I_StandbyLegal
+    <3>1. head[q][x] \in ackedEver[x] \cup PendVal(x) BY <1>c DEF I_StandbyLegal
+    <3>. QED BY <3>1, <1>nl, <1>av
+  <2>5. I_SnapLegal'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW e \in sPres[q], NEW x \in Blocks
+                  PROVE  sCon[q][e][x] \in ackedEver'[x] \cup PendVal(x)'
+      BY <1>u DEF I_SnapLegal
+    <3>1. sCon[q][e][x] \in ackedEver[x] \cup PendVal(x) BY <1>c DEF I_SnapLegal
+    <3>. QED BY <3>1, <1>nl, <1>av
+  <2>6. I_CutLegal'
+    <3>. SUFFICES ASSUME cutK # 0, NEW q \in cutTgt, NEW x \in Blocks
+                  PROVE  head[q][x] \in ackedEver'[x] \cup PendVal(x)'
+      BY <1>u DEF I_CutLegal
+    <3>1. q \in R BY <1>T
+    <3>2. head[q][x] \in ackedEver[x] \cup PendVal(x) BY <1>c DEF I_CutLegal
+    <3>. QED BY <3>1, <3>2, <1>nl, <1>av
+  <2>7. I_InSyncLegal'
+    <3>. SUFFICES ASSUME attached, NEW q \in InSyncR, NEW x \in Blocks
+                  PROVE  head[q][x] \in ackedEver'[x] \cup PendVal(x)'
+      BY <1>u DEF I_InSyncLegal, InSyncR
+    <3>1. q \in R BY <1>T
+    <3>2. head[q][x] \in ackedEver[x] \cup PendVal(x) BY <1>c DEF I_InSyncLegal
+    <3>. QED BY <3>1, <3>2, <1>nl, <1>av
+  <2>8. I_ValidLegal'
+    <3>. SUFFICES ASSUME NEW q \in InSyncR, Valid(stamp[q])', NEW x \in Blocks
+                  PROVE  head[q][x] \in ackedEver'[x] \cup PendVal(x)'
+      BY <1>u DEF I_ValidLegal, InSyncR
+    <3>1. q \in R BY <1>T
+    <3>2. Valid(stamp[q]) BY <3>1, <1>vd
+    <3>3. head[q][x] \in ackedEver[x] \cup PendVal(x) BY <3>2, <1>c DEF I_ValidLegal
+    <3>. QED BY <3>1, <3>3, <1>nl, <1>av
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF IndN
+<1>R. IndR'
+  <2>1. R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut'
+    BY <1>d, <1>u, <1>u2, F_HoldIn, F_InSyncNE, F_ZxStale, F_ZxOutR
+  <2>2. RFrozen' BY <1>d, <1>s, F_FrozenNoStamp
+  <2>. QED BY <2>1, <2>2 DEF IndR
+<1>. QED BY <1>1, <1>t, <1>S, <1>N, <1>R, IndSplitP
+
+LEMMA I_CompleteR ==
+  ASSUME IndAll, NEW w \in pend,
+         Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+                     /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+  PROVE  IndAll'
+<1>1. DAT_Comp(w) BY DEF DAT_Comp
+<1>2. CASE w.landed = {} BY <1>1, <1>2, DAT_CompleteNone
+<1>3. CASE w.landed # {} BY <1>1, <1>3, DAT_CompleteAck
+<1>. QED BY <1>2, <1>3
+
+LEMMA I_LandR ==
+  ASSUME IndAll, NEW w \in pend, NEW r \in R, Land(w, r) /\ NoStamp
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>K. TypeOKT BY <1>0, TypeOKParts
+<1>a. /\ I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+      /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+  BY <1>0 DEF IndT
+<1>b. /\ I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+      /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+  BY <1>0 DEF IndS
+<1>c. /\ I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+      /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+  BY <1>0 DEF IndN
+<1>d. R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen BY <1>0 DEF IndR
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY <1>K, Basics
+<1>u. /\ UNCHANGED <<ver, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY DEF Land, trustVars
+<1>s. UNCHANGED stampVars /\ UNCHANGED sGhost BY DEF NoStamp
+<1>s2. UNCHANGED <<rmemA, badAck, zjv, zpost>> BY <1>s DEF stampVars, sGhost
+<1>. DEFINE w2 == [w EXCEPT !.landed = @ \cup {r}]
+<1>p. /\ r \in w.to \ (w.landed \cup w.dropped) /\ path[r] \in {"ok", "failing"}
+      /\ head' = [head EXCEPT ![r][w.b] = w.v] /\ hAl' = [hAl EXCEPT ![r] = @ \cup {w.b}]
+      /\ pend' = (pend \ {w}) \cup {w2}
+  BY DEF Land
+<1>w. w \in Write /\ w2.b = w.b /\ w2.v = w.v /\ w2.cutAt = w.cutAt /\ w2.to = w.to
+      /\ w2.dropped = w.dropped /\ w2.landed = w.landed \cup {r}
+  BY <1>K, Groups DEF TyPend, Write
+<1>at. attached BY <1>b DEF I_RangesS
+<1>nc. ~CatchingUp(r) BY <1>a, <1>p DEF I_Session, SessionOK
+<1>h. \A q \in R : \A y \in Blocks : head'[q][y] = IF q = r /\ y = w.b THEN w.v ELSE head[q][y]
+  BY <1>p, <1>K, Groups DEF TyHead
+<1>v. \A y \in Blocks : PendVal(y)' = PendVal(y) BY <1>p, <1>w DEF PendVal
+<1>g. w.v > acked[w.b] /\ w.v \in Nat /\ acked[w.b] \in Nat /\ w.b \in Blocks BY <1>a, <1>K, Nats DEF I_Pend
+<1>e. \A u \in pend' : \E u2 \in pend : u2.b = u.b /\ u2.v = u.v /\ u2.cutAt = u.cutAt BY <1>p, <1>w
+<1>cu. \A q \in R : CatchingUp(q) => head'[q] = head[q]
+  <2>0. \A q \in R \ {r} : head'[q] = head[q] BY <1>p, <1>K, Groups DEF TyHead
+  <2>. QED BY <2>0, <1>nc
+<1>1. TypeOK' BY <1>0, S_TyLand
+<1>ha. I_HoldAtt'
+  <2>. SUFFICES ASSUME attached, NEW q \in members, NEW y \in Blocks PROVE head'[q][y] >= acked[y]
+    BY <1>u DEF I_HoldAtt
+  <2>0. q \in R BY <1>T
+  <2>1. CASE q = r /\ y = w.b BY <2>0, <2>1, <1>h, <1>g
+  <2>2. CASE ~(q = r /\ y = w.b) BY <2>0, <2>2, <1>h, <1>b DEF I_HoldAtt
+  <2>. QED BY <2>1, <2>2
+<1>t. IndT'
+  <2>1. I_Lineage' /\ Inv_TrustComplete' /\ I_Session' /\ I_Fresh'
+    BY <1>a, <1>u, F_Lineage, F_TC, F_Session, F_Fresh
+  <2>2. I_Reverted' BY <1>a, <1>K, <1>T, <1>u, <1>h, <1>nc, <1>p, Groups DEF I_Reverted, RevOK, CatchingUp, TyHead
+  <2>3. I_Chain'
+    <3>1. \A q \in R : \A y \in Blocks : y \notin hAl'[q] => head'[q][y] = head[q][y] /\ y \notin hAl[q]
+      BY <1>p, <1>h, <1>K, Groups DEF TyHead
+    <3>. QED BY <1>a, <1>T, <1>u, <3>1 DEF I_Chain
+  <2>4. I_Pend'
+    <3>1. \A u \in pend' : u = w2 \/ (u \in pend /\ u # w) BY <1>p
+    <3>2. \A u \in pend : u # w => u.b # w.b BY <1>a DEF I_Pend
+    <3>3. \A w1, u2 \in pend' : w1.b = u2.b => w1 = u2 BY <3>1, <3>2, <1>w, <1>a DEF I_Pend
+    <3>4. ASSUME NEW u \in pend'
+          PROVE  /\ u.v > acked'[u.b] /\ u.v <= ver'
+                 /\ u.landed \cap u.dropped = {}
+                 /\ u.landed \cup u.dropped \subseteq u.to
+                 /\ members' \subseteq u.to \ u.dropped
+                 /\ \A q \in u.landed \cap members' : head'[q][u.b] = u.v
+                 /\ u.cutAt <= nextSeq' /\ u.cutAt >= nextSeq' - 1
+                 /\ cutK' # 0 => u.cutAt >= cutK'
+      <4>1. CASE u = w2
+        <5>1. \A q \in w2.landed \cap members : head'[q][w.b] = w.v
+          <6>. SUFFICES ASSUME NEW q \in w2.landed \cap members PROVE head'[q][w.b] = w.v OBVIOUS
+          <6>1. CASE q = r BY <6>1, <1>h, <1>g
+          <6>2. CASE q # r BY <6>2, <1>w, <1>h, <1>a, <1>T, <1>g DEF I_Pend
+          <6>. QED BY <6>1, <6>2
+        <5>. QED BY <4>1, <5>1, <1>w, <1>p, <1>u, <1>a DEF I_Pend
+      <4>2. CASE u \in pend /\ u # w
+        <5>1. u.b # w.b BY <4>2, <3>2
+        <5>0. u.b \in Blocks BY <4>2, <1>K, Groups DEF TyPend, Write
+        <5>2. \A q \in R : head'[q][u.b] = head[q][u.b] BY <5>0, <5>1, <1>h
+        <5>3. /\ u.v > acked[u.b] /\ u.v <= ver /\ u.landed \cap u.dropped = {}
+              /\ u.landed \cup u.dropped \subseteq u.to /\ members \subseteq u.to \ u.dropped
+              /\ \A q \in u.landed \cap members : head[q][u.b] = u.v
+              /\ u.cutAt <= nextSeq /\ u.cutAt >= nextSeq - 1 /\ (cutK # 0 => u.cutAt >= cutK)
+          BY <4>2, <1>a DEF I_Pend
+        <5>4. acked' = acked /\ ver' = ver /\ members' = members /\ nextSeq' = nextSeq /\ cutK' = cutK BY <1>u
+        <5>. QED BY <5>2, <5>3, <5>4, <1>T
+      <4>. QED BY <4>1, <4>2, <3>1
+    <3>. QED BY <3>3, <3>4 DEF I_Pend
+  <2>5. I_PendSeen'
+    <3>. SUFFICES ASSUME NEW u \in pend',
+                        \E q \in R : head'[q][u.b] = u.v \/ \E e \in sPres'[q] : sCon'[q][e][u.b] = u.v
+                 PROVE  u.landed # {}
+      BY DEF I_PendSeen
+    <3>1. CASE u = w2 BY <3>1, <1>w
+    <3>2. CASE u \in pend /\ u # w
+      <4>1. u.b # w.b BY <3>2, <1>a DEF I_Pend
+      <4>0. u.b \in Blocks BY <3>2, <1>K, Groups DEF TyPend, Write
+      <4>2. \A q \in R : head'[q][u.b] = head[q][u.b] BY <4>0, <4>1, <1>h
+      <4>. QED BY <3>2, <4>2, <1>u, <1>a DEF I_PendSeen
+    <3>. QED BY <3>1, <3>2, <1>p
+  <2>6. I_Vers' BY <1>a, <1>T, <1>u, <1>h DEF I_Vers, I_Pend
+  <2>7. I_HeadPend'
+    <3>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+    <3>. QED BY <1>a, <1>u, <1>cu, <1>e, <3>1 DEF I_HeadPend
+  <2>8. I_Hold' BY <1>ha, <1>at, <1>u DEF I_Hold, I_HoldAtt
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF IndT
+<1>S. IndS'
+  <2>1. /\ I_MembersS' /\ I_NoBadLoss' /\ I_AckedEverS' /\ I_WHiS' /\ I_AckMono'
+    BY <1>b, <1>u, F_MembersS, F_NoBadLoss, F_AckedEverS, F_WHiS, F_AckMono
+  <2>2. I_RangesS' BY <1>b, <1>u, <1>p, <1>at DEF I_RangesS
+  <2>3. I_FreshS2' BY <1>b, <1>u, <1>s2, F_FreshS2
+  <2>4. I_HeadLoS'
+    <3>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+    <3>. QED BY <1>b, <1>u, <1>cu, <3>1 DEF I_HeadLoS
+  <2>5. Inv_AckedHeld'
+    <3>. SUFFICES ASSUME NEW y \in Blocks PROVE \E q \in R : dState[q] = "insync" /\ head'[q][y] >= acked[y]
+      BY <1>u DEF Inv_AckedHeld
+    <3>1. PICK q \in R : dState[q] = "insync" /\ head[q][y] >= acked[y] BY <1>b DEF Inv_AckedHeld
+    <3>2. CASE q = r /\ y = w.b BY <3>1, <3>2, <1>h, <1>g
+    <3>3. CASE ~(q = r /\ y = w.b) BY <3>1, <3>3, <1>h
+    <3>. QED BY <3>2, <3>3
+  <2>6. I_LegalS'
+    <3>1. \A y \in Blocks : LegalV(y)' = LegalV(y) BY <1>v, <1>u, <1>s2 DEF LegalV
+    <3>2. w.v \in LegalV(w.b) BY DEF LegalV, PendVal
+    <3>. SUFFICES ASSUME NEW q \in R, NEW y \in Blocks
+                  PROVE  head'[q][y] \in LegalV(y) /\ \A e \in sPres[q] : sCon[q][e][y] \in LegalV(y)
+      BY <3>1, <1>u DEF I_LegalS
+    <3>4. CASE q = r /\ y = w.b BY <3>2, <3>4, <1>h, <1>b DEF I_LegalS
+    <3>5. CASE ~(q = r /\ y = w.b) BY <3>5, <1>h, <1>b DEF I_LegalS
+    <3>. QED BY <3>4, <3>5
+  <2>. QED BY <1>ha, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF IndS
+<1>vd. \A q \in R : Valid(stamp[q])' <=> Valid(stamp[q])
+  <2>1. UNCHANGED <<stamp, sole>> BY <1>s DEF stampVars
+  <2>. QED BY <2>1, DAT_ValidSame
+<1>N. IndN'
+  <2>1. J_ZxSb' /\ J_ZCut' /\ J_ZxOut' BY <1>c, <1>u, F_ZxSb, F_ZCut, F_ZxOut
+  <2>2. I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' BY <1>c, <1>u, <1>cu, DAT_FHL
+  <2>3. I_SnapPend' BY <1>c, <1>u, <1>e DEF I_SnapPend
+  <2>4. I_PendNext' BY <1>c, <1>u, <1>e DEF I_PendNext
+  <2>5. I_StandbyLegal' /\ I_SnapLegal'
+    <3>1. \A q \in R : dState[q] = "standby" => head'[q] = head[q] BY <1>cu DEF CatchingUp
+    <3>. QED BY <3>1, <1>v, <1>c, <1>u DEF I_StandbyLegal, I_SnapLegal
+  <2>6. I_CutLegal' /\ I_InSyncLegal' /\ I_ValidLegal'
+    <3>1. \A q \in R : \A y \in Blocks : head'[q][y] = head[q][y] \/ head'[q][y] \in PendVal(y)
+      BY <1>h DEF PendVal
+    <3>2. I_CutLegal' BY <3>1, <1>v, <1>u, <1>c, <1>T DEF I_CutLegal
+    <3>3. I_InSyncLegal' BY <3>1, <1>v, <1>u, <1>c DEF I_InSyncLegal, InSyncR
+    <3>4. I_ValidLegal' BY <3>1, <1>v, <1>u, <1>c, <1>vd DEF I_ValidLegal, InSyncR
+    <3>. QED BY <3>2, <3>3, <3>4
+  <2>7. I_PendTop'
+    <3>. SUFFICES ASSUME NEW u \in pend', NEW q \in R
+                  PROVE  head'[q][u.b] <= u.v /\ \A e \in sPres[q] : sCon[q][e][u.b] <= u.v
+      BY <1>u DEF I_PendTop
+    <3>1. CASE u = w2
+      <4>1. head'[q][w.b] <= w.v
+        <5>1. CASE q = r BY <5>1, <1>h, <1>g
+        <5>2. CASE q # r BY <5>2, <1>h, <1>g, <1>c DEF I_PendTop
+        <5>. QED BY <5>1, <5>2
+      <4>. QED BY <3>1, <4>1, <1>w, <1>u, <1>c DEF I_PendTop
+    <3>2. CASE u \in pend /\ u # w
+      <4>1. u.b # w.b BY <3>2, <1>a DEF I_Pend
+      <4>0. u.b \in Blocks BY <3>2, <1>K, Groups DEF TyPend, Write
+      <4>2. head'[q][u.b] = head[q][u.b] BY <4>0, <4>1, <1>h
+      <4>. QED BY <3>2, <4>2, <1>u, <1>c DEF I_PendTop
+    <3>. QED BY <3>1, <3>2, <1>p
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF IndN
+<1>R. IndR'
+  <2>1. R_HoldIn'
+    <3>. SUFFICES ASSUME NEW q \in InSyncR, NEW y \in Blocks PROVE head'[q][y] >= acked[y]
+      BY <1>u DEF R_HoldIn, InSyncR
+    <3>0. q \in R BY DEF InSyncR
+    <3>1. CASE q = r /\ y = w.b BY <3>0, <3>1, <1>h, <1>g
+    <3>2. CASE ~(q = r /\ y = w.b) BY <3>0, <3>2, <1>h, <1>d DEF R_HoldIn
+    <3>. QED BY <3>1, <3>2
+  <2>2. R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' BY <1>d, <1>u, F_InSyncNE, F_ZxStale, F_ZxOutR
+  <2>3. RFrozen' BY <1>d, <1>s, F_FrozenNoStamp
+  <2>. QED BY <2>1, <2>2, <2>3 DEF IndR
+<1>. QED BY <1>1, <1>t, <1>S, <1>N, <1>R, IndSplitP
+
+LEMMA I_DropR ==
+  ASSUME IndAll, NEW w \in pend, NEW r \in R, Drop(w, r) /\ LossS(r)
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>K. TypeOKT BY <1>0, TypeOKParts
+<1>a. /\ I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+      /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+  BY <1>0 DEF IndT
+<1>b. /\ I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+      /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+  BY <1>0 DEF IndS
+<1>c. /\ I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+      /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+  BY <1>0 DEF IndN
+<1>d. R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen BY <1>0 DEF IndR
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY <1>K, Basics
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<acked, fails, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY DEF Drop, trustVars
+<1>. DEFINE w2 == [w EXCEPT !.dropped = @ \cup {r}]
+<1>p. /\ r \in w.to \ (w.landed \cup w.dropped) /\ path[r] \in {"failing", "out", "back"}
+      /\ pend' = (pend \ {w}) \cup {w2} /\ members' = members \ {r}
+  BY Record DEF Drop
+<1>w. w \in Write /\ w2.b = w.b /\ w2.v = w.v /\ w2.cutAt = w.cutAt /\ w2.to = w.to
+      /\ w2.landed = w.landed /\ w2.dropped = w.dropped \cup {r}
+  BY <1>K, Groups DEF TyPend, Write
+<1>at. attached BY <1>b DEF I_RangesS
+<1>s0. NoStamp BY Record DEF LossS
+<1>s. UNCHANGED stampVars /\ UNCHANGED sGhost BY <1>s0 DEF NoStamp
+<1>s2. UNCHANGED <<rmemA, badAck, zjv, zpost>> BY <1>s DEF stampVars, sGhost
+<1>v. \A y \in Blocks : PendVal(y)' = PendVal(y) BY <1>p, <1>w DEF PendVal
+<1>e. \A u \in pend' : \E u2 \in pend : u2.b = u.b /\ u2.v = u.v /\ u2.cutAt = u.cutAt /\ u2.landed = u.landed
+  BY <1>p, <1>w
+<1>f. \A u \in pend : \E u2 \in pend' : u2.b = u.b /\ u2.v = u.v /\ u2.cutAt = u.cutAt /\ u2.landed = u.landed
+  BY <1>p, <1>w
+<1>1. TypeOK' BY <1>0, S_TyDrop
+<1>t. IndT'
+  <2>1. /\ I_Lineage' /\ I_Chain' /\ I_Vers' /\ I_Reverted' /\ Inv_TrustComplete'
+    BY <1>a, <1>u, F_Lineage, F_Chain, F_Vers, F_Reverted, F_TC
+  <2>2. I_Pend'
+    <3>1. \A u \in pend : u # w => u.b # w.b BY <1>a DEF I_Pend
+    <3>. QED BY <1>a, <1>T, <1>u, <1>p, <1>w, <3>1 DEF I_Pend
+  <2>3. I_PendSeen' /\ I_HeadPend'
+    BY <1>a, <1>u, <1>e, <1>f DEF I_PendSeen, I_HeadPend, CatchingUp, HiOf
+  <2>4. I_Session' BY <1>a, <1>T, <1>u, <1>p DEF I_Session, SessionOK, CatchingUp
+  <2>5. I_Hold' BY <1>a, <1>u, <1>p, <1>at DEF I_Hold, InSyncR
+  <2>6. I_Fresh' BY <1>a, <1>u, <1>p, <1>at DEF I_Fresh, Bases
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF IndT
+<1>S. IndS'
+  <2>1. /\ I_AckedEverS' /\ I_WHiS' /\ I_AckMono' /\ I_HeadLoS' /\ I_NoBadLoss' /\ Inv_AckedHeld'
+    BY <1>b, <1>u, F_AckedEverS, F_WHiS, F_AckMono, F_HeadLoS, F_NoBadLoss, F_AckedHeld
+  <2>2. I_RangesS' BY <1>b, <1>u, <1>p, <1>at DEF I_RangesS
+  <2>3. I_MembersS' BY <1>b, <1>u, <1>p DEF I_MembersS, InSyncR
+  <2>4. I_HoldAtt' BY <1>b, <1>u, <1>p DEF I_HoldAtt
+  <2>5. I_LegalS' BY <1>b, <1>u, <1>v, <1>s2 DEF I_LegalS, LegalV
+  <2>6. I_FreshS2' BY <1>b, <1>u, <1>s2, F_FreshS2
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF IndS
+<1>vd. \A q \in R : Valid(stamp[q])' <=> Valid(stamp[q])
+  <2>1. UNCHANGED <<stamp, sole>> BY <1>s DEF stampVars
+  <2>. QED BY <2>1, DAT_ValidSame
+<1>N. IndN'
+  <2>1. J_ZxSb' /\ J_ZCut' BY <1>c, <1>u, F_ZxSb, F_ZCut
+  <2>2. J_ZxOut' BY <1>c, <1>u, <1>p DEF J_ZxOut
+  <2>3. I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' BY <1>c, <1>u, DAT_FHL
+  <2>4. I_SnapPend' BY <1>c, <1>u, <1>e DEF I_SnapPend
+  <2>5. I_PendNext' BY <1>c, <1>u, <1>e DEF I_PendNext
+  <2>6. I_PendTop' BY <1>c, <1>u, <1>e DEF I_PendTop
+  <2>7. I_StandbyLegal' /\ I_SnapLegal' BY <1>c, <1>u, <1>v DEF I_StandbyLegal, I_SnapLegal
+  <2>8. I_CutLegal' /\ I_InSyncLegal' BY <1>c, <1>u, <1>v DEF I_CutLegal, I_InSyncLegal, InSyncR
+  <2>9. I_ValidLegal' BY <1>c, <1>u, <1>v, <1>vd DEF I_ValidLegal, InSyncR
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9 DEF IndN
+<1>R. IndR'
+  <2>1. R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' BY <1>d, <1>u, F_HoldIn, F_InSyncNE, F_ZxStale
+  <2>2. R_ZxOut' BY <1>d, <1>u, <1>p DEF R_ZxOut
+  <2>3. RFrozen' BY <1>d, <1>s0, F_FrozenNoStamp
+  <2>. QED BY <2>1, <2>2, <2>3 DEF IndR
+<1>. QED BY <1>1, <1>t, <1>S, <1>N, <1>R, IndSplitP

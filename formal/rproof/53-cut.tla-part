@@ -1,0 +1,1089 @@
+(* (R) the epoch cut and the observation: Observe, CutBegin, CutRecord, CutAbort, *)
+(* CutAbortRead, Retire, CutOne, GC.  S's 53-inv-cut with the stamp layer's J_ facts  *)
+(* replaced by the record's: R_HoldIn (for S's J_RelHoldS), I_Fresh from I_FreshS2     *)
+(* (rmemA = R by RFrozen), R_ZxStale (for J_ZLive at CutBegin).  Every step here      *)
+(* leaves the stamp alone (NoStamp) and attached, members, dState, head, acked, pend, *)
+(* zx, sb, ackedEver, badLoss, so CUT_Keep frames the conjuncts that read only those. *)
+
+\* the invariant, conjunct by conjunct, and back
+LEMMA CUT_Open ==
+  ASSUME IndAll
+  PROVE  /\ TypeOK /\ TypeOKT
+         /\ I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+         /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+         /\ I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+         /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+         /\ I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+         /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+         /\ R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen
+BY IndSplit, TypeOKParts DEF IndT, IndS, IndN, IndR
+
+LEMMA CUT_Close ==
+  ASSUME TypeOK',
+         I_Lineage', I_Chain', I_Pend', I_PendSeen', I_Vers', I_Reverted', I_HeadPend', I_Session',
+         Inv_TrustComplete', I_Hold', I_Fresh',
+         I_RangesS', I_MembersS', I_HoldAtt', I_LegalS', I_AckedEverS', I_WHiS', I_AckMono', I_HeadLoS',
+         I_FreshS2', I_NoBadLoss', Inv_AckedHeld',
+         I_SnapPend', I_WHiC', I_HeadLoC', I_HeadLoA', I_StandbyLegal', I_HeadHiC', I_SnapLegal', I_PendTop',
+         I_PendNext', I_CutLegal', I_InSyncLegal', I_ValidLegal', J_ZxSb', J_ZCut', J_ZxOut',
+         R_HoldIn', R_InSyncNE', R_ZxStale', R_ZxOut', RFrozen'
+  PROVE  IndAll'
+BY IndSplitP DEF IndT, IndS, IndN, IndR
+
+\* the stamp variables the T and S conjuncts read
+LEMMA CUT_NoStampVars == ASSUME NoStamp PROVE UNCHANGED <<rmemA, zjv, zpost>>
+BY DEF NoStamp, stampVars, sGhost
+
+\* what every step of this part carries over by frames: the conjuncts that read only attached, members, dState,
+\* head, acked, pend, zx, sb, ackedEver, badLoss and the stamp
+LEMMA CUT_Keep ==
+  ASSUME IndAll, NoStamp, UNCHANGED <<attached, members, zx, dState, head, acked, pend, badLoss, ackedEver, sb>>
+  PROVE  I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen'
+<1>1. UNCHANGED <<stamp, sole>> BY DEF NoStamp, stampVars
+<1>2. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS'
+  BY CUT_Open, F_Hold, F_MembersS, F_HoldAtt, F_NoBadLoss, F_AckedHeld, F_AckedEverS
+<1>3. I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut'
+  BY CUT_Open, <1>1, F_StandbyLegal, F_InSyncLegal, F_ValidLegal, F_ZxSb, F_ZxOut
+<1>4. R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut'
+  BY CUT_Open, F_HoldIn, F_InSyncNE, F_ZxStale, F_ZxOutR
+<1>5. RFrozen' BY CUT_Open, F_FrozenNoStamp
+<1>. QED BY <1>2, <1>3, <1>4, <1>5
+
+\* I_Fresh from the record's detached half: the stamp is frozen, so every leg is in rmemA
+LEMMA CUT_FreshOfP == ASSUME I_FreshS2', I_MembersS', RFrozen' PROVE I_Fresh'
+<1>1. rmemA' = R BY DEF RFrozen
+<1>. SUFFICES ASSUME NEW q \in Bases', NEW f \in sPres'[q], f >= nextSeq' \/ ~conf'[f], NEW x \in Blocks
+               PROVE  sCon'[q][f][x] >= cutAck'[q][f][x]
+  BY DEF I_Fresh
+<1>2. q \in InSyncR' BY DEF Bases, I_MembersS, InSyncR
+<1>3. q \in InSyncR' \cap rmemA' BY <1>1, <1>2 DEF InSyncR
+<1>. QED BY <1>3 DEF I_FreshS2
+
+\* every snapshot conjunct, for a step that leaves the snapshots, the acked maps and the leg states alone
+LEMMA CUT_AckWIn ==
+  ASSUME NEW x, NEW v
+  PROVE  v \in AckW(x) <=> (v = acked[x] \/ \E q \in R : \E e \in sPres[q] : v = cutAck[q][e][x])
+BY DEF AckW
+LEMMA CUT_AckWInP ==
+  ASSUME NEW x, NEW v
+  PROVE  v \in AckW(x)' <=> (v = acked'[x] \/ \E q \in R : \E e \in sPres'[q] : v = cutAck'[q][e][x])
+BY DEF AckW
+LEMMA CUT_FAckW ==
+  ASSUME UNCHANGED <<acked, cutAck, sPres>> PROVE \A x \in Blocks : AckW(x)' = AckW(x)
+<1>. SUFFICES ASSUME NEW x \in Blocks PROVE AckW(x)' = AckW(x) OBVIOUS
+<1>1. \A v : v \in AckW(x)' <=> v \in AckW(x) BY CUT_AckWIn, CUT_AckWInP
+<1>. QED BY <1>1
+
+LEMMA CUT_KeepSnap ==
+  ASSUME IndAll, NoStamp,
+         UNCHANGED <<dState, reverted, mark, head, acked, pend, ackedEver, sPres, sCon, cutAck, nextSeq>>
+  PROVE  /\ I_LegalS' /\ I_SnapPend' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA'
+         /\ I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+<1>1. UNCHANGED <<zjv, zpost>> BY CUT_NoStampVars
+<1>2. I_LegalS' /\ I_SnapPend' BY CUT_Open, <1>1, F_LegalS, F_SnapPend
+<1>3. I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' BY CUT_Open, F_WHiC, F_HeadLoC, F_HeadLoA
+<1>4. I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+  BY CUT_Open, F_HeadHiC, F_SnapLegal, F_PendTop, F_PendNext
+<1>. QED BY <1>2, <1>3, <1>4
+
+\* FlintCatchupTProof's LegExtend on I_RangesS (it reads only hPar's range there)
+LEMMA CUT_LegExtend ==
+  ASSUME I_Lineage, I_Chain, I_RangesS, TypeOKT, NEW q \in R, NEW k \in Epochs,
+         k \notin sPres[q], hPar[q] < k,
+         sPres'[q] = sPres[q] \cup {k}, sPar'[q][k] = hPar[q],
+         anc'[q][k] = {k} \cup (IF hPar[q] = 0 THEN {} ELSE anc[q][hPar[q]]),
+         \A e \in sPres[q] : /\ sPar'[q][e] = sPar[q][e] /\ anc'[q][e] = anc[q][e]
+                            /\ sAl'[q][e] = sAl[q][e] /\ sCon'[q][e] = sCon[q][e],
+         \A x \in Blocks : x \notin sAl'[q][k] => sCon'[q][k][x] = Up(sPar[q], sCon[q], hPar[q], x)
+  PROVE  ChainShape(sPres'[q], sPar'[q], anc'[q]) /\ ChainReads(sPres'[q], sPar'[q], sAl'[q], sCon'[q])
+<1>1. ChainShape(sPres[q], sPar[q], anc[q]) /\ ChainReads(sPres[q], sPar[q], sAl[q], sCon[q])
+  BY DEF I_Lineage, I_Chain
+<1>2. hPar[q] \in sPres[q] \cup {0} /\ hPar[q] \in 0..MaxEpoch BY DEF I_RangesS, TypeOKT, TyHead
+<1>3. \A e \in sPres[q] : /\ sPar[q][e] \in 0..MaxEpoch /\ sPar[q][e] < e
+                         /\ (sPar[q][e] # 0 => sPar[q][e] \in sPres[q] /\ sPar[q][e] # k)
+                         /\ anc[q][e] = {e} \cup (IF sPar[q][e] = 0 THEN {} ELSE anc[q][sPar[q][e]])
+  BY <1>1 DEF ChainShape
+<1>4. sPres[q] \subseteq Epochs BY DEF TypeOKT, TySnap
+<1>5. ChainShape(sPres'[q], sPar'[q], anc'[q])
+  <2>1. sPres'[q] \subseteq Epochs BY <1>4
+  <2>2. ASSUME NEW e \in sPres'[q]
+        PROVE  /\ sPar'[q][e] \in 0..MaxEpoch /\ sPar'[q][e] < e
+               /\ (sPar'[q][e] # 0 => sPar'[q][e] \in sPres'[q])
+               /\ anc'[q][e] = {e} \cup (IF sPar'[q][e] = 0 THEN {} ELSE anc'[q][sPar'[q][e]])
+    <3>1. CASE e = k
+      <4>1. hPar[q] # 0 => anc'[q][hPar[q]] = anc[q][hPar[q]] BY <1>2
+      <4>. QED BY <3>1, <1>2, <4>1
+    <3>2. CASE e # k
+      <4>1. e \in sPres[q] BY <3>2
+      <4>2. sPar[q][e] # 0 => anc'[q][sPar[q][e]] = anc[q][sPar[q][e]] BY <4>1, <1>3
+      <4>. QED BY <4>1, <4>2, <1>3
+    <3>. QED BY <3>1, <3>2
+  <2>. QED BY <2>1, <2>2 DEF ChainShape
+<1>6. ChainReads(sPres'[q], sPar'[q], sAl'[q], sCon'[q])
+  <2>. SUFFICES ASSUME NEW e \in sPres'[q], NEW x \in Blocks, x \notin sAl'[q][e]
+               PROVE  sCon'[q][e][x] = Up(sPar'[q], sCon'[q], sPar'[q][e], x)
+    BY DEF ChainReads
+  <2>1. CASE e = k
+    <3>1. hPar[q] # 0 => sCon'[q][hPar[q]] = sCon[q][hPar[q]] BY <1>2
+    <3>. QED BY <2>1, <3>1 DEF Up
+  <2>2. CASE e # k
+    <3>1. e \in sPres[q] /\ x \notin sAl[q][e] BY <2>2
+    <3>2. sCon[q][e][x] = Up(sPar[q], sCon[q], sPar[q][e], x) BY <3>1, <1>1 DEF ChainReads
+    <3>3. sPar[q][e] # 0 => sCon'[q][sPar[q][e]] = sCon[q][sPar[q][e]] BY <3>1, <1>3
+    <3>. QED BY <3>1, <3>2, <3>3 DEF Up
+  <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>5, <1>6
+
+-----------------------------------------------------------------------------
+\* the observation
+LEMMA I_ObserveR ==
+  ASSUME IndAll, NEW e \in Epochs, Observe(e) /\ NoStamp
+  PROVE  IndAll'
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY CUT_Open, Basics
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<pend, acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, htr, cutAck>>
+  BY DEF Observe
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>p. /\ attached /\ ~conf[e] /\ e \in recorded
+      /\ conf' = [conf EXCEPT ![e] = TRUE]
+      /\ tr' = [q \in R |-> IF q \in cfgAt[e] \cap members /\ e \in sPres[q] THEN tr[q] \cup {e} ELSE tr[q]]
+  BY Record DEF Observe
+<1>e. e < nextSeq BY CUT_Open, <1>T, <1>p DEF I_RangesS
+<1>cf. \A f \in Epochs : ~conf'[f] => ~conf[f] BY <1>p, CUT_Open, Groups DEF TyTrust
+<1>1. TypeOK' BY CUT_Open, S_TyObserve
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY <1>u, CUT_Keep
+<1>2. I_Lineage' /\ I_Chain' /\ I_Pend' /\ I_PendSeen' /\ I_Vers' /\ I_Reverted' /\ I_HeadPend'
+  BY CUT_Open, <1>u, F_Lineage, F_Chain, F_Pend, F_PendSeen, F_Vers, F_Reverted, F_HeadPend
+<1>3. I_WHiS' /\ I_AckMono' /\ I_HeadLoS'
+  BY CUT_Open, <1>u, <1>z, F_WHiS, F_AckMono, F_HeadLoS
+<1>sn. I_LegalS' /\ I_SnapPend' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+  BY <1>u, CUT_KeepSnap
+<1>n. I_CutLegal' /\ J_ZCut' BY CUT_Open, <1>u, F_CutLegal, F_ZCut
+<1>4. I_RangesS'
+  <2>1. \A q \in R : tr'[q] \subseteq sPres[q] \cap 1..(nextSeq - 1)
+    BY CUT_Open, <1>T, <1>p, <1>e DEF I_RangesS, Epochs
+  <2>. QED BY CUT_Open, <1>T, <1>u, <2>1, <1>cf DEF I_RangesS
+<1>5. Inv_TrustComplete'
+  <2>. SUFFICES ASSUME NEW q \in R, NEW f \in tr'[q], NEW x \in Blocks
+               PROVE  sCon[q][f][x] >= cutAck[q][f][x]
+    BY <1>u DEF Inv_TrustComplete
+  <2>1. CASE f \in tr[q] BY <2>1, CUT_Open, <1>T DEF Inv_TrustComplete
+  <2>2. CASE f \notin tr[q]
+    <3>1. f = e /\ q \in members /\ e \in sPres[q] BY <2>2, <1>p
+    <3>2. q \in Bases BY <3>1, <1>p DEF Bases
+    <3>. QED BY <3>1, <3>2, CUT_Open, <1>p DEF I_Fresh
+  <2>. QED BY <2>1, <2>2
+<1>6. I_Session'
+  <2>1. \A q \in R : tr[q] \subseteq tr'[q] BY <1>p
+  <2>. QED BY CUT_Open, <1>T, <1>u, <2>1 DEF I_Session, SessionOK, CatchingUp
+<1>7. I_FreshS2'
+  <2>1. InSyncR' = InSyncR /\ InSyncR \subseteq R BY <1>u, <1>T DEF InSyncR
+  <2>. SUFFICES ASSUME NEW q \in InSyncR \cap rmemA, NEW f \in sPres'[q], f >= nextSeq' \/ ~conf'[f],
+                      NEW x \in Blocks
+               PROVE  sCon'[q][f][x] >= cutAck'[q][f][x]
+    BY <2>1, <1>z DEF I_FreshS2
+  <2>2. q \in R /\ f \in sPres[q] /\ f \in Epochs BY <2>1, <1>u, <1>T
+  <2>3. f >= nextSeq \/ ~conf[f] BY <2>2, <1>cf, <1>u
+  <2>. QED BY <2>2, <2>3, <1>u, CUT_Open DEF I_FreshS2
+<1>8. I_Fresh' BY <1>kp, <1>7, CUT_FreshOfP
+<1>. QED BY <1>1, <1>kp, <1>2, <1>3, <1>sn, <1>n, <1>4, <1>5, <1>6, <1>7, <1>8, CUT_Close
+
+-----------------------------------------------------------------------------
+\* a cut begins: its targets are the record's in_sync legs
+LEMMA CUT_Begin ==
+  ASSUME IndAll, CutBegin /\ NoStamp PROVE IndAll'
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY CUT_Open, Basics
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<pend, acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY DEF CutBegin, trustVars
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>p. /\ attached /\ cutK = 0 /\ \A w \in pend : w.cutAt >= nextSeq
+      /\ cutK' = nextSeq /\ cutTgt' = InSyncR /\ cutDone' = {} /\ cutGone' = {}
+  BY DEF CutBegin
+<1>r. cutK # 0 => cutK = nextSeq BY CUT_Open DEF I_RangesS
+<1>1. TypeOK' BY CUT_Open, <1>r, S_TyCutSmall
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY <1>u, CUT_Keep
+<1>2. I_Lineage' /\ I_Chain' /\ I_PendSeen' /\ I_Vers' /\ I_Reverted' /\ I_HeadPend' /\ Inv_TrustComplete'
+  BY CUT_Open, <1>u, F_Lineage, F_Chain, F_PendSeen, F_Vers, F_Reverted, F_HeadPend, F_TC
+<1>3. I_WHiS' /\ I_AckMono' /\ I_HeadLoS' /\ I_FreshS2' /\ I_Fresh'
+  BY CUT_Open, <1>u, <1>z, F_WHiS, F_AckMono, F_HeadLoS, F_FreshS2, F_Fresh
+<1>sn. I_LegalS' /\ I_SnapPend' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+  BY <1>u, CUT_KeepSnap
+<1>4. I_RangesS' BY CUT_Open, <1>T, <1>u, <1>p DEF I_RangesS
+<1>5. I_Pend' BY CUT_Open, <1>T, <1>u, <1>p DEF I_Pend
+<1>6. I_Session'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+  <2>1. CatchingUp(q) => q \notin cutTgt' BY <1>p DEF CatchingUp, InSyncR
+  <2>2. SessionOK(q) BY CUT_Open, <1>T DEF I_Session
+  <2>. QED BY <2>1, <2>2, <1>u, <1>p DEF SessionOK, CatchingUp
+<1>n. I_CutLegal' /\ J_ZCut'
+  <2>1. I_CutLegal' BY <1>u, <1>p, CUT_Open DEF I_InSyncLegal, I_CutLegal, InSyncR, PendVal
+  <2>2. J_ZCut'
+    <3>1. zx # 0 => dState[zx] # "insync" BY CUT_Open DEF R_ZxStale
+    <3>2. 0 \notin R BY Const DEF R
+    <3>. QED BY <1>p, <1>u, <3>1, <3>2 DEF J_ZCut, InSyncR
+  <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, <1>kp, <1>2, <1>3, <1>sn, <1>4, <1>5, <1>6, <1>n, CUT_Close
+
+-----------------------------------------------------------------------------
+\* a cut abandoned (CutAbort, CutAbortRead): only the cut's own state resets
+LEMMA CUT_Abort ==
+  ASSUME IndAll, NoStamp,
+         UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>,
+         UNCHANGED <<members, attached, path, dState, mark, reverted, sb, pin>>,
+         UNCHANGED <<pend, acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>,
+         UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>,
+         cutK' = 0, cutTgt' = {}, cutDone' = {}, cutGone' = {},
+         TypeOK'
+  PROVE  IndAll'
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY CUT_Keep
+<1>2. I_Lineage' /\ I_Chain' /\ I_PendSeen' /\ I_Vers' /\ I_Reverted' /\ I_HeadPend' /\ Inv_TrustComplete'
+  BY CUT_Open, F_Lineage, F_Chain, F_PendSeen, F_Vers, F_Reverted, F_HeadPend, F_TC
+<1>3. I_WHiS' /\ I_AckMono' /\ I_HeadLoS' /\ I_FreshS2' /\ I_Fresh'
+  BY CUT_Open, <1>z, F_WHiS, F_AckMono, F_HeadLoS, F_FreshS2, F_Fresh
+<1>sn. I_LegalS' /\ I_SnapPend' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+  BY CUT_KeepSnap
+<1>4. I_RangesS' BY CUT_Open DEF I_RangesS
+<1>5. I_Pend' BY CUT_Open DEF I_Pend
+<1>6. I_Session'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+  <2>1. SessionOK(q) BY CUT_Open DEF I_Session
+  <2>. QED BY <2>1 DEF SessionOK, CatchingUp
+<1>n. I_CutLegal' /\ J_ZCut' BY DEF I_CutLegal, J_ZCut
+<1>. QED BY <1>kp, <1>2, <1>3, <1>sn, <1>4, <1>5, <1>6, <1>n, CUT_Close
+
+LEMMA CUT_AbortA ==
+  ASSUME IndAll, CutAbort /\ NoStamp PROVE IndAll'
+<1>r. cutK # 0 => cutK = nextSeq BY CUT_Open DEF I_RangesS
+<1>1. TypeOK' BY <1>r, CUT_Open, S_TyCutSmall
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<pend, acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ cutK' = 0 /\ cutTgt' = {} /\ cutDone' = {} /\ cutGone' = {}
+  BY DEF CutAbort, trustVars
+<1>. QED BY <1>1, <1>u, CUT_Abort
+
+LEMMA CUT_AbortR ==
+  ASSUME IndAll, CutAbortRead /\ NoStamp PROVE IndAll'
+<1>r. cutK # 0 => cutK = nextSeq BY CUT_Open DEF I_RangesS
+<1>1. TypeOK' BY <1>r, CUT_Open, S_TyCutSmall
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<pend, acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ cutK' = 0 /\ cutTgt' = {} /\ cutDone' = {} /\ cutGone' = {}
+  BY DEF CutAbortRead, trustVars
+<1>. QED BY <1>1, <1>u, CUT_Abort
+
+-----------------------------------------------------------------------------
+\* the oldest recorded epoch retires
+LEMMA CUT_Retire ==
+  ASSUME IndAll, Retire /\ NoStamp PROVE IndAll'
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY CUT_Open, Basics
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark, reverted, sb, pin>>
+      /\ UNCHANGED <<pend, acked, fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+  BY DEF Retire, trustVars
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>p. /\ Cardinality(recorded) > Retain
+      /\ \A q \in R : pin[q] # 0 => Min(recorded) < pin[q]
+      /\ recorded' = recorded \ {Min(recorded)}
+  BY Record DEF Retire
+<1>r. cutK # 0 => cutK = nextSeq BY CUT_Open DEF I_RangesS
+<1>1. TypeOK' BY CUT_Open, <1>r, S_TyCutSmall
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY <1>u, CUT_Keep
+<1>2. I_Lineage' /\ I_Chain' /\ I_Pend' /\ I_PendSeen' /\ I_Vers' /\ I_HeadPend' /\ Inv_TrustComplete'
+  BY CUT_Open, <1>u, F_Lineage, F_Chain, F_Pend, F_PendSeen, F_Vers, F_HeadPend, F_TC
+<1>3. I_WHiS' /\ I_AckMono' /\ I_HeadLoS' /\ I_FreshS2' /\ I_Fresh'
+  BY CUT_Open, <1>u, <1>z, F_WHiS, F_AckMono, F_HeadLoS, F_FreshS2, F_Fresh
+<1>sn. I_LegalS' /\ I_SnapPend' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+  BY <1>u, CUT_KeepSnap
+<1>n. I_CutLegal' /\ J_ZCut' BY CUT_Open, <1>u, F_CutLegal, F_ZCut
+<1>4. I_RangesS' BY CUT_Open, <1>T, <1>u, <1>p DEF I_RangesS
+<1>5. I_Reverted'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE RevOK(q)' BY DEF I_Reverted
+  <2>1. RevOK(q) BY CUT_Open, <1>T DEF I_Reverted
+  <2>2. recorded' \subseteq recorded BY <1>p
+  <2>. QED BY <2>1, <2>2, <1>u DEF RevOK
+<1>6. I_Session'
+  <2>1. \A q \in R : pin[q] # 0 /\ pin[q] \in recorded => pin[q] \in recorded'
+    <3>. SUFFICES ASSUME NEW q \in R, pin[q] # 0, pin[q] \in recorded PROVE pin[q] # Min(recorded)
+      BY <1>p
+    <3>. QED BY <1>p, CUT_Open, <1>T, Groups DEF TyLeg, TySets, Epochs
+  <2>2. \A q \in R : dState[q] = "standby" => mark[q] \in recorded'
+    BY <2>1, CUT_Open, <1>T DEF I_Session, SessionOK
+  <2>3. \A q \in R : dState[q] = "stale" /\ sb[q] > 0 => sb[q] \in recorded'
+    BY <2>1, CUT_Open, <1>T DEF I_Session, SessionOK
+  <2>4. recorded' \subseteq recorded BY <1>p
+  <2>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+  <2>5. SessionOK(q) BY CUT_Open, <1>T DEF I_Session
+  <2>6. dState[q] = "standby" => mark[q] \in recorded' BY <2>2
+  <2>7. dState[q] = "stale" /\ sb[q] > 0 => sb[q] \in recorded' BY <2>3
+  <2>8. recorded' # {}
+    <3>1. Cardinality(recorded) > Retain /\ Retain >= 1 BY <1>p, Const
+    <3>2. IsFiniteSet(1..MaxEpoch) BY Const, FS_Interval
+    <3>3. recorded \in SUBSET (1..MaxEpoch) BY CUT_Open, <1>T, Groups DEF TySets, Epochs
+    <3>4. IsFiniteSet(recorded) BY <3>2, <3>3, FS_Subset
+    <3>5. Cardinality(recorded) \in Nat BY <3>4, FS_CardinalityType
+    <3>. SUFFICES ASSUME recorded' = {} PROVE FALSE OBVIOUS
+    <3>6. recorded \in SUBSET {Min(recorded)} BY <1>p
+    <3>7. IsFiniteSet({Min(recorded)}) /\ Cardinality({Min(recorded)}) = 1 BY FS_Singleton
+    <3>8. Cardinality(recorded) <= 1 BY <3>6, <3>7, FS_Subset
+    <3>. QED BY <3>1, <3>5, <3>8, Const
+  <2>. QED BY <2>4, <2>5, <2>6, <2>7, <2>8, <1>u DEF SessionOK, CatchingUp
+<1>. QED BY <1>1, <1>kp, <1>2, <1>3, <1>sn, <1>n, <1>4, <1>5, <1>6, CUT_Close
+
+-----------------------------------------------------------------------------
+\* a cut is recorded: the epoch joins recorded, nextSeq moves on, the in_sync targets are marked
+LEMMA CUT_Record ==
+  ASSUME IndAll, CutRecord /\ NoStamp PROVE IndAll'
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY CUT_Open, Basics
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, members, attached>>
+      /\ UNCHANGED <<path, dState, reverted, sb, pin, pend, acked, fails, riskRec, badAdmit, badLoss>>
+      /\ UNCHANGED <<ackedEver, restamp, zx, tr, htr, cutAck>>
+  BY DEF CutRecord
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>p. /\ cutK # 0 /\ cutDone = cutTgt
+      /\ recorded' = recorded \cup {cutK} /\ nextSeq' = nextSeq + 1
+      /\ mark' = [q \in R |-> IF q \in cutTgt /\ dState[q] = "insync" THEN cutK ELSE mark[q]]
+      /\ cutK' = 0 /\ cutTgt' = {} /\ cutDone' = {} /\ cutGone' = {}
+      /\ cfgAt' = [cfgAt EXCEPT ![cutK] = cutTgt \cap members]
+      /\ conf' = [conf EXCEPT ![cutK] = FALSE]
+  BY Record DEF CutRecord
+<1>k. cutK = nextSeq /\ cutK \in Epochs /\ attached /\ nextSeq \in Nat
+  BY <1>p, CUT_Open, <1>T, Const, Groups DEF I_RangesS, TyScalar, Epochs
+<1>c. \A q \in R : CatchingUp(q) => mark'[q] = mark[q] BY <1>p DEF CatchingUp
+<1>h. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u, <1>c DEF CatchingUp, HiOf
+<1>r. cutK # 0 => cutK = nextSeq BY CUT_Open DEF I_RangesS
+<1>1. TypeOK' BY CUT_Open, <1>r, S_TyCutSmall
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY <1>u, CUT_Keep
+<1>2. I_Lineage' /\ I_Chain' /\ I_PendSeen' /\ I_Vers' /\ Inv_TrustComplete'
+  BY CUT_Open, <1>u, F_Lineage, F_Chain, F_PendSeen, F_Vers, F_TC
+<1>2s. I_LegalS' /\ I_WHiS' /\ I_AckMono'
+  BY CUT_Open, <1>u, <1>z, F_LegalS, F_WHiS, F_AckMono
+<1>3. I_RangesS'
+  <2>1. \A f \in Epochs : ~conf'[f] => attached /\ f < nextSeq'
+    BY <1>p, <1>k, CUT_Open, <1>T, Groups DEF I_RangesS, TyTrust
+  <2>. QED BY CUT_Open, <1>T, <1>u, <1>p, <1>k, <2>1 DEF I_RangesS
+<1>4. I_Pend'
+  <2>1. \A w \in pend : w.cutAt >= cutK /\ w.cutAt <= nextSeq /\ w.cutAt \in Nat
+    BY CUT_Open, <1>T, <1>p, Nats DEF I_Pend
+  <2>2. \A w \in pend : w.cutAt <= nextSeq' /\ w.cutAt >= nextSeq' - 1 BY <2>1, <1>p, <1>k
+  <2>. QED BY CUT_Open, <1>T, <1>u, <1>p, <2>2 DEF I_Pend
+<1>5. I_HeadPend' BY CUT_Open, <1>T, <1>u, <1>h DEF I_HeadPend
+<1>5s. I_HeadLoS' BY CUT_Open, <1>T, <1>u, <1>h DEF I_HeadLoS
+<1>6. I_Reverted'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE RevOK(q)' BY DEF I_Reverted
+  <2>0. RevOK(q) /\ SessionOK(q) BY CUT_Open, <1>T DEF I_Reverted, I_Session
+  <2>1. CASE dState[q] = "stale" /\ reverted[q] # -1
+    <3>1. cutK \notin sPres[q] BY <2>0, <2>1, <1>k DEF SessionOK, CatchingUp
+    <3>2. \A f \in sPres[q] : f < cutK BY <3>1, CUT_Open, <1>T, <1>k, Groups DEF I_RangesS, TySnap, Epochs
+    <3>. QED BY <2>0, <2>1, <3>2, <1>u, <1>p DEF RevOK
+  <2>2. CASE ~(dState[q] = "stale" /\ reverted[q] # -1) BY <2>2, <1>u DEF RevOK
+  <2>. QED BY <2>1, <2>2
+<1>7. I_Session'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+  <2>0. SessionOK(q) BY CUT_Open, <1>T DEF I_Session
+  <2>1. CatchingUp(q) => \A f \in sPres[q] : f < cutK
+    <3>1. CatchingUp(q) => cutK \notin sPres[q] BY <2>0, <1>k DEF SessionOK
+    <3>. QED BY <3>1, CUT_Open, <1>T, <1>k, Groups DEF I_RangesS, TySnap, Epochs
+  <2>2. CatchingUp(q) => nextSeq' \notin sPres[q] BY CUT_Open, <1>T, <1>k, <1>p DEF I_RangesS
+  <2>3. dState[q] = "standby" => mark'[q] = mark[q] BY <1>p
+  <2>4. mark[q] \in Nat /\ sb[q] \in Int BY CUT_Open, <1>T, Groups DEF TyLeg
+  <2>. QED BY <2>0, <2>1, <2>2, <2>3, <2>4, <1>u, <1>p, <1>k DEF SessionOK, CatchingUp
+<1>8. I_FreshS2'
+  <2>1. \A f \in Epochs : (f >= nextSeq' \/ ~conf'[f]) => (f >= nextSeq \/ ~conf[f])
+    BY <1>p, <1>k, CUT_Open, <1>T, Groups DEF TyTrust, Epochs
+  <2>2. InSyncR' = InSyncR /\ InSyncR \subseteq R BY <1>u, <1>T DEF InSyncR
+  <2>. SUFFICES ASSUME NEW q \in InSyncR \cap rmemA, NEW f \in sPres'[q], f >= nextSeq' \/ ~conf'[f],
+                      NEW x \in Blocks
+               PROVE  sCon'[q][f][x] >= cutAck'[q][f][x]
+    BY <2>2, <1>z DEF I_FreshS2
+  <2>3. q \in R /\ f \in sPres[q] /\ f \in Epochs BY <2>2, <1>u, <1>T
+  <2>4. f >= nextSeq \/ ~conf[f] BY <2>3, <2>1
+  <2>. QED BY <2>3, <2>4, <1>u, CUT_Open DEF I_FreshS2
+<1>f. I_Fresh' BY <1>kp, <1>8, CUT_FreshOfP
+<1>sn. I_SnapPend' /\ I_WHiC' /\ I_SnapLegal' /\ I_PendTop'
+  BY CUT_Open, <1>u, F_SnapPend, F_WHiC, F_SnapLegal, F_PendTop
+<1>9. I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC'
+  <2>1. \A x \in Blocks : AckW(x)' = AckW(x) BY <1>u, CUT_FAckW
+  <2>2. I_HeadLoC' BY <2>1, <1>h, <1>u, CUT_Open DEF I_HeadLoC
+  <2>3. I_HeadLoA' BY <1>h, <1>u, CUT_Open DEF I_HeadLoA
+  <2>4. I_HeadHiC' BY <2>1, <1>h, <1>u, CUT_Open DEF I_HeadHiC
+  <2>. QED BY <2>2, <2>3, <2>4
+<1>10. I_PendNext'
+  <2>1. \A q \in R : nextSeq' \notin sPres[q] BY CUT_Open, <1>T, <1>p DEF I_RangesS
+  <2>. QED BY <2>1, <1>u, CUT_Open DEF I_PendNext
+<1>n. I_CutLegal' /\ J_ZCut' BY <1>p DEF I_CutLegal, J_ZCut
+<1>. QED BY <1>1, <1>kp, <1>2, <1>2s, <1>3, <1>4, <1>5, <1>5s, <1>6, <1>7, <1>8, <1>f, <1>sn, <1>9, <1>10, <1>n, CUT_Close
+
+LEMMA I_CutSmallR ==
+  ASSUME IndAll, (CutBegin \/ CutRecord \/ CutAbort \/ CutAbortRead \/ Retire) /\ NoStamp
+  PROVE  IndAll'
+<1>1. CASE CutBegin BY <1>1, CUT_Begin
+<1>2. CASE CutRecord BY <1>2, CUT_Record
+<1>3. CASE CutAbort BY <1>3, CUT_AbortA
+<1>4. CASE CutAbortRead BY <1>4, CUT_AbortR
+<1>5. CASE Retire BY <1>5, CUT_Retire
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5
+
+-----------------------------------------------------------------------------
+\* a leg is snapshotted into the open cut (or already holds the cut's snapshot)
+LEMMA CUT_One ==
+  ASSUME IndAll, NEW r \in R, CutOne(r) /\ NoStamp PROVE IndAll'
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY CUT_Open, Basics
+<1>u. /\ UNCHANGED <<ver, head, recorded, nextSeq, cutK, cutTgt, cutGone, members, attached>>
+      /\ UNCHANGED <<path, dState, mark, reverted, sb, pin, pend, acked, fails, riskRec>>
+      /\ UNCHANGED <<badAdmit, badLoss, ackedEver, restamp, zx, cfgAt, conf, htr>>
+  BY DEF CutOne
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>p. /\ cutK # 0 /\ r \in cutTgt \ cutDone /\ r \notin cutGone
+      /\ cutDone' = cutDone \cup {r} /\ tr' = [tr EXCEPT ![r] = @ \ {cutK}]
+  BY Record DEF CutOne
+<1>N. /\ nextSeq \in Nat /\ cutK \in Nat
+      /\ \A w \in pend : w.cutAt \in Nat /\ w.b \in Blocks /\ w.v \in Nat
+      /\ \A q \in R : sPres[q] \subseteq Epochs /\ Epochs \subseteq Nat
+      /\ \A x \in Blocks : acked[x] \in Nat
+  BY CUT_Open, <1>T, Nats, Const, Groups DEF TySnap, Epochs
+<1>k. /\ cutK = nextSeq /\ cutK \in Epochs /\ attached
+      /\ \A w \in pend : w.cutAt = cutK
+  <2>1. cutK = nextSeq /\ attached BY <1>p, CUT_Open, <1>T DEF I_RangesS
+  <2>2. \A w \in pend : w.cutAt >= cutK /\ w.cutAt <= nextSeq BY <1>p, CUT_Open, <1>T DEF I_Pend
+  <2>3. cutK \in Epochs BY <1>p, CUT_Open, <1>T, Const, Groups DEF TyScalar, Epochs
+  <2>. QED BY <2>1, <2>2, <2>3, <1>N
+<1>c. ~CatchingUp(r)
+  <2>1. SessionOK(r) BY CUT_Open, <1>T DEF I_Session
+  <2>. QED BY <2>1, <1>p DEF SessionOK
+<1>h. \A q \in R : CatchingUp(q) => HiOf(q) < nextSeq /\ HiOf(q) \in Nat
+  <2>. SUFFICES ASSUME NEW q \in R, CatchingUp(q) PROVE HiOf(q) < nextSeq /\ HiOf(q) \in Nat OBVIOUS
+  <2>1. SessionOK(q) /\ RevOK(q) BY CUT_Open, <1>T DEF I_Session, I_Reverted
+  <2>2. mark[q] \in 0..MaxEpoch /\ reverted[q] \in -1..MaxEpoch /\ sb[q] \in -1..MaxEpoch BY CUT_Open, <1>T, Groups DEF TyLeg
+  <2>. QED BY <2>1, <2>2, <1>N DEF SessionOK, RevOK, CatchingUp, HiOf
+<1>a. \A q \in R : \A f \in sPres[q] : f <= nextSeq BY CUT_Open, <1>T DEF I_RangesS
+<1>tr. \A q \in R : tr'[q] \subseteq tr[q] /\ (q # r => tr'[q] = tr[q]) BY <1>p, CUT_Open, <1>T, Groups DEF TyTrust
+<1>so. \A q \in R : SessionOK(q) BY CUT_Open, <1>T DEF I_Session
+<1>ss. \A q \in R : dState[q] = "stale" /\ sb[q] > 0 => sb[q] # cutK /\ sb[q] < nextSeq
+  BY <1>so, <1>k, <1>N DEF SessionOK
+<1>1. TypeOK' BY CUT_Open, S_TyCutGC
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY <1>u, CUT_Keep
+<1>2. I_Pend' /\ I_HeadPend' BY CUT_Open, <1>T, <1>u, F_Pend, F_HeadPend
+<1>n. I_CutLegal' /\ J_ZCut' BY CUT_Open, <1>u, F_CutLegal, F_ZCut
+<1>3. CASE cutK \in sPres[r]
+  <2>u. UNCHANGED <<sPres, sCon, sAl, sPar, hPar, hAl, anc, cutAck>> BY <1>3 DEF CutOne
+  <2>1. I_Lineage' /\ I_Chain' /\ I_PendSeen' /\ I_Vers' /\ I_Reverted'
+    BY CUT_Open, <1>T, <1>u, <2>u, F_Lineage, F_Chain, F_PendSeen, F_Vers, F_Reverted
+  <2>1s. I_WHiS' /\ I_AckMono' /\ I_HeadLoS' /\ I_FreshS2' /\ I_Fresh'
+    BY CUT_Open, <1>u, <1>z, <2>u, F_WHiS, F_AckMono, F_HeadLoS, F_FreshS2, F_Fresh
+  <2>2. I_RangesS' BY CUT_Open, <1>T, <1>u, <2>u, <1>tr DEF I_RangesS
+  <2>3. Inv_TrustComplete' BY CUT_Open, <1>T, <2>u, <1>tr DEF Inv_TrustComplete
+  <2>4. I_Session'
+    <3>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+    <3>1. SessionOK(q) BY <1>so
+    <3>2. dState[q] = "stale" /\ sb[q] > 0 /\ reverted[q] = -1 /\ sb[q] \in sPres[q] => sb[q] \in tr'[q]
+      BY <3>1, <1>ss, <1>p, CUT_Open, <1>T, Groups DEF SessionOK, TyTrust
+    <3>. QED BY <3>1, <3>2, <1>u, <2>u, <1>p DEF SessionOK, CatchingUp
+  <2>sn. I_LegalS' /\ I_SnapPend' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_HeadHiC' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+    BY <1>u, <2>u, CUT_KeepSnap
+  <2>. QED BY <1>n, <2>sn, <1>1, <1>kp, <1>2, <2>1, <2>1s, <2>2, <2>3, <2>4, CUT_Close
+<1>4. CASE cutK \notin sPres[r]
+  <2>s. /\ sPres' = [sPres EXCEPT ![r] = @ \cup {cutK}]
+        /\ sCon' = [sCon EXCEPT ![r][cutK] = head[r]]
+        /\ sAl' = [sAl EXCEPT ![r][cutK] = hAl[r]]
+        /\ sPar' = [sPar EXCEPT ![r][cutK] = hPar[r]]
+        /\ anc' = [anc EXCEPT ![r][cutK] = NewAnc(r, cutK)]
+        /\ hPar' = [hPar EXCEPT ![r] = cutK] /\ hAl' = [hAl EXCEPT ![r] = {}]
+        /\ cutAck' = [cutAck EXCEPT ![r][cutK] = acked]
+    BY <1>4, Record DEF CutOne
+  <2>hp. hPar[r] \in 0..(cutK - 1) /\ (hPar[r] # 0 => hPar[r] \in sPres[r])
+    <3>1. hPar[r] \in sPres[r] \cup {0} BY CUT_Open, <1>T DEF I_RangesS
+    <3>2. hPar[r] \in 0..MaxEpoch BY CUT_Open, <1>T, Groups DEF TyHead
+    <3>3. hPar[r] # cutK BY <3>1, <1>4, <1>p
+    <3>. QED BY <3>1, <3>2, <3>3, <1>a, <1>k, <1>N
+  <2>m. \A q \in R \ {r} : /\ sPres'[q] = sPres[q] /\ sCon'[q] = sCon[q] /\ sAl'[q] = sAl[q]
+                            /\ sPar'[q] = sPar[q] /\ anc'[q] = anc[q] /\ hPar'[q] = hPar[q]
+                            /\ hAl'[q] = hAl[q] /\ cutAck'[q] = cutAck[q]
+    BY <2>s, CUT_Open, <1>T, Groups DEF TySnap, TyHead, TyTrust
+  <2>o. \A f \in sPres[r] : /\ sCon'[r][f] = sCon[r][f] /\ sAl'[r][f] = sAl[r][f]
+                             /\ sPar'[r][f] = sPar[r][f] /\ anc'[r][f] = anc[r][f]
+                             /\ cutAck'[r][f] = cutAck[r][f]
+    BY <2>s, <1>4, <1>k, CUT_Open, <1>T, Groups DEF TySnap, TyTrust
+  <2>n. /\ sCon'[r][cutK] = head[r] /\ sAl'[r][cutK] = hAl[r] /\ sPar'[r][cutK] = hPar[r]
+        /\ anc'[r][cutK] = NewAnc(r, cutK) /\ cutAck'[r][cutK] = acked /\ sPres'[r] = sPres[r] \cup {cutK}
+        /\ hPar'[r] = cutK /\ hAl'[r] = {}
+    BY <2>s, <1>k, CUT_Open, <1>T, Groups DEF TySnap, TyTrust, TyHead
+  <2>na. NewAnc(r, cutK) = {cutK} \cup (IF hPar[r] = 0 THEN {} ELSE anc[r][hPar[r]]) BY DEF NewAnc, AncOf
+  \* every snapshot after the step is at most cutK
+  <2>le. \A q \in R : \A f \in sPres'[q] : f \in Nat /\ f <= cutK
+    <3>. SUFFICES ASSUME NEW q \in R, NEW f \in sPres'[q] PROVE f \in Nat /\ f <= cutK OBVIOUS
+    <3>1. CASE q = r BY <3>1, <2>n, <1>a, <1>k, <1>N
+    <3>2. CASE q # r BY <3>2, <2>m, <1>a, <1>k, <1>N
+    <3>. QED BY <3>1, <3>2
+  \* a snapshot other than the new one keeps its content and its acked map
+  <2>old. \A q \in R : \A f \in sPres'[q] : ~(q = r /\ f = cutK) =>
+            /\ f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] /\ cutAck'[q][f] = cutAck[q][f]
+    <3>. SUFFICES ASSUME NEW q \in R, NEW f \in sPres'[q], ~(q = r /\ f = cutK)
+                 PROVE  f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] /\ cutAck'[q][f] = cutAck[q][f]
+      OBVIOUS
+    <3>1. CASE q = r
+      <4>1. f \in sPres[r] BY <3>1, <2>n
+      <4>. QED BY <3>1, <4>1, <2>o
+    <3>2. CASE q # r BY <3>2, <2>m
+    <3>. QED BY <3>1, <3>2
+  <2>1. I_RangesS'
+    <3>0. cutK \in 1..nextSeq BY <1>k, <1>N DEF Epochs
+    <3>a. sPres[r] \subseteq 1..nextSeq BY CUT_Open DEF I_RangesS
+    <3>1. sPres'[r] \subseteq 1..nextSeq /\ hPar'[r] \in sPres'[r] BY <3>0, <3>a, <2>n
+    <3>. QED BY CUT_Open, <1>T, <1>u, <1>tr, <2>m, <2>n, <3>1 DEF I_RangesS
+  <2>rd. \A x \in Blocks : x \notin sAl'[r][cutK] => sCon'[r][cutK][x] = Up(sPar[r], sCon[r], hPar[r], x)
+    BY <2>n, CUT_Open, <1>T DEF I_Chain
+  <2>LE. ChainShape(sPres'[r], sPar'[r], anc'[r]) /\ ChainReads(sPres'[r], sPar'[r], sAl'[r], sCon'[r])
+    <3>1. anc'[r][cutK] = {cutK} \cup (IF hPar[r] = 0 THEN {} ELSE anc[r][hPar[r]]) BY <2>n, <2>na
+    <3>2. hPar[r] < cutK BY <2>hp, <1>k, <1>N
+    <3>. QED BY CUT_Open, <1>T, <1>k, <1>4, <2>n, <2>o, <2>rd, <3>1, <3>2, CUT_LegExtend
+  <2>2. I_Lineage'
+    <3>1. ChainShape(sPres'[r], sPar'[r], anc'[r]) BY <2>LE
+    <3>2. \A f \in Epochs \ sPres'[r] : anc'[r][f] = {} BY <2>s, <2>n, CUT_Open, <1>T, Groups DEF TySnap, I_Lineage
+    <3>. QED BY CUT_Open, <1>T, <2>m, <3>1, <3>2 DEF I_Lineage
+  <2>3. I_Chain'
+    <3>1. ChainReads(sPres'[r], sPar'[r], sAl'[r], sCon'[r]) BY <2>LE
+    <3>2. \A x \in Blocks : x \notin hAl'[r] => head'[r][x] = Up(sPar'[r], sCon'[r], hPar'[r], x)
+      BY <2>n, <1>u, <1>k, <1>N DEF Up, Epochs
+    <3>. QED BY CUT_Open, <1>T, <1>u, <2>m, <3>1, <3>2 DEF I_Chain
+  <2>4. I_PendSeen' /\ I_Vers'
+    <3>2. I_PendSeen' BY CUT_Open, <1>T, <1>u, <2>m, <2>n, <2>o DEF I_PendSeen
+    <3>3. I_Vers' BY CUT_Open, <1>T, <1>u, <2>m, <2>n, <2>o DEF I_Vers
+    <3>. QED BY <3>2, <3>3
+  <2>4s. I_LegalS'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW x \in Blocks
+                 PROVE  /\ head[q][x] \in LegalV(x)
+                        /\ \A f \in sPres'[q] : sCon'[q][f][x] \in LegalV(x)
+      BY <1>u, <1>z DEF I_LegalS, LegalV, PendVal
+    <3>1. head[q][x] \in LegalV(x) BY CUT_Open DEF I_LegalS
+    <3>2. ASSUME NEW f \in sPres'[q] PROVE sCon'[q][f][x] \in LegalV(x)
+      <4>1. CASE q = r /\ f = cutK BY <4>1, <2>n, CUT_Open DEF I_LegalS
+      <4>2. CASE ~(q = r /\ f = cutK)
+        <5>1. f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] BY <4>2, <2>old
+        <5>. QED BY <5>1, CUT_Open DEF I_LegalS
+      <4>. QED BY <4>1, <4>2
+    <3>. QED BY <3>1, <3>2
+  <2>5. I_WHiS'
+    <3>. SUFFICES ASSUME NEW q1 \in R, NEW q2 \in R, NEW e1 \in sPres'[q1], NEW e2 \in sPres'[q2], e1 < e2,
+                        NEW x \in Blocks
+                 PROVE  cutAck'[q1][e1][x] <= cutAck'[q2][e2][x]
+      BY DEF I_WHiS
+    <3>0. e1 \in Nat /\ e2 \in Nat /\ e2 <= cutK BY <2>le
+    <3>1. e1 # cutK BY <3>0, <1>N
+    <3>2. e1 \in sPres[q1] /\ cutAck'[q1][e1] = cutAck[q1][e1] BY <3>1, <2>old
+    <3>3. CASE e2 = cutK /\ q2 = r
+      <4>1. cutAck[q1][e1][x] <= acked[x] BY <3>2, CUT_Open DEF I_AckMono
+      <4>. QED BY <4>1, <3>2, <3>3, <2>n
+    <3>4. CASE ~(e2 = cutK /\ q2 = r)
+      <4>1. e2 \in sPres[q2] /\ cutAck'[q2][e2] = cutAck[q2][e2] BY <3>4, <2>old
+      <4>. QED BY <4>1, <3>2, CUT_Open DEF I_WHiS
+    <3>. QED BY <3>3, <3>4
+  <2>5a. I_AckMono'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW f \in sPres'[q], NEW x \in Blocks PROVE cutAck'[q][f][x] <= acked[x]
+      BY <1>u DEF I_AckMono
+    <3>1. CASE q = r /\ f = cutK BY <3>1, <2>n, <1>N
+    <3>2. CASE ~(q = r /\ f = cutK)
+      <4>1. f \in sPres[q] /\ cutAck'[q][f] = cutAck[q][f] BY <3>2, <2>old
+      <4>. QED BY <4>1, CUT_Open DEF I_AckMono
+    <3>. QED BY <3>1, <3>2
+  <2>6. I_HeadLoS'
+    <3>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+    <3>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q1 \in R, NEW p \in sPres'[q1], p < HiOf(q),
+                        NEW x \in Blocks
+                 PROVE  cutAck'[q1][p][x] <= head[q][x]
+      BY <3>1, <1>u DEF I_HeadLoS
+    <3>2. ~(q1 = r /\ p = cutK) BY <1>h, <1>k, <1>N
+    <3>3. p \in sPres[q1] /\ cutAck'[q1][p] = cutAck[q1][p] BY <3>2, <2>old
+    <3>. QED BY <3>3, CUT_Open, <1>T DEF I_HeadLoS
+  <2>7. I_Reverted'
+    <3>1. \A q \in R \ {r} : RevOK(q)' BY CUT_Open, <1>T, <1>u, <2>m, RevOther DEF I_Reverted
+    <3>2. RevOK(r)' BY <1>c, <1>u DEF RevOK, CatchingUp
+    <3>. QED BY <3>1, <3>2 DEF I_Reverted
+  <2>8. Inv_TrustComplete'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW f \in tr'[q], NEW x \in Blocks
+                 PROVE  sCon'[q][f][x] >= cutAck'[q][f][x]
+      BY DEF Inv_TrustComplete
+    <3>1. f \in tr[q] /\ (q = r => f # cutK) BY <1>p, <1>tr, CUT_Open, <1>T, Groups DEF TyTrust
+    <3>2. f \in sPres[q] BY <3>1, CUT_Open, <1>T DEF I_RangesS
+    <3>3. sCon'[q][f] = sCon[q][f] /\ cutAck'[q][f] = cutAck[q][f] BY <3>1, <3>2, <2>m, <2>o
+    <3>. QED BY <3>1, <3>3, CUT_Open, <1>T DEF Inv_TrustComplete
+  <2>9. I_Session'
+    <3>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+    <3>1. SessionOK(q) BY <1>so
+    <3>2. dState[q] = "stale" /\ sb[q] > 0 /\ reverted[q] = -1 /\ sb[q] \in sPres'[q] => sb[q] \in tr'[q] /\ sb[q] \in sPres[q]
+      BY <3>1, <1>ss, <1>p, <2>m, <2>n, CUT_Open, <1>T, Groups DEF SessionOK, TyTrust
+    <3>3. CASE q = r BY <3>1, <3>2, <3>3, <1>c, <1>u, <1>p, <2>n DEF SessionOK, CatchingUp
+    <3>4. CASE q # r BY <3>1, <3>2, <3>4, <1>u, <1>p, <2>m, <1>tr DEF SessionOK, CatchingUp
+    <3>. QED BY <3>3, <3>4
+  <2>v. I_SnapPend' /\ I_FreshS2' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext' /\ I_HeadHiC'
+    <3>2. I_SnapPend'
+      <4>. SUFFICES ASSUME NEW q \in R, NEW f \in sPres'[q], NEW w \in pend, sCon'[q][f][w.b] = w.v
+                   PROVE  w.cutAt <= f
+        BY <1>u DEF I_SnapPend
+      <4>1. CASE q = r /\ f = cutK BY <4>1, <1>k, <1>N
+      <4>2. CASE ~(q = r /\ f = cutK)
+        <5>1. f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] BY <4>2, <2>old
+        <5>. QED BY <5>1, CUT_Open DEF I_SnapPend
+      <4>. QED BY <4>1, <4>2
+    <3>3. I_FreshS2'
+      <4>0. InSyncR' = InSyncR /\ InSyncR \subseteq R BY <1>u, <1>T DEF InSyncR
+      <4>. SUFFICES ASSUME NEW q \in InSyncR \cap rmemA, NEW f \in sPres'[q], f >= nextSeq \/ ~conf[f],
+                          NEW x \in Blocks
+                   PROVE  sCon'[q][f][x] >= cutAck'[q][f][x]
+        BY <4>0, <1>u, <1>z DEF I_FreshS2
+      <4>1. CASE q = r /\ f = cutK
+        <5>1. head[r][x] >= acked[x] BY <4>1, CUT_Open DEF R_HoldIn
+        <5>. QED BY <5>1, <2>n, <4>1
+      <4>2. CASE ~(q = r /\ f = cutK)
+        <5>1. f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] /\ cutAck'[q][f] = cutAck[q][f] BY <4>2, <4>0, <2>old
+        <5>. QED BY <5>1, CUT_Open DEF I_FreshS2
+      <4>. QED BY <4>1, <4>2
+    \* the acked values the snapshots' maps carry: the step adds acked itself, every one is at most acked
+    <3>aw. \A x \in Blocks : AckW(x)' \subseteq AckW(x) /\ \A v \in AckW(x) : v <= acked[x]
+      <4>. SUFFICES ASSUME NEW x \in Blocks PROVE AckW(x)' \subseteq AckW(x) /\ \A v \in AckW(x) : v <= acked[x]
+        OBVIOUS
+      <4>1. acked[x] \in AckW(x) BY CUT_AckWIn
+      <4>2. AckW(x)' \subseteq AckW(x)
+        <5>. SUFFICES ASSUME NEW v \in AckW(x)' PROVE v \in AckW(x) OBVIOUS
+        <5>1. v = acked[x] \/ \E q \in R : \E f \in sPres'[q] : v = cutAck'[q][f][x] BY <1>u, CUT_AckWInP
+        <5>2. CASE v = acked[x] BY <5>2, <4>1
+        <5>3. CASE \E q \in R : \E f \in sPres'[q] : v = cutAck'[q][f][x]
+          <6>1. PICK q \in R : \E f \in sPres'[q] : v = cutAck'[q][f][x] BY <5>3
+          <6>2. PICK f \in sPres'[q] : v = cutAck'[q][f][x] BY <6>1
+          <6>3. CASE q = r /\ f = cutK BY <6>2, <6>3, <2>n, <4>1
+          <6>4. CASE ~(q = r /\ f = cutK)
+            <7>1. f \in sPres[q] /\ cutAck'[q][f] = cutAck[q][f] BY <6>4, <2>old
+            <7>. QED BY <6>2, <7>1, CUT_AckWIn
+          <6>. QED BY <6>3, <6>4
+        <5>. QED BY <5>1, <5>2, <5>3
+      <4>3. \A v \in AckW(x) : v <= acked[x]
+        <5>. SUFFICES ASSUME NEW v \in AckW(x) PROVE v <= acked[x] OBVIOUS
+        <5>1. v = acked[x] \/ \E q \in R : \E f \in sPres[q] : v = cutAck[q][f][x] BY CUT_AckWIn
+        <5>. QED BY <5>1, CUT_Open, <1>N DEF I_AckMono
+      <4>. QED BY <4>2, <4>3
+    <3>5. I_WHiC'
+      <4>. SUFFICES ASSUME NEW q \in R, NEW q2 \in R, NEW p \in sPres'[q], NEW e2 \in sPres'[q2], p < e2,
+                          NEW x \in Blocks, NEW v \in AckW(x)', v <= sCon'[q][p][x]
+                   PROVE  v <= cutAck'[q2][e2][x]
+        BY DEF I_WHiC
+      <4>1. v \in AckW(x) /\ v <= acked[x] BY <3>aw
+      <4>2. ~(q = r /\ p = cutK) BY <2>le
+      <4>3. p \in sPres[q] /\ sCon'[q][p] = sCon[q][p] BY <4>2, <2>old
+      <4>4. CASE q2 = r /\ e2 = cutK BY <4>1, <4>4, <2>n
+      <4>5. CASE ~(q2 = r /\ e2 = cutK)
+        <5>1. e2 \in sPres[q2] /\ cutAck'[q2][e2] = cutAck[q2][e2] BY <4>5, <2>old
+        <5>. QED BY <4>1, <4>3, <5>1, CUT_Open DEF I_WHiC
+      <4>. QED BY <4>4, <4>5
+    <3>6. I_HeadLoC'
+      <4>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+      <4>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q1 \in R, NEW p \in sPres'[q1], p < HiOf(q),
+                          NEW x \in Blocks, NEW v \in AckW(x)', v <= sCon'[q1][p][x]
+                   PROVE  v <= head[q][x]
+        BY <4>1, <1>u DEF I_HeadLoC
+      <4>2. ~(q1 = r /\ p = cutK) BY <1>h, <1>k, <1>N
+      <4>3. p \in sPres[q1] /\ sCon'[q1][p] = sCon[q1][p] BY <4>2, <2>old
+      <4>4. v \in AckW(x) BY <3>aw
+      <4>. QED BY <4>3, <4>4, CUT_Open DEF I_HeadLoC
+    <3>7. I_HeadLoA'
+      <4>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+      <4>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q1 \in R, NEW p \in sPres'[q1], p < HiOf(q),
+                          NEW x \in Blocks, acked[x] <= sCon'[q1][p][x]
+                   PROVE  acked[x] <= head[q][x]
+        BY <4>1, <1>u DEF I_HeadLoA
+      <4>2. ~(q1 = r /\ p = cutK) BY <1>h, <1>k, <1>N
+      <4>3. p \in sPres[q1] /\ sCon'[q1][p] = sCon[q1][p] BY <4>2, <2>old
+      <4>. QED BY <4>3, CUT_Open DEF I_HeadLoA
+    <3>8. I_SnapLegal'
+      <4>. SUFFICES ASSUME NEW q \in R, NEW f \in sPres'[q], NEW x \in Blocks
+                   PROVE  sCon'[q][f][x] \in ackedEver[x] \cup PendVal(x)
+        BY <1>u DEF I_SnapLegal, PendVal
+      <4>1. CASE q = r /\ f = cutK
+        \* NEEDS-INV I_CutLegal: the cut target's head is legal
+        <5>1. head[r][x] \in ackedEver[x] \cup PendVal(x) BY <1>p, CUT_Open DEF I_CutLegal
+        <5>. QED BY <5>1, <4>1, <2>n
+      <4>2. CASE ~(q = r /\ f = cutK)
+        <5>1. f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] BY <4>2, <2>old
+        <5>. QED BY <5>1, CUT_Open DEF I_SnapLegal
+      <4>. QED BY <4>1, <4>2
+    <3>9. I_PendTop'
+      <4>. SUFFICES ASSUME NEW w \in pend, NEW q \in R
+                   PROVE  head[q][w.b] <= w.v /\ \A f \in sPres'[q] : sCon'[q][f][w.b] <= w.v
+        BY <1>u DEF I_PendTop
+      <4>1. head[q][w.b] <= w.v BY CUT_Open DEF I_PendTop
+      <4>2. ASSUME NEW f \in sPres'[q] PROVE sCon'[q][f][w.b] <= w.v
+        <5>1. CASE q = r /\ f = cutK
+          <6>1. head[r][w.b] <= w.v BY CUT_Open DEF I_PendTop
+          <6>. QED BY <6>1, <5>1, <2>n
+        <5>2. CASE ~(q = r /\ f = cutK)
+          <6>1. f \in sPres[q] /\ sCon'[q][f] = sCon[q][f] BY <5>2, <2>old
+          <6>. QED BY <6>1, CUT_Open DEF I_PendTop
+        <5>. QED BY <5>1, <5>2
+      <4>. QED BY <4>1, <4>2
+    <3>10. I_PendNext'
+      <4>. SUFFICES ASSUME NEW w \in pend, NEW q \in R, nextSeq \in sPres'[q] PROVE w.cutAt = nextSeq
+        BY <1>u DEF I_PendNext
+      <4>. QED BY <1>k
+    <3>11. I_HeadHiC'
+      <4>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+      <4>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q2 \in R, NEW e2 \in sPres'[q2], e2 > HiOf(q),
+                          NEW x \in Blocks, NEW v \in AckW(x)', v <= head[q][x]
+                   PROVE  v <= cutAck'[q2][e2][x]
+        BY <4>1, <1>u DEF I_HeadHiC
+      <4>2. v \in AckW(x) /\ v <= acked[x] BY <3>aw
+      <4>3. CASE q2 = r /\ e2 = cutK BY <4>2, <4>3, <2>n
+      <4>4. CASE ~(q2 = r /\ e2 = cutK)
+        <5>1. e2 \in sPres[q2] /\ cutAck'[q2][e2] = cutAck[q2][e2] BY <4>4, <2>old
+        <5>. QED BY <4>2, <5>1, CUT_Open DEF I_HeadHiC
+      <4>. QED BY <4>3, <4>4
+    <3>. QED BY <3>2, <3>3, <3>5, <3>6, <3>7, <3>8, <3>9, <3>10, <3>11
+  <2>fr. I_Fresh' BY <1>kp, <2>v, CUT_FreshOfP
+  <2>. QED BY <1>n, <2>v, <1>1, <1>kp, <1>2, <2>1, <2>2, <2>3, <2>4, <2>4s, <2>5, <2>5a, <2>6, <2>7, <2>8, <2>9, <2>fr, CUT_Close
+<1>. QED BY <1>3, <1>4
+
+-----------------------------------------------------------------------------
+\* a snapshot is garbage-collected
+LEMMA CUT_GC ==
+  ASSUME IndAll, NEW r \in R, NEW e \in Epochs, GC(r, e) /\ NoStamp PROVE IndAll'
+<1>T. /\ members \subseteq R /\ InSyncR \subseteq R /\ Healthy \subseteq R /\ Bases \subseteq R
+      /\ cutTgt \subseteq R /\ cutDone \subseteq R /\ cutGone \subseteq R
+      /\ recorded \subseteq Epochs /\ Epochs \subseteq Nat /\ R \subseteq Nat
+      /\ nextSeq \in Nat /\ cutK \in Nat /\ ver \in Nat /\ MaxEpoch \in Nat
+      /\ \A q \in R : /\ sPres[q] \subseteq Epochs /\ tr[q] \subseteq Epochs
+                      /\ hPar[q] \in Nat /\ mark[q] \in Nat /\ pin[q] \in Nat
+                      /\ sb[q] \in Int /\ reverted[q] \in Int
+  BY CUT_Open, Basics
+<1>. DEFINE kids == Children(r, e)
+<1>u. /\ UNCHANGED <<ver, head, sCon, recorded, nextSeq, cutK, cutTgt, cutDone, cutGone>>
+      /\ UNCHANGED <<members, attached, path, dState, mark, reverted, sb, pin, pend, acked>>
+      /\ UNCHANGED <<fails, riskRec, badAdmit, badLoss, ackedEver, restamp, zx, cfgAt, conf, htr>>
+  BY DEF GC
+<1>z. UNCHANGED <<rmemA, zjv, zpost>> BY CUT_NoStampVars
+<1>g. /\ recorded # {} /\ e \in sPres[r] /\ e < Min(recorded)
+      /\ Cardinality(kids) + (IF hPar[r] = e THEN 1 ELSE 0) <= 1
+  BY DEF GC
+<1>t. /\ recorded \subseteq Nat /\ Min(recorded) \in recorded /\ \A f \in recorded : Min(recorded) <= f
+      /\ \A f \in recorded : e < f
+  <2>1. recorded \subseteq Nat BY CUT_Open, <1>T, Groups DEF TySets, Epochs
+  <2>2. Min(recorded) \in recorded /\ \A f \in recorded : Min(recorded) <= f BY <2>1, <1>g, MinProp
+  <2>. QED BY <2>1, <2>2, <1>g DEF Epochs
+<1>c. ChainShape(sPres[r], sPar[r], anc[r]) /\ ChainReads(sPres[r], sPar[r], sAl[r], sCon[r])
+  BY CUT_Open, <1>T, LegChain
+<1>ab. \A c \in sPres[r] : \A f \in anc[r][c] : f <= c BY <1>c, AncBound
+<1>sh. /\ sPres[r] \subseteq Epochs /\ Epochs \subseteq Nat
+       /\ \A c \in sPres[r] : sPar[r][c] \in 0..MaxEpoch /\ sPar[r][c] < c /\ (sPar[r][c] # 0 => sPar[r][c] \in sPres[r])
+       /\ \A c \in sPres[r] : anc[r][c] = {c} \cup (IF sPar[r][c] = 0 THEN {} ELSE anc[r][sPar[r][c]])
+       /\ \A c \in sPres[r] : \A f \in anc[r][c] : f <= c
+       /\ \A c \in Epochs \ sPres[r] : anc[r][c] = {}
+  <2>1. sPres[r] \subseteq Epochs /\ Epochs \subseteq Nat BY <1>T
+  <2>2. \A c \in sPres[r] : sPar[r][c] \in 0..MaxEpoch /\ sPar[r][c] < c /\ (sPar[r][c] # 0 => sPar[r][c] \in sPres[r])
+    BY <1>c DEF ChainShape
+  <2>3. \A c \in sPres[r] : anc[r][c] = {c} \cup (IF sPar[r][c] = 0 THEN {} ELSE anc[r][sPar[r][c]])
+    BY <1>c DEF ChainShape
+  <2>4. \A c \in Epochs \ sPres[r] : anc[r][c] = {} BY CUT_Open DEF I_Lineage
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <1>ab
+<1>kf. /\ kids = {c \in sPres[r] : sPar[r][c] = e}
+       /\ hPar[r] = e => kids = {}
+  <2>1. kids = {c \in sPres[r] : sPar[r][c] = e} BY DEF Children
+  <2>2. IsFiniteSet(kids)
+    <3>1. IsFiniteSet(1..MaxEpoch) BY Const, FS_Interval
+    <3>. QED BY <3>1, <2>1, <1>sh, FS_Subset DEF Epochs
+  <2>3. Cardinality(kids) \in Nat BY <2>2, FS_CardinalityType
+  <2>4. hPar[r] = e => Cardinality(kids) = 0 BY <1>g, <2>3
+  <2>. QED BY <2>1, <2>2, <2>4, FS_EmptySet
+<1>p. /\ sPres' = [sPres EXCEPT ![r] = @ \ {e}]
+      /\ anc' = [anc EXCEPT ![r] = [c \in Epochs |-> IF c = e THEN {} ELSE anc[r][c] \ {e}]]
+      /\ tr' = [tr EXCEPT ![r] = @ \ {e}]
+      /\ cutAck' = [cutAck EXCEPT ![r][e] = Zero]
+      /\ IF hPar[r] = e
+           THEN /\ hAl' = [hAl EXCEPT ![r] = @ \cup sAl[r][e]]
+                /\ hPar' = [hPar EXCEPT ![r] = sPar[r][e]]
+                /\ UNCHANGED <<sAl, sPar>>
+           ELSE /\ sAl' = [sAl EXCEPT ![r] = [c \in Epochs |->
+                            IF c \in kids THEN sAl[r][c] \cup sAl[r][e] ELSE sAl[r][c]]]
+                /\ sPar' = [sPar EXCEPT ![r] = [c \in Epochs |->
+                            IF c \in kids THEN sPar[r][e] ELSE sPar[r][c]]]
+                /\ UNCHANGED <<hAl, hPar>>
+  BY Record DEF GC
+<1>m. \A q \in R \ {r} : /\ sPres'[q] = sPres[q] /\ anc'[q] = anc[q] /\ tr'[q] = tr[q]
+                          /\ cutAck'[q] = cutAck[q] /\ hPar'[q] = hPar[q] /\ hAl'[q] = hAl[q]
+                          /\ sAl'[q] = sAl[q] /\ sPar'[q] = sPar[q]
+  BY <1>p, CUT_Open, <1>T, Groups DEF TySnap, TyTrust, TyHead
+<1>n. /\ sPres'[r] = sPres[r] \ {e} /\ tr'[r] = tr[r] \ {e}
+      /\ \A c \in Epochs : anc'[r][c] = IF c = e THEN {} ELSE anc[r][c] \ {e}
+      /\ \A c \in sPres'[r] : cutAck'[r][c] = cutAck[r][c]
+  BY <1>p, CUT_Open, <1>T, Groups DEF TySnap, TyTrust
+<1>hk. hPar[r] = e =>
+         /\ hPar'[r] = sPar[r][e] /\ hAl'[r] = hAl[r] \cup sAl[r][e]
+         /\ \A c \in sPres'[r] : sPar'[r][c] = sPar[r][c] /\ sAl'[r][c] = sAl[r][c]
+  BY <1>p, CUT_Open, <1>T, Groups DEF TyHead, TySnap
+<1>nk. hPar[r] # e =>
+         /\ hPar'[r] = hPar[r] /\ hAl'[r] = hAl[r]
+         /\ \A c \in sPres'[r] : sPar'[r][c] = IF sPar[r][c] = e THEN sPar[r][e] ELSE sPar[r][c]
+         /\ \A c \in sPres'[r] : sAl'[r][c] = IF sPar[r][c] = e THEN sAl[r][c] \cup sAl[r][e] ELSE sAl[r][c]
+  BY <1>p, <1>kf, <1>n, CUT_Open, <1>T, Groups DEF TyHead, TySnap
+<1>sP. /\ \A q \in R : sPres'[q] \subseteq sPres[q] /\ tr'[q] \subseteq tr[q] /\ tr'[q] \subseteq sPres'[q]
+       /\ \A q \in R : \A c \in sPres'[q] : cutAck'[q][c] = cutAck[q][c]
+  <2>1. \A q \in R : tr[q] \subseteq sPres[q] BY CUT_Open, <1>T DEF I_RangesS
+  <2>. QED BY <1>m, <1>n, <2>1
+<1>1. TypeOK' BY CUT_Open, S_TyCutGC
+<1>kp. I_Hold' /\ I_MembersS' /\ I_HoldAtt' /\ I_NoBadLoss' /\ Inv_AckedHeld' /\ I_AckedEverS' /\ I_StandbyLegal' /\ I_InSyncLegal' /\ I_ValidLegal' /\ J_ZxSb' /\ J_ZxOut' /\ R_HoldIn' /\ R_InSyncNE' /\ R_ZxStale' /\ R_ZxOut' /\ RFrozen' BY <1>u, CUT_Keep
+<1>2. I_Pend' /\ I_HeadPend' BY CUT_Open, <1>T, <1>u, F_Pend, F_HeadPend
+<1>3. I_Lineage'
+  <2>1. ChainShape(sPres'[r], sPar'[r], anc'[r])
+    <3>1. sPres'[r] \subseteq Epochs BY <1>n, <1>sh
+    <3>2. \A c \in sPres'[r] : sPar'[r][c] \in 0..MaxEpoch /\ sPar'[r][c] < c
+                               /\ (sPar'[r][c] # 0 => sPar'[r][c] \in sPres'[r])
+      <4>. SUFFICES ASSUME NEW c \in sPres'[r]
+                   PROVE  sPar'[r][c] \in 0..MaxEpoch /\ sPar'[r][c] < c /\ (sPar'[r][c] # 0 => sPar'[r][c] \in sPres'[r])
+        OBVIOUS
+      <4>1. c \in sPres[r] /\ c # e BY <1>n
+      <4>2. CASE hPar[r] = e
+        <5>1. sPar[r][c] # e BY <4>1, <4>2, <1>kf
+        <5>. QED BY <5>1, <4>1, <1>hk, <4>2, <1>sh, <1>n
+      <4>3. CASE hPar[r] # e
+        <5>1. CASE sPar[r][c] = e BY <5>1, <4>1, <4>3, <1>nk, <1>sh, <1>g, <1>n
+        <5>2. CASE sPar[r][c] # e BY <5>2, <4>1, <4>3, <1>nk, <1>sh, <1>n
+        <5>. QED BY <5>1, <5>2
+      <4>. QED BY <4>2, <4>3
+    <3>3. \A c \in sPres'[r] : anc'[r][c] = {c} \cup (IF sPar'[r][c] = 0 THEN {} ELSE anc'[r][sPar'[r][c]])
+      <4>. SUFFICES ASSUME NEW c \in sPres'[r]
+                   PROVE  anc'[r][c] = {c} \cup (IF sPar'[r][c] = 0 THEN {} ELSE anc'[r][sPar'[r][c]])
+        OBVIOUS
+      <4>1. c \in sPres[r] /\ c # e /\ c \in Epochs BY <1>n, <1>sh
+      <4>2. anc'[r][c] = anc[r][c] \ {e} BY <4>1, <1>n
+      <4>3. \A f \in sPres[r] : sPar[r][f] # 0 /\ sPar[r][f] # e => anc'[r][sPar[r][f]] = anc[r][sPar[r][f]] \ {e}
+        BY <1>n, <1>sh
+      <4>4. CASE sPar[r][c] = e
+        <5>1. hPar[r] # e /\ sPar'[r][c] = sPar[r][e] BY <4>4, <4>1, <1>kf, <1>nk
+        <5>2. anc[r][c] = {c} \cup anc[r][e] /\ anc[r][e] = {e} \cup (IF sPar[r][e] = 0 THEN {} ELSE anc[r][sPar[r][e]])
+          BY <4>4, <4>1, <1>sh, <1>g
+        <5>3. sPar[r][e] # 0 => e \notin anc[r][sPar[r][e]] /\ sPar[r][e] # e /\ sPar[r][e] \in sPres[r]
+          BY <1>sh, <1>g
+        <5>4. sPar[r][e] # 0 => anc'[r][sPar[r][e]] = anc[r][sPar[r][e]] \ {e} BY <5>3, <1>n, <1>sh
+        <5>. QED BY <4>2, <5>1, <5>2, <5>3, <5>4, <4>1
+      <4>5. CASE sPar[r][c] # e
+        <5>1. sPar'[r][c] = sPar[r][c] BY <4>5, <4>1, <1>hk, <1>nk, <1>n
+        <5>2. anc[r][c] = {c} \cup (IF sPar[r][c] = 0 THEN {} ELSE anc[r][sPar[r][c]]) BY <4>1, <1>sh
+        <5>. QED BY <4>2, <4>3, <4>5, <5>1, <5>2, <4>1
+      <4>. QED BY <4>4, <4>5
+    <3>. QED BY <3>1, <3>2, <3>3 DEF ChainShape
+  <2>2. \A c \in Epochs \ sPres'[r] : anc'[r][c] = {} BY <1>n, <1>sh
+  <2>. QED BY CUT_Open, <1>T, <1>m, <2>1, <2>2 DEF I_Lineage
+<1>4. I_Chain'
+  <2>1. ChainReads(sPres'[r], sPar'[r], sAl'[r], sCon'[r])
+    <3>. SUFFICES ASSUME NEW c \in sPres'[r], NEW x \in Blocks, x \notin sAl'[r][c]
+                 PROVE  sCon[r][c][x] = Up(sPar'[r], sCon[r], sPar'[r][c], x)
+      BY <1>u DEF ChainReads
+    <3>1. c \in sPres[r] /\ c # e BY <1>n
+    <3>2. CASE hPar[r] # e /\ sPar[r][c] = e
+      <4>1. x \notin sAl[r][c] /\ x \notin sAl[r][e] /\ sPar'[r][c] = sPar[r][e] BY <3>2, <3>1, <1>nk, <1>n
+      <4>2. sCon[r][c][x] = sCon[r][e][x] BY <4>1, <3>1, <3>2, <1>c, <1>g DEF ChainReads, Up, Epochs
+      <4>3. sCon[r][e][x] = Up(sPar[r], sCon[r], sPar[r][e], x) BY <4>1, <1>c, <1>g DEF ChainReads
+      <4>. QED BY <4>1, <4>2, <4>3 DEF Up
+    <3>3. CASE ~(hPar[r] # e /\ sPar[r][c] = e)
+      <4>1. sPar[r][c] # e BY <3>3, <3>1, <1>kf
+      <4>2. sPar'[r][c] = sPar[r][c] /\ sAl'[r][c] = sAl[r][c] BY <4>1, <3>1, <1>hk, <1>nk, <1>n
+      <4>. QED BY <4>2, <3>1, <1>c DEF ChainReads, Up
+    <3>. QED BY <3>2, <3>3
+  <2>2. \A x \in Blocks : x \notin hAl'[r] => head[r][x] = Up(sPar'[r], sCon[r], hPar'[r], x)
+    <3>. SUFFICES ASSUME NEW x \in Blocks, x \notin hAl'[r] PROVE head[r][x] = Up(sPar'[r], sCon[r], hPar'[r], x)
+      OBVIOUS
+    <3>0. head[r][x] = Up(sPar[r], sCon[r], hPar[r], x) \/ x \in hAl[r] BY CUT_Open, <1>T DEF I_Chain
+    <3>1. CASE hPar[r] = e
+      <4>1. x \notin hAl[r] /\ x \notin sAl[r][e] /\ hPar'[r] = sPar[r][e] BY <3>1, <1>hk
+      <4>2. head[r][x] = sCon[r][e][x] BY <3>0, <4>1, <3>1, <1>g DEF Up, Epochs
+      <4>. QED BY <4>1, <4>2, <1>c, <1>g DEF ChainReads, Up
+    <3>2. CASE hPar[r] # e BY <3>0, <3>2, <1>nk DEF Up
+    <3>. QED BY <3>1, <3>2
+  <2>. QED BY CUT_Open, <1>T, <1>m, <1>u, <2>1, <2>2 DEF I_Chain
+<1>5. I_RangesS'
+  <2>1. hPar'[r] \in sPres'[r] \cup {0}
+    <3>1. CASE hPar[r] = e BY <3>1, <1>hk, <1>sh, <1>g, <1>n
+    <3>2. CASE hPar[r] # e BY <3>2, <1>nk, <1>n, CUT_Open, <1>T DEF I_RangesS
+    <3>. QED BY <3>1, <3>2
+  <2>. QED BY CUT_Open, <1>T, <1>u, <1>m, <1>sP, <2>1 DEF I_RangesS
+<1>6. I_LegalS' /\ I_PendSeen' /\ I_Vers' /\ I_WHiS' /\ I_AckMono' /\ Inv_TrustComplete'
+  <2>1. I_LegalS' BY CUT_Open, <1>T, <1>u, <1>z, <1>sP DEF I_LegalS, LegalV, PendVal
+  <2>2. I_PendSeen' BY CUT_Open, <1>T, <1>u, <1>sP DEF I_PendSeen
+  <2>3. I_Vers' BY CUT_Open, <1>T, <1>u, <1>sP DEF I_Vers
+  <2>4. I_WHiS'
+    <3>. SUFFICES ASSUME NEW q1 \in R, NEW q2 \in R, NEW e1 \in sPres'[q1], NEW e2 \in sPres'[q2], e1 < e2,
+                        NEW x \in Blocks
+                 PROVE  cutAck'[q1][e1][x] <= cutAck'[q2][e2][x]
+      BY DEF I_WHiS
+    <3>1. e1 \in sPres[q1] /\ e2 \in sPres[q2] /\ cutAck'[q1][e1] = cutAck[q1][e1] /\ cutAck'[q2][e2] = cutAck[q2][e2]
+      BY <1>sP
+    <3>. QED BY <3>1, CUT_Open DEF I_WHiS
+  <2>4a. I_AckMono'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW c \in sPres'[q], NEW x \in Blocks PROVE cutAck'[q][c][x] <= acked[x]
+      BY <1>u DEF I_AckMono
+    <3>1. c \in sPres[q] /\ cutAck'[q][c] = cutAck[q][c] BY <1>sP
+    <3>. QED BY <3>1, CUT_Open DEF I_AckMono
+  <2>5. Inv_TrustComplete'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW c \in tr'[q], NEW x \in Blocks PROVE sCon[q][c][x] >= cutAck'[q][c][x]
+      BY <1>u DEF Inv_TrustComplete
+    <3>1. c \in tr[q] /\ c \in sPres'[q] BY <1>sP
+    <3>. QED BY <3>1, <1>sP, CUT_Open DEF Inv_TrustComplete
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>4a, <2>5
+<1>7. I_HeadLoS'
+  <2>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+  <2>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q1 \in R, NEW p \in sPres'[q1], p < HiOf(q),
+                      NEW x \in Blocks
+               PROVE  cutAck'[q1][p][x] <= head[q][x]
+    BY <2>1, <1>u DEF I_HeadLoS
+  <2>2. p \in sPres[q1] /\ cutAck'[q1][p] = cutAck[q1][p] BY <1>sP
+  <2>. QED BY <2>2, CUT_Open DEF I_HeadLoS
+<1>8. I_Reverted' /\ I_Session'
+  <2>0. \A q \in R : SessionOK(q) /\ RevOK(q) BY CUT_Open, <1>T DEF I_Session, I_Reverted
+  <2>1. \A q \in R : dState[q] = "stale" /\ sb[q] > 0 => sb[q] # e /\ sb[q] \in recorded BY <2>0, <1>t DEF SessionOK
+  <2>2. \A q \in R : dState[q] = "standby" => mark[q] # e /\ mark[q] \in recorded BY <2>0, <1>t DEF SessionOK
+  <2>3. dState[r] = "stale" /\ reverted[r] # -1 => hPar[r] # e
+    <3>. SUFFICES ASSUME dState[r] = "stale", reverted[r] # -1 PROVE hPar[r] # e OBVIOUS
+    <3>1. hPar[r] = reverted[r] /\ sb[r] = reverted[r] BY <2>0 DEF RevOK
+    <3>2. reverted[r] = 0 \/ reverted[r] > 0 BY CUT_Open, <1>T, Groups DEF TyLeg
+    <3>. QED BY <3>1, <3>2, <2>1, <1>sh, <1>g
+  <2>4. I_Reverted'
+    <3>1. \A q \in R \ {r} : RevOK(q)' BY <2>0, <1>m, <1>u, RevOther
+    <3>2. RevOK(r)'
+      <4>1. CASE dState[r] = "stale" /\ reverted[r] # -1
+        <5>1. hPar'[r] = hPar[r] /\ hAl'[r] = hAl[r] BY <4>1, <2>3, <1>nk
+        <5>2. reverted[r] > 0 => reverted[r] # e BY <2>0, <2>1, <4>1 DEF RevOK
+        <5>. QED BY <2>0, <4>1, <5>1, <5>2, <1>n, <1>u DEF RevOK
+      <4>2. CASE ~(dState[r] = "stale" /\ reverted[r] # -1) BY <4>2, <1>u DEF RevOK
+      <4>. QED BY <4>1, <4>2
+    <3>. QED BY <3>1, <3>2 DEF I_Reverted
+  <2>5. I_Session'
+    <3>1. \A q \in R \ {r} : SessionOK(q)' BY <2>0, <1>m, <1>u, SessionOther
+    <3>2. SessionOK(r)'
+      <4>1. dState[r] = "standby" => hPar'[r] <= mark[r]
+        <5>. SUFFICES ASSUME dState[r] = "standby" PROVE hPar'[r] <= mark[r] OBVIOUS
+        <5>1. hPar[r] <= mark[r] BY <2>0 DEF SessionOK
+        <5>2. CASE hPar[r] = e BY <5>1, <5>2, <1>hk, <1>sh, <1>g, CUT_Open, <1>T, Groups DEF TyLeg
+        <5>3. CASE hPar[r] # e BY <5>1, <5>3, <1>nk
+        <5>. QED BY <5>2, <5>3
+      <4>2. dState[r] = "stale" /\ sb[r] > 0 /\ reverted[r] = -1 /\ sb[r] \in sPres'[r] => sb[r] \in tr'[r]
+        BY <2>0, <2>1, <1>n DEF SessionOK
+      <4>. QED BY <2>0, <4>1, <4>2, <1>n, <1>u DEF SessionOK, CatchingUp
+    <3>. QED BY <3>1, <3>2 DEF I_Session
+  <2>. QED BY <2>4, <2>5
+<1>v. I_SnapPend' /\ I_FreshS2' /\ I_WHiC' /\ I_HeadLoC' /\ I_HeadLoA' /\ I_SnapLegal' /\ I_PendTop' /\ I_PendNext' /\ I_HeadHiC'
+  <2>2. I_SnapPend'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW c \in sPres'[q], NEW w \in pend, sCon[q][c][w.b] = w.v
+                 PROVE  w.cutAt <= c
+      BY <1>u DEF I_SnapPend
+    <3>1. c \in sPres[q] BY <1>sP
+    <3>. QED BY <3>1, CUT_Open DEF I_SnapPend
+  <2>3. I_FreshS2'
+    <3>1. InSyncR' = InSyncR /\ InSyncR \subseteq R BY <1>u, <1>T DEF InSyncR
+    <3>. SUFFICES ASSUME NEW q \in InSyncR \cap rmemA, NEW c \in sPres'[q], c >= nextSeq \/ ~conf[c],
+                        NEW x \in Blocks
+                 PROVE  sCon[q][c][x] >= cutAck'[q][c][x]
+      BY <3>1, <1>u, <1>z DEF I_FreshS2
+    <3>2. q \in R /\ c \in sPres[q] /\ cutAck'[q][c] = cutAck[q][c] BY <1>sP, <3>1
+    <3>. QED BY <3>2, CUT_Open DEF I_FreshS2
+  <2>aw. \A x \in Blocks : AckW(x)' \subseteq AckW(x)
+    <3>. SUFFICES ASSUME NEW x \in Blocks, NEW v \in AckW(x)' PROVE v \in AckW(x) OBVIOUS
+    <3>1. v = acked[x] \/ \E q \in R : \E c \in sPres'[q] : v = cutAck'[q][c][x] BY <1>u, CUT_AckWInP
+    <3>2. CASE v = acked[x] BY <3>2, CUT_AckWIn
+    <3>3. CASE \E q \in R : \E c \in sPres'[q] : v = cutAck'[q][c][x]
+      <4>1. PICK q \in R : \E c \in sPres'[q] : v = cutAck'[q][c][x] BY <3>3
+      <4>2. PICK c \in sPres'[q] : v = cutAck'[q][c][x] BY <4>1
+      <4>3. c \in sPres[q] /\ cutAck'[q][c] = cutAck[q][c] BY <1>sP
+      <4>. QED BY <4>2, <4>3, CUT_AckWIn
+    <3>. QED BY <3>1, <3>2, <3>3
+  <2>5. I_WHiC'
+    <3>. SUFFICES ASSUME NEW q \in R, NEW q2 \in R, NEW p \in sPres'[q], NEW e2 \in sPres'[q2], p < e2,
+                        NEW x \in Blocks, NEW v \in AckW(x)', v <= sCon'[q][p][x]
+                 PROVE  v <= cutAck'[q2][e2][x]
+      BY DEF I_WHiC
+    <3>1. v \in AckW(x) /\ p \in sPres[q] /\ e2 \in sPres[q2] /\ cutAck'[q2][e2] = cutAck[q2][e2] BY <2>aw, <1>sP
+    <3>. QED BY <3>1, <1>u, CUT_Open DEF I_WHiC
+  <2>6. I_HeadLoC'
+    <3>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+    <3>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q1 \in R, NEW p \in sPres'[q1], p < HiOf(q),
+                        NEW x \in Blocks, NEW v \in AckW(x)', v <= sCon'[q1][p][x]
+                 PROVE  v <= head'[q][x]
+      BY <3>1 DEF I_HeadLoC
+    <3>2. v \in AckW(x) /\ p \in sPres[q1] BY <2>aw, <1>sP
+    <3>. QED BY <3>2, <1>u, CUT_Open DEF I_HeadLoC
+  <2>7. I_HeadLoA'
+    <3>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+    <3>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q1 \in R, NEW p \in sPres'[q1], p < HiOf(q),
+                        NEW x \in Blocks, acked'[x] <= sCon'[q1][p][x]
+                 PROVE  acked'[x] <= head'[q][x]
+      BY <3>1 DEF I_HeadLoA
+    <3>2. p \in sPres[q1] BY <1>sP
+    <3>. QED BY <3>2, <1>u, CUT_Open DEF I_HeadLoA
+  <2>8. I_SnapLegal' /\ I_PendTop' /\ I_PendNext'
+    <3>1. I_SnapLegal' BY <1>u, <1>sP, CUT_Open DEF I_SnapLegal, PendVal
+    <3>2. I_PendTop' BY <1>u, <1>sP, CUT_Open DEF I_PendTop
+    <3>3. I_PendNext' BY <1>u, <1>sP, CUT_Open DEF I_PendNext
+    <3>. QED BY <3>1, <3>2, <3>3
+  <2>9. I_HeadHiC'
+    <3>1. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) BY <1>u DEF CatchingUp, HiOf
+    <3>. SUFFICES ASSUME NEW q \in R, CatchingUp(q), NEW q2 \in R, NEW e2 \in sPres'[q2], e2 > HiOf(q),
+                        NEW x \in Blocks, NEW v \in AckW(x)', v <= head'[q][x]
+                 PROVE  v <= cutAck'[q2][e2][x]
+      BY <3>1 DEF I_HeadHiC
+    <3>2. v \in AckW(x) /\ e2 \in sPres[q2] /\ cutAck'[q2][e2] = cutAck[q2][e2] BY <2>aw, <1>sP
+    <3>. QED BY <3>2, <1>u, CUT_Open DEF I_HeadHiC
+  <2>. QED BY <2>2, <2>3, <2>5, <2>6, <2>7, <2>8, <2>9
+<1>fr. I_Fresh' BY <1>kp, <1>v, CUT_FreshOfP
+<1>n. I_CutLegal' /\ J_ZCut' BY CUT_Open, <1>u, F_CutLegal, F_ZCut
+<1>. QED BY <1>n, <1>v, <1>1, <1>kp, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>fr, CUT_Close
+
+-----------------------------------------------------------------------------
+LEMMA I_CutGCR ==
+  ASSUME IndAll, NEW r \in R, (CutOne(r) \/ \E e \in Epochs : GC(r, e)) /\ NoStamp
+  PROVE  IndAll'
+<1>1. CASE CutOne(r) BY <1>1, CUT_One
+<1>2. CASE \E e \in Epochs : GC(r, e)
+  <2>1. PICK e \in Epochs : GC(r, e) BY <1>2
+  <2>. QED BY <2>1, CUT_GC
+<1>. QED BY <1>1, <1>2
+

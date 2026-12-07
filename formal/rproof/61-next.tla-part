@@ -1,0 +1,78 @@
+(* (R) The step relation: SG's Next is (NextOld /\ RFollow) \/ ResizeActs; *)
+(* with Resize FALSE ResizeActs never steps (D_Resize) and RFollow changes *)
+(* only the resize variables, which IndAll does not read.  One case per    *)
+(* NextOld disjunct (its lemma I_<X>R in parts 51-58, 60); the disjuncts   *)
+(* Record disables close by part 59.  Then the theorem.                    *)
+
+LEMMA I_NextOld == IndAll /\ NextOld => IndAll'
+<1>. SUFFICES ASSUME IndAll, NextOld PROVE IndAll' OBVIOUS
+<1>1. CASE \E x \in Blocks : Submit(x) /\ NoStamp BY <1>1, I_SubmitR
+<1>2. CASE \E w \in pend : \/ Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+                                  /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+                     \/ \E r \in R : \/ Land(w, r) /\ NoStamp
+                                     \/ Drop(w, r) /\ LossS(r)
+  <2>1. PICK w \in pend : \/ Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+                                  /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+                          \/ \E r \in R : \/ Land(w, r) /\ NoStamp
+                                          \/ Drop(w, r) /\ LossS(r)
+    BY <1>2
+  <2>2. CASE Complete(w) /\ badAck' = (badAck \/ (Stamp /\ \E q \in members : Core(stamp[q]) # Core(CurStamp)))
+                         /\ UNCHANGED <<stampVars, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+    BY <2>2, I_CompleteR
+  <2>3. CASE \E r \in R : \/ Land(w, r) /\ NoStamp
+                          \/ Drop(w, r) /\ LossS(r)
+    <3>1. PICK r \in R : \/ Land(w, r) /\ NoStamp
+                         \/ Drop(w, r) /\ LossS(r)
+      BY <2>3
+    <3>. QED BY <3>1, I_LandR, I_DropR
+  <2>. QED BY <2>1, <2>2, <2>3
+<1>3. CASE \E r \in R : \E x \in Blocks : Zombie(r, x) /\ FsOK(x) /\ ~ZombieReleases /\ zjv' = zjv \cup {ver + 1}
+                                  /\ zpost' = (IF Stamp /\ zst THEN zpost \cup {ver + 1} ELSE zpost)
+                                  /\ UNCHANGED <<stampVars, badAck, zAcked, zfreed, zLeg, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare>>
+  BY <1>3, I_ZombieR
+<1>4. CASE \E x \in Blocks : ZombieAck(x) /\ FsOK(x) BY <1>4, D_ZombieAck
+<1>5. CASE \E r \in R : \/ FailBegin(r) /\ NoStamp
+                        \/ FaultOut(r) /\ LossS(r)
+                        \/ MarkStale(r) /\ ~(Stamp /\ MonitorSkipsHold /\ hold) /\ NoStamp
+                        \/ Drain(r) /\ (IF DrainStamps THEN LossS(r) ELSE NoStamp)
+                        \/ Return(r) /\ NoStamp
+  <2>1. PICK r \in R : \/ FailBegin(r) /\ NoStamp
+                       \/ FaultOut(r) /\ LossS(r)
+                       \/ MarkStale(r) /\ ~(Stamp /\ MonitorSkipsHold /\ hold) /\ NoStamp
+                       \/ Drain(r) /\ (IF DrainStamps THEN LossS(r) ELSE NoStamp)
+                       \/ Return(r) /\ NoStamp
+    BY <1>5
+  <2>. QED BY <2>1, I_FailBeginR, I_FaultOutR, I_MarkStaleR, I_DrainR, I_ReturnR
+<1>6. CASE \E e \in Epochs : Observe(e) /\ NoStamp BY <1>6, I_ObserveR
+<1>7. CASE (CutBegin \/ CutRecord \/ CutAbort \/ CutAbortRead \/ Retire) /\ NoStamp BY <1>7, I_CutSmallR
+<1>8. CASE \E r \in R : (CutOne(r) \/ \E e \in Epochs : GC(r, e)) /\ NoStamp BY <1>8, I_CutGCR
+<1>9. CASE \E r \in R : (SelectBase(r) \/ RevertD(r) \/ BulkCopy(r) \/ SessionFail(r) \/ Chase(r)) /\ NoStamp
+  <2>1. PICK r \in R : (SelectBase(r) \/ RevertD(r) \/ BulkCopy(r) \/ SessionFail(r) \/ Chase(r)) /\ NoStamp BY <1>9
+  <2>. QED BY <2>1, I_SelectBaseR, I_RevertDR, I_BulkCopyR, I_SessionFailR, I_ChaseR
+<1>10. CASE (Unstage \/ CrashUnstage) /\ EndRaidS BY <1>10, I_EndRaidR
+<1>11. CASE Stage BY <1>11, I_StageR
+<1>12. CASE ZombieMove /\ MoveS BY <1>12, I_ZombieMoveR
+<1>13. CASE ZombieMark /\ NoStamp BY <1>13, D_ZombieMark
+<1>14. CASE ZombieHygiene /\ zfreed' = zx /\ UNCHANGED <<stampVars, badAck, zAcked, zLeg, zjv, zexcl, postMove, legalJ, riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+  BY <1>14, I_ZombieHygieneR
+<1>15. CASE \E r \in R : StageAdmit(r) /\ NewAsm(members')
+                     /\ (IF Stamp THEN StageGhosts ELSE TRUE)
+  BY <1>15, I_StageAdmitR
+<1>16. CASE \E r \in R : AdmitRefuse(r) /\ NoStamp BY <1>16, D_AdmitRefuse
+<1>17. CASE StampLand \/ Release \/ RecordConfirm \/ HeldFail \/ ZombieStamp \/ StageDecree BY <1>17, D_Stamp
+<1>18. CASE StageRisk BY <1>18, D_StageRisk
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
+            <1>15, <1>16, <1>17, <1>18 DEF NextOld
+
+LEMMA I_Next == IndAll /\ [Next]_vars => IndAll'
+<1>. SUFFICES ASSUME IndAll, [Next]_vars PROVE IndAll' OBVIOUS
+<1>1. CASE UNCHANGED vars BY <1>1, I_StutterR
+<1>2. CASE NextOld /\ RFollow BY <1>2, I_NextOld
+<1>3. CASE ResizeActs BY <1>3, D_Resize
+<1>. QED BY <1>1, <1>2, <1>3 DEF Next
+
+THEOREM Safety == Spec => []Goal
+<1>1. Init => IndAll BY I_Init
+<1>2. IndAll /\ [Next]_vars => IndAll' BY I_Next
+<1>3. IndAll => Goal BY I_Goal
+<1>. QED BY <1>1, <1>2, <1>3, PTL DEF Spec
