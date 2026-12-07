@@ -54,8 +54,12 @@ covered by the stability guarantee.
   in flight, and a stall of those writes while the API server is
   unreachable. The record shape is §5's arm (b), the configuration the
   model verified (`Inv_NoNewLoss` held on the zombie move, the consumer
-  crash and the lost mark, with the defer dropped). Drilled on kind, with
-  a control run without the barrier; not yet on separate hosts.
+  crash and the lost mark, with the defer dropped). Checked again on the
+  model's final rules at two and three replicas, with up to two failures,
+  over the full space, up to 8.8 B states; without the barrier the same
+  arms fail at depth 6 or 7. Resize is not yet modelled for this shape.
+  Drilled on kind, with a control run without the barrier; not yet on
+  separate hosts.
 
   Tests:
   - `bdev_raid_ut` and `raid1_ut` (16 and 6 tests, valgrind clean) and
