@@ -4116,11 +4116,17 @@ impl NodeAgent {
                         }
                     }
                 }
-                if let Err(e) = self
+                // Both outcomes are logged with the nqn: a failure followed
+                // by a re-export on a later tick was transient (typically
+                // the lvol's lvstore still loading after the restart), one
+                // with no re-export after it is not. The restart gate's log
+                // scan (tests/chaos/verify-drill.sh) tells them apart by it.
+                match self
                     .ensure_export_for(nqn, &rec.bdev_name, &rec.target_ip, rec.target_port)
                     .await
                 {
-                    warn!(nqn = %nqn, error = %e, "[NVME-RECOVERY #1] re-export failed (retry next tick)");
+                    Ok(()) => info!(nqn = %nqn, bdev = %rec.bdev_name, "[NVME-RECOVERY #1] re-exported"),
+                    Err(e) => warn!(nqn = %nqn, error = %e, "[NVME-RECOVERY #1] re-export failed (retry next tick)"),
                 }
             }
         }

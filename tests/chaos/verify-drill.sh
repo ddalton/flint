@@ -191,7 +191,19 @@ fi
 LOOKUP_MISS="nvmf_get_subsystems.*Subsystem with NQN '[^']*' not found"
 VOLID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null || echo "$PV")
 CUTOFF=$(( $(epoch) - 60 ))
-RECENT_ERR=$(grep -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | grep -vE "$LOOKUP_MISS" | tail -20 || true)
+# A recovery re-export that failed and then succeeded on a later tick is
+# resolved too: node_agent.rs logs both with the nqn ("re-export failed
+# (retry next tick)", then "re-exported"). 1.61.3's drill 3.3a had such a
+# failure, 8 s before the re-export, and passed only because its check ran
+# more than 60 s after it. A failure line with a later re-export of the same
+# nqn is dropped; one with none after it still counts.
+RESOLVED_RETRY=" $(awk '
+  /re-export failed \(retry next tick\)/ && match($0, /nqn=[^ ]+/) { fail[NR] = substr($0, RSTART + 4, RLENGTH - 4) }
+  /\[NVME-RECOVERY #1\] re-exported/ && match($0, /nqn=[^ ]+/) { ok[substr($0, RSTART + 4, RLENGTH - 4)] = NR }
+  END { for (l in fail) if ((ok[fail[l]] + 0) > (l + 0)) printf "%d ", l }' "$ART/driver-logs.txt") "
+RECENT_ERR=$(grep -n -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | grep -vE "$LOOKUP_MISS" \
+  | awk -v skip="$RESOLVED_RETRY" '{ n = substr($0, 1, index($0, ":") - 1) } index(skip, " " n " ") == 0' \
+  | cut -d: -f2- | tail -20 || true)
 if [ -n "$RECENT_ERR" ]; then
   # crude recency filter: driver logs carry RFC3339 timestamps at line start
   LAST_TS=$(echo "$RECENT_ERR" | tail -1 | grep -oE '^[0-9T:.-]+Z' || true)
