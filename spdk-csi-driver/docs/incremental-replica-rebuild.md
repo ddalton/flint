@@ -2261,8 +2261,9 @@ resize is model-checked, not proved, and liveness is not covered. The
 inductive invariant's conjuncts were each checked from Init first
 (`formal/results/2026-12-07-record-peel/`). Record:
 `formal/rproof/RESULTS.md`; plan: `formal/FlintCatchupRProof-PLAN.md`.
-The controls, each flipping one premise (the barrier, the capture's gate,
-the monitor's guard), are running.
+Three controls each flip one premise: the barrier, the capture's gate, the
+monitor's guard. Each fails exactly one obligation, the step that reads
+that premise, and the rest of the proof still checks.
 
 **SPDK** (series patch 0014):
 - **Create.** `bdev_raid_create` takes `membership_barrier` (raid1 only)

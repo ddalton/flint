@@ -6,8 +6,8 @@ built") is the catch-up's approach; PR 88's stamp shape is set aside. The stamp 
 record shape's own proof.
 
 **Status (2026-12-07).** Proved: the record run `rec1` checked all 13,394 obligations of
-`FlintCatchupRProof.tla` (`880f20ad`) on a fresh cache, with none failed. The controls are running.
-See `rproof/RESULTS.md`.
+`FlintCatchupRProof.tla` (`880f20ad`) on a fresh cache, with none failed. Each of the three
+controls fails exactly one obligation, the step that reads its premise. See `rproof/RESULTS.md`.
 
 ## Claim
 

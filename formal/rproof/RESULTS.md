@@ -69,16 +69,29 @@ that line's text changes, so the record's ranges apply. Each control must fail, 
 proof uses its premise. Under Record each premise guards one action; the only other place SG reads
 any of them is the fs grow (SG:1641), which `D_Resize` rules out.
 
-| Control | md5 | Flipped | Guards | Must fail in |
+They ran on 2026-12-07 from 20:37Z to 21:59Z (`ctlA.record`, `ctlC.record`, `ctlM.record`), with
+rec1's settings and ranges, the three sharing the host's five slots. **Each failed exactly one
+obligation, the step that reads its premise. Every other range gave rec1's tally exactly.**
+
+| Control | md5 | Flipped | Guards | Fails at (the one obligation) |
 |---|---|---|---|---|
-| `ctlA` | `5ddbff05` | `AckAfterMark` FALSE | `Complete`'s ack (SG:744) | `I_CompleteR`, at `R_HoldIn` |
-| `ctlC` | `79b34ff8` | `CaptureGated` FALSE | `Unstage`'s capture (SG:1120) | `STG_Unstage`, at `R_InSyncNE` |
-| `ctlM` | `12e03926` | `MonitorGuard` FALSE | the monitor's `MarkStale` (SG:804) | `I_MarkStaleR`, at `R_InSyncNE` |
+| `ctlA` | `5ddbff05` | `AckAfterMark` FALSE | `Complete`'s ack (SG:744) | line 2352, `DAT_CompleteAck` `<1>p` |
+| `ctlC` | `79b34ff8` | `CaptureGated` FALSE | `Unstage`'s capture (SG:1120) | line 6260, `STG_Unstage` `<1>d` |
+| `ctlM` | `12e03926` | `MonitorGuard` FALSE | the monitor's `MarkStale` (SG:804) | line 3172, `I_MarkStaleR` `<1>p` |
 
-The same flips, model-checked from Init (the peel's `Ctl_` arms), break the same conjuncts.
+- **ctlA.** `DAT_CompleteAck` is `I_CompleteR`'s case where the write is acked (cited at line 2644).
+  Its `<1>p` takes `Complete`'s effects from the guard, `InSyncR \subseteq members` (the barrier)
+  among them.
+- **ctlC.** `STG_Unstage`'s `<1>d` says the capture marks nothing, or the gate held
+  (`members # {} /\ members \subseteq InSyncR`) and the in-sync legs outside the members are marked.
+  With the gate off, `CaptureGate` is TRUE and gives neither fact.
+- **ctlM.** `I_MarkStaleR`'s `<1>p` is the guard itself: a live member stays in sync after the marks.
+- **The backends.** In all three, zenon reports the step false. z3 times out on it, and Isabelle
+  either reports it false (ctlC, ctlM) or times out (ctlA).
 
-**Status: running**, from 20:37Z (`ctlA.record`, `ctlC.record`, `ctlM.record`). The settings are
-rec1's; the three share the host's five slots.
+The plan named the conjuncts these steps carry (`R_HoldIn`, `R_InSyncNE`). tlapm fails the step
+that reads the premise, not the conjuncts derived from it, which then check from that step's
+assertion. The same flips, model-checked from Init (the peel's `Ctl_` arms), break those conjuncts.
 
 ## Rerun
 
