@@ -191,15 +191,19 @@ fi
 LOOKUP_MISS="nvmf_get_subsystems.*Subsystem with NQN '[^']*' not found"
 VOLID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null || echo "$PV")
 CUTOFF=$(( $(epoch) - 60 ))
-# A recovery re-export that failed and then succeeded on a later tick is
-# resolved too: node_agent.rs logs both with the nqn ("re-export failed
-# (retry next tick)", then "re-exported"). 1.61.3's drill 3.3a had such a
-# failure, 8 s before the re-export, and passed only because its check ran
-# more than 60 s after it. A failure line with a later re-export of the same
-# nqn is dropped; one with none after it still counts.
+# A retry that a later restore resolved is not unresolved either. After an
+# spdk-tgt restart the node agent re-creates exports, and an attempt made
+# before the lvol's lvstore has loaded fails and says so: "re-export failed
+# (retry next tick)" (NVMe recovery #1) or "lvol not loaded yet -- retrying
+# next tick" (rehydrate). The next tick restores it: "re-exported" (recovery,
+# logged with the nqn) or "[REHYDRATE] rebuilt ...". Whether such a line fell
+# in the final 60 s depended on how fast the drill ran: 1.61.3's 3.3a had one
+# and passed, gate1650's 3.3a and 3.3a-again (2026-12-07) failed. A retry
+# line is dropped when a later restore names the same volume; one with no
+# restore after it still counts, and so does every other error.
 RESOLVED_RETRY=" $(awk '
-  /re-export failed \(retry next tick\)/ && match($0, /nqn=[^ ]+/) { fail[NR] = substr($0, RSTART + 4, RLENGTH - 4) }
-  /\[NVME-RECOVERY #1\] re-exported/ && match($0, /nqn=[^ ]+/) { ok[substr($0, RSTART + 4, RLENGTH - 4)] = NR }
+  /retry(ing)? next tick/ && match($0, /pvc-[0-9a-f-]+/) { fail[NR] = substr($0, RSTART, RLENGTH) }
+  (/\[NVME-RECOVERY #1\] re-exported/ || /\[REHYDRATE\] rebuilt/) && match($0, /pvc-[0-9a-f-]+/) { ok[substr($0, RSTART, RLENGTH)] = NR }
   END { for (l in fail) if ((ok[fail[l]] + 0) > (l + 0)) printf "%d ", l }' "$ART/driver-logs.txt") "
 RECENT_ERR=$(grep -n -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | grep -vE "$LOOKUP_MISS" \
   | awk -v skip="$RESOLVED_RETRY" '{ n = substr($0, 1, index($0, ":") - 1) } index(skip, " " n " ") == 0' \
