@@ -1,0 +1,69 @@
+(* (R) the stutter.  UNCHANGED vars: every conjunct by its frame (40-ind).  *)
+
+LEMMA I_StutterR ==
+  ASSUME IndAll, UNCHANGED vars
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq>>
+      /\ UNCHANGED <<cutK, cutTgt, cutDone, cutGone, members, attached, path, dState, mark>>
+      /\ UNCHANGED <<reverted, sb, pin, riskRec, pend, acked, fails, badAdmit, badLoss, ackedEver>>
+      /\ UNCHANGED <<used, tainted, floor, mustRev, restamp, cfgAt, conf, tr, htr, zx, cutAck>>
+      /\ UNCHANGED <<stamp, nseq, aseq, agen, asize, rgenA, rmemA, hold, due, sole, zseq, zgen, zsize, zm0>>
+      /\ UNCHANGED <<zrgen, zrmem, zst, badAck, zAcked, zfreed, zLeg, zjv, zexcl, postMove, legalJ>>
+      /\ UNCHANGED <<riskTail, vouched, tornMarked, tornServed, tornBare, zpost>>
+  BY DEF vars, oVars
+<1>1. TypeOKT' BY <1>0, <1>u, TypeOKParts, Groups, GroupsP, C_Scalar, C_Sets, C_Leg, C_Head, C_Snap, C_Pend, C_Tie, C_Trust
+             DEF tieVars, trustVars
+<1>2. TyStampS' BY <1>0, <1>u, TypeOKParts, TyStampSplit, TyStampSplitP, C_StA, C_Gh DEF stampVars, sGhost
+<1>3. TypeOK' BY <1>1, <1>2, TypeOKPartsP
+<1>5. IndT'
+  <2>1. I_Lineage' BY <1>0, <1>u, F_Lineage DEF IndT
+  <2>2. I_Chain' BY <1>0, <1>u, F_Chain DEF IndT
+  <2>3. I_Pend' BY <1>0, <1>u, F_Pend DEF IndT
+  <2>4. I_PendSeen' BY <1>0, <1>u, F_PendSeen DEF IndT
+  <2>5. I_Vers' BY <1>0, <1>u, F_Vers DEF IndT
+  <2>6. I_Reverted' BY <1>0, <1>u, F_Reverted DEF IndT
+  <2>7. I_HeadPend' BY <1>0, <1>u, F_HeadPend DEF IndT
+  <2>8. I_Session' BY <1>0, <1>u, F_Session DEF IndT
+  <2>9. Inv_TrustComplete' BY <1>0, <1>u, F_TC DEF IndT
+  <2>10. I_Hold' BY <1>0, <1>u, F_Hold DEF IndT
+  <2>11. I_Fresh' BY <1>0, <1>u, F_Fresh DEF IndT
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11 DEF IndT
+<1>6. IndS'
+  <2>1. I_RangesS' BY <1>0, <1>u, F_RangesS DEF IndS
+  <2>2. I_MembersS' BY <1>0, <1>u, F_MembersS DEF IndS
+  <2>3. I_HoldAtt' BY <1>0, <1>u, F_HoldAtt DEF IndS
+  <2>4. I_LegalS' BY <1>0, <1>u, F_LegalS DEF IndS
+  <2>5. I_AckedEverS' BY <1>0, <1>u, F_AckedEverS DEF IndS
+  <2>6. I_WHiS' BY <1>0, <1>u, F_WHiS DEF IndS
+  <2>7. I_AckMono' BY <1>0, <1>u, F_AckMono DEF IndS
+  <2>8. I_HeadLoS' BY <1>0, <1>u, F_HeadLoS DEF IndS
+  <2>9. I_FreshS2' BY <1>0, <1>u, F_FreshS2 DEF IndS
+  <2>10. I_NoBadLoss' BY <1>0, <1>u, F_NoBadLoss DEF IndS
+  <2>11. Inv_AckedHeld' BY <1>0, <1>u, F_AckedHeld DEF IndS
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11 DEF IndS
+<1>7. IndN'
+  <2>1. I_SnapPend' BY <1>0, <1>u, F_SnapPend DEF IndN
+  <2>2. I_WHiC' BY <1>0, <1>u, F_WHiC DEF IndN
+  <2>3. I_HeadLoC' BY <1>0, <1>u, F_HeadLoC DEF IndN
+  <2>4. I_HeadLoA' BY <1>0, <1>u, F_HeadLoA DEF IndN
+  <2>5. I_StandbyLegal' BY <1>0, <1>u, F_StandbyLegal DEF IndN
+  <2>6. I_HeadHiC' BY <1>0, <1>u, F_HeadHiC DEF IndN
+  <2>7. I_SnapLegal' BY <1>0, <1>u, F_SnapLegal DEF IndN
+  <2>8. I_PendTop' BY <1>0, <1>u, F_PendTop DEF IndN
+  <2>9. I_PendNext' BY <1>0, <1>u, F_PendNext DEF IndN
+  <2>10. I_CutLegal' BY <1>0, <1>u, F_CutLegal DEF IndN
+  <2>11. I_InSyncLegal' BY <1>0, <1>u, F_InSyncLegal DEF IndN
+  <2>12. I_ValidLegal' BY <1>0, <1>u, F_ValidLegal DEF IndN
+  <2>13. J_ZxSb' BY <1>0, <1>u, F_ZxSb DEF IndN
+  <2>14. J_ZCut' BY <1>0, <1>u, F_ZCut DEF IndN
+  <2>15. J_ZxOut' BY <1>0, <1>u, F_ZxOut DEF IndN
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12, <2>13, <2>14, <2>15 DEF IndN
+<1>8. IndR'
+  <2>1. R_HoldIn' BY <1>0, <1>u, F_HoldIn DEF IndR
+  <2>2. R_InSyncNE' BY <1>0, <1>u, F_InSyncNE DEF IndR
+  <2>3. R_ZxStale' BY <1>0, <1>u, F_ZxStale DEF IndR
+  <2>4. R_ZxOut' BY <1>0, <1>u, F_ZxOutR DEF IndR
+  <2>5. RFrozen' BY <1>0, <1>u, F_Frozen DEF IndR, stampVars
+  <2>. QED BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF IndR
+<1>. QED BY <1>3, <1>5, <1>6, <1>7, <1>8, IndSplitP

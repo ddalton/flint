@@ -62,7 +62,9 @@ covered by the stability guarantee.
   resize as the code does it with no stamp (leg-size guard on every
   stage, high-water floor, fs grown behind the barrier). All of it holds
   at two replicas, and the capture and the two faults also hold at three;
-  the resize at three replicas is queued. A proof of the shape has begun.
+  the resize at three replicas is queued. The shape is also proved safe
+  in TLAPS for any number of replicas, with the crash and the zombie move
+  on (resize model-checked only).
   Drilled on kind, with a control run without the barrier; not yet on
   separate hosts.
 

@@ -1,0 +1,14 @@
+(* (R) What never steps under Record: the stamp's own actions and its    *)
+(* risk serve (Stamp FALSE), the zombie's late mark (MarkGate), the        *)
+(* zombie's ack (ZombieReleases needs the stamp), the tie's refusal       *)
+(* (Policy "trust"), and every resize action (Resize FALSE).               *)
+
+LEMMA D_Stamp == ~StampLand /\ ~Release /\ ~RecordConfirm /\ ~HeldFail /\ ~ZombieStamp /\ ~StageDecree
+BY Record DEF StampLand, Release, RecordConfirm, HeldFail, ZombieStamp, StageDecree
+LEMMA D_StageRisk == ~StageRisk BY Record DEF StageRisk
+LEMMA D_ZombieMark == ~ZombieMark BY Record DEF ZombieMark
+LEMMA D_ZombieAck == \A x \in Blocks : ~ZombieAck(x) BY Record DEF ZombieAck, ZombieReleases
+LEMMA D_AdmitRefuse == \A r \in R : ~AdmitRefuse(r) BY Record DEF AdmitRefuse
+LEMMA D_Resize == ~ResizeActs
+BY Record DEF ResizeActs, ExpandStart, ExpandDone, RaidResize, FsGrow, GrowLeg, CopyStamp, ZeroOld, ClearPrev,
+              CrashMove, RetryLeg, HwWrite, StageRec

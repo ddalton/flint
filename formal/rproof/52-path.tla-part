@@ -1,0 +1,304 @@
+(* (R) a leg's path and the monitor: FailBegin, FaultOut, MarkStale, the   *)
+(* drain, Return (R_InSyncNE). Each lemma is one Next disjunct, copied     *)
+(* verbatim (existentials as NEW): ASSUME IndAll, <disjunct> PROVE         *)
+(* IndAll'.                                                                *)
+(*                                                                         *)
+(* All five steps move only the path, the raid's members and the record's  *)
+(* in_sync marks (in_sync -> stale), and leave the stamp alone (Stamp is   *)
+(* FALSE: LossS is NoStamp).  PTH_Step is that shape once: the hypotheses  *)
+(* are what a step must show (no variable but path, members, dState moves; *)
+(* members shrink; a mark only turns an in_sync leg stale; a leg catching  *)
+(* up keeps its path; an in_sync leg is left; the members stay in_sync),   *)
+(* the conclusion is IndAll'.                                              *)
+
+\* the monitor's mark set under WholeMark: every in_sync leg the live raid lacks
+PTH_Marked == {q \in InSyncR : q \notin members}
+
+\* a leg's session reads dState, members and path; a leg whose record is unchanged keeps SessionOK
+\* (the path of a leg not catching up is never read)
+LEMMA PTH_SessionOther ==
+  ASSUME NEW q \in R, SessionOK(q), members' \subseteq members,
+         UNCHANGED <<nextSeq, recorded, cutK, cutTgt, cutDone, cutGone>>,
+         dState'[q] = dState[q], reverted'[q] = reverted[q], sb'[q] = sb[q], mark'[q] = mark[q],
+         hPar'[q] = hPar[q], sPres'[q] = sPres[q], tr'[q] = tr[q], pin'[q] = pin[q],
+         CatchingUp(q) => path'[q] = path[q]
+  PROVE  SessionOK(q)'
+BY DEF SessionOK, CatchingUp
+
+\* an in_sync leg the record marks stale: SessionOK(q)' (it was in no session, and is in none after)
+LEMMA PTH_SessionMarked ==
+  ASSUME NEW q \in R, SessionOK(q), dState[q] = "insync", dState'[q] = "stale",
+         reverted'[q] = reverted[q], sb'[q] = sb[q]
+  PROVE  SessionOK(q)'
+BY DEF SessionOK, CatchingUp
+
+LEMMA PTH_Step ==
+  ASSUME IndAll, TypeOK', NoStamp,
+         UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq, cutK, cutTgt, cutDone,
+                     cutGone, attached, mark, reverted, sb, pin, pend, acked, riskRec, badAdmit, badLoss,
+                     ackedEver, zx>>,
+         UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>,
+         members' \subseteq members,
+         \A q \in R : dState'[q] = dState[q] \/ (dState[q] = "insync" /\ dState'[q] = "stale"),
+         \A q \in R : CatchingUp(q) => path'[q] = path[q],
+         InSyncR' # {},
+         attached => members' \subseteq InSyncR'
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndN /\ IndR BY IndSplit
+<1>T. I_Lineage /\ I_Chain /\ I_Pend /\ I_PendSeen /\ I_Vers /\ I_Reverted /\ I_HeadPend /\ I_Session
+      /\ Inv_TrustComplete /\ I_Hold /\ I_Fresh
+  BY <1>0 DEF IndT
+<1>S. I_RangesS /\ I_MembersS /\ I_HoldAtt /\ I_LegalS /\ I_AckedEverS /\ I_WHiS /\ I_AckMono /\ I_HeadLoS
+      /\ I_FreshS2 /\ I_NoBadLoss /\ Inv_AckedHeld
+  BY <1>0 DEF IndS
+<1>N. I_SnapPend /\ I_WHiC /\ I_HeadLoC /\ I_HeadLoA /\ I_StandbyLegal /\ I_HeadHiC /\ I_SnapLegal /\ I_PendTop
+      /\ I_PendNext /\ I_CutLegal /\ I_InSyncLegal /\ I_ValidLegal /\ J_ZxSb /\ J_ZCut /\ J_ZxOut
+  BY <1>0 DEF IndN
+<1>R. R_HoldIn /\ R_InSyncNE /\ R_ZxStale /\ R_ZxOut /\ RFrozen BY <1>0 DEF IndR
+<1>tk. TypeOKT /\ TyStampS BY <1>0, TypeOKParts
+<1>z. zx \in R \cup {0} BY <1>tk DEF TypeOKT
+<1>g. UNCHANGED <<stamp, sole, rmemA, zjv, zpost>> BY DEF NoStamp, stampVars, sGhost
+\* the in_sync set only shrinks; a leg that stays in_sync was in_sync
+<1>a. InSyncR' \subseteq InSyncR BY DEF InSyncR
+<1>cu. \A q \in R : CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q)
+  <2>. SUFFICES ASSUME NEW q \in R PROVE CatchingUp(q)' = CatchingUp(q) /\ HiOf(q)' = HiOf(q) OBVIOUS
+  <2>1. CASE dState'[q] = dState[q] BY <2>1 DEF CatchingUp, HiOf
+  <2>2. CASE dState'[q] # dState[q]
+    <3>1. dState[q] = "insync" /\ dState'[q] = "stale" BY <2>2
+    <3>2. reverted[q] = -1 BY <3>1, <1>T DEF I_Session, SessionOK
+    <3>. QED BY <2>2, <3>1, <3>2 DEF CatchingUp, HiOf
+  <2>. QED BY <2>1, <2>2
+\* the data plane's: R_HoldIn'
+<1>r1. R_HoldIn' BY <1>R, <1>a DEF R_HoldIn
+<1>r2. R_InSyncNE' BY DEF R_InSyncNE
+<1>r3. R_ZxStale' BY <1>R, <1>z DEF R_ZxStale
+<1>r4. R_ZxOut' BY <1>R DEF R_ZxOut
+<1>r5. RFrozen' BY <1>R, F_FrozenNoStamp
+<1>r. IndR' BY <1>r1, <1>r2, <1>r3, <1>r4, <1>r5 DEF IndR
+\* T's conjuncts
+<1>t1. I_Lineage' BY <1>T, F_Lineage
+<1>t2. I_Chain' BY <1>T, F_Chain
+<1>t3. I_Pend'
+  <2>1. I_Pend BY <1>T
+  <2>2. \A w \in pend : members' \subseteq w.to \ w.dropped BY <2>1 DEF I_Pend
+  <2>3. \A w \in pend : \A q \in w.landed \cap members' : head[q][w.b] = w.v BY <2>1 DEF I_Pend
+  <2>. QED BY <2>1, <2>2, <2>3 DEF I_Pend
+<1>t4. I_PendSeen' BY <1>T, F_PendSeen
+<1>t5. I_Vers' BY <1>T, F_Vers
+<1>t6. I_Reverted'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE RevOK(q)' BY DEF I_Reverted
+  <2>1. CASE dState'[q] = dState[q] BY <2>1, <1>T, RevOther DEF I_Reverted
+  <2>2. CASE dState'[q] # dState[q]
+    <3>1. dState[q] = "insync" /\ dState'[q] = "stale" BY <2>2
+    <3>2. reverted[q] = -1 BY <3>1, <1>T DEF I_Session, SessionOK
+    <3>. QED BY <3>2 DEF RevOK
+  <2>. QED BY <2>1, <2>2
+<1>t7. I_HeadPend' BY <1>T, <1>cu DEF I_HeadPend
+<1>t8. I_Session'
+  <2>. SUFFICES ASSUME NEW q \in R PROVE SessionOK(q)' BY DEF I_Session
+  <2>0. SessionOK(q) BY <1>T DEF I_Session
+  <2>1. CASE dState'[q] = dState[q] BY <2>0, <2>1, PTH_SessionOther
+  <2>2. CASE dState'[q] # dState[q]
+    <3>1. dState[q] = "insync" /\ dState'[q] = "stale" BY <2>2
+    <3>. QED BY <2>0, <3>1, PTH_SessionMarked
+  <2>. QED BY <2>1, <2>2
+<1>t9. Inv_TrustComplete' BY <1>T, F_TC
+<1>t10. I_Hold'
+  <2>1. attached => \A r \in members' : \A x \in Blocks : head[r][x] >= acked[x] BY <1>T DEF I_Hold
+  <2>2. ~attached => InSyncR' # {} /\ \A r \in InSyncR' : \A x \in Blocks : head[r][x] >= acked[x]
+    BY <1>r1, <1>r2 DEF R_HoldIn, R_InSyncNE
+  <2>. QED BY <2>1, <2>2 DEF I_Hold
+<1>t11. I_Fresh'
+  <2>1. Bases' \subseteq Bases BY <1>a DEF Bases
+  <2>. QED BY <2>1, <1>T DEF I_Fresh
+<1>t. IndT' BY <1>t1, <1>t2, <1>t3, <1>t4, <1>t5, <1>t6, <1>t7, <1>t8, <1>t9, <1>t10, <1>t11 DEF IndT
+\* S's restatements
+<1>s1. I_RangesS'
+  <2>1. members = {} => members' = {} OBVIOUS
+  <2>. QED BY <1>S, <2>1 DEF I_RangesS
+<1>s2. I_MembersS' BY DEF I_MembersS
+<1>s3. I_HoldAtt' BY <1>S DEF I_HoldAtt
+<1>s4. I_LegalS' BY <1>S, <1>g, F_LegalS
+<1>s5. I_AckedEverS' BY <1>S, F_AckedEverS
+<1>s6. I_WHiS' BY <1>S, F_WHiS
+<1>s7. I_AckMono' BY <1>S, F_AckMono
+<1>s8. I_HeadLoS' BY <1>S, <1>cu DEF I_HeadLoS
+<1>s9. I_FreshS2' BY <1>S, <1>a, <1>g DEF I_FreshS2
+<1>s10. I_NoBadLoss' BY <1>S, F_NoBadLoss
+<1>s11. Inv_AckedHeld'
+  <2>1. PICK w \in InSyncR' : TRUE OBVIOUS
+  <2>2. w \in R /\ dState'[w] = "insync" BY <2>1 DEF InSyncR
+  <2>3. \A x \in Blocks : head[w][x] >= acked[x] BY <2>1, <1>r1 DEF R_HoldIn
+  <2>. QED BY <2>2, <2>3 DEF Inv_AckedHeld
+<1>s. IndS' BY <1>s1, <1>s2, <1>s3, <1>s4, <1>s5, <1>s6, <1>s7, <1>s8, <1>s9, <1>s10, <1>s11 DEF IndS
+\* the new conjuncts
+<1>n1. I_SnapPend' BY <1>N, F_SnapPend
+<1>n2. I_WHiC' BY <1>N, F_WHiC
+<1>aw. \A x \in Blocks : AckW(x)' = AckW(x) BY DEF AckW
+<1>n3. I_HeadLoC' BY <1>N, <1>cu, <1>aw DEF I_HeadLoC
+<1>n4. I_HeadLoA' BY <1>N, <1>cu DEF I_HeadLoA
+<1>n5. I_StandbyLegal'
+  <2>1. \A q \in R : dState'[q] = "standby" => dState[q] = "standby" OBVIOUS
+  <2>. QED BY <1>N, <2>1 DEF I_StandbyLegal, PendVal
+<1>n6. I_HeadHiC' BY <1>N, <1>cu, <1>aw DEF I_HeadHiC
+<1>n7. I_SnapLegal' BY <1>N, F_SnapLegal
+<1>n8. I_PendTop' BY <1>N, F_PendTop
+<1>n9. I_PendNext' BY <1>N, F_PendNext
+<1>n10. I_CutLegal' BY <1>N, F_CutLegal
+<1>n11. I_InSyncLegal' BY <1>N, <1>a DEF I_InSyncLegal, PendVal
+<1>n12. I_ValidLegal'
+  <2>1. SolePairs' = SolePairs BY <1>g DEF SolePairs
+  <2>. QED BY <2>1, <1>N, <1>a, <1>g DEF I_ValidLegal, Valid, Majority, PendVal
+<1>n13. J_ZxSb' BY <1>N, F_ZxSb
+<1>n14. J_ZCut' BY <1>N, F_ZCut
+<1>n15. J_ZxOut' BY <1>N DEF J_ZxOut
+<1>n. IndN' BY <1>n1, <1>n2, <1>n3, <1>n4, <1>n5, <1>n6, <1>n7, <1>n8, <1>n9, <1>n10, <1>n11, <1>n12, <1>n13, <1>n14, <1>n15
+  DEF IndN
+<1>. QED BY <1>t, <1>s, <1>n, <1>r, IndSplitP
+
+\* --- Return: path out -> back; only the session's CatchingUp => "back" reads it ----------------
+LEMMA I_ReturnR ==
+  ASSUME IndAll, NEW r \in R, Return(r) /\ NoStamp
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndR BY IndSplit
+<1>tk. TypeOKT /\ TyStampS BY <1>0, TypeOKParts
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq, cutK, cutTgt, cutDone,
+                     cutGone, attached, mark, reverted, sb, pin, pend, acked, riskRec, badAdmit, badLoss,
+                     ackedEver, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ UNCHANGED <<members, dState>>
+  BY DEF Return, trustVars
+<1>p. path[r] = "out" /\ path' = [path EXCEPT ![r] = "back"] BY DEF Return
+<1>1. TypeOK' BY <1>0, S_TyPath
+<1>2. \A q \in R : dState'[q] = dState[q] \/ (dState[q] = "insync" /\ dState'[q] = "stale") BY <1>u
+<1>3. \A q \in R : CatchingUp(q) => path'[q] = path[q]
+  <2>. SUFFICES ASSUME NEW q \in R, CatchingUp(q) PROVE path'[q] = path[q] OBVIOUS
+  <2>1. q # r
+    <3>1. SessionOK(r) BY <1>0 DEF IndT, I_Session
+    <3>. QED BY <3>1, <1>p DEF SessionOK
+  <2>. QED BY <2>1, <1>p, <1>tk DEF TypeOKT
+<1>4. InSyncR' # {} /\ (attached => members' \subseteq InSyncR')
+  <2>1. InSyncR' = InSyncR BY <1>u DEF InSyncR
+  <2>. QED BY <2>1, <1>u, <1>0 DEF IndR, IndS, R_InSyncNE, I_MembersS
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>u, PTH_Step
+
+\* --- FailBegin: rev 16 (LastFails) lets the last healthy member begin to fail; nothing in the
+\* invariant reads Healthy, so the step is the path alone -------------------------------------
+LEMMA I_FailBeginR ==
+  ASSUME IndAll, NEW r \in R, FailBegin(r) /\ NoStamp
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndR BY IndSplit
+<1>tk. TypeOKT /\ TyStampS BY <1>0, TypeOKParts
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq, cutK, cutTgt, cutDone,
+                     cutGone, attached, mark, reverted, sb, pin, pend, acked, riskRec, badAdmit, badLoss,
+                     ackedEver, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ UNCHANGED <<members, dState>>
+  BY DEF FailBegin, trustVars
+<1>p. path[r] = "ok" /\ dState[r] = "insync" /\ path' = [path EXCEPT ![r] = "failing"] BY DEF FailBegin
+<1>1. TypeOK' BY <1>0, S_TyPath
+<1>2. \A q \in R : dState'[q] = dState[q] \/ (dState[q] = "insync" /\ dState'[q] = "stale") BY <1>u
+<1>3. \A q \in R : CatchingUp(q) => path'[q] = path[q]
+  <2>. SUFFICES ASSUME NEW q \in R, CatchingUp(q) PROVE path'[q] = path[q] OBVIOUS
+  <2>1. q # r BY <1>p DEF CatchingUp
+  <2>. QED BY <2>1, <1>p, <1>tk DEF TypeOKT
+<1>4. InSyncR' # {} /\ (attached => members' \subseteq InSyncR')
+  <2>1. InSyncR' = InSyncR BY <1>u DEF InSyncR
+  <2>. QED BY <2>1, <1>u, <1>0 DEF IndR, IndS, R_InSyncNE, I_MembersS
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>u, PTH_Step
+
+\* --- FaultOut: a failing leg goes out and leaves the raid (LossS is NoStamp: Stamp is FALSE) ----
+LEMMA I_FaultOutR ==
+  ASSUME IndAll, NEW r \in R, FaultOut(r) /\ LossS(r)
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndR BY IndSplit
+<1>tk. TypeOKT /\ TyStampS BY <1>0, TypeOKParts
+<1>ns. NoStamp BY Record DEF LossS
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq, cutK, cutTgt, cutDone,
+                     cutGone, attached, mark, reverted, sb, pin, pend, acked, riskRec, badAdmit, badLoss,
+                     ackedEver, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ UNCHANGED dState
+  BY DEF FaultOut, trustVars
+<1>p. path[r] = "failing" /\ path' = [path EXCEPT ![r] = "out"] /\ members' = members \ {r} BY DEF FaultOut
+<1>1. TypeOK' BY <1>0, S_TyPath
+<1>2. \A q \in R : dState'[q] = dState[q] \/ (dState[q] = "insync" /\ dState'[q] = "stale") BY <1>u
+<1>3. \A q \in R : CatchingUp(q) => path'[q] = path[q]
+  <2>. SUFFICES ASSUME NEW q \in R, CatchingUp(q) PROVE path'[q] = path[q] OBVIOUS
+  <2>1. q # r
+    <3>1. SessionOK(r) BY <1>0 DEF IndT, I_Session
+    <3>. QED BY <3>1, <1>p DEF SessionOK
+  <2>. QED BY <2>1, <1>p, <1>tk DEF TypeOKT
+<1>4. InSyncR' # {} /\ (attached => members' \subseteq InSyncR')
+  <2>1. InSyncR' = InSyncR BY <1>u DEF InSyncR
+  <2>. QED BY <2>1, <1>p, <1>0 DEF IndR, IndS, R_InSyncNE, I_MembersS
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>ns, <1>u, <1>p, PTH_Step
+
+\* --- MarkStale (rev 16): WholeMark marks the in_sync legs the live raid lacks, MonitorGuard keeps a live
+\* member in_sync.  With I_MembersS the in_sync set after the step is the members exactly: R_InSyncNE'
+\* rests on the guard's member --------------------------------------------------------------------------
+LEMMA I_MarkStaleR ==
+  ASSUME IndAll, NEW r \in R, MarkStale(r) /\ ~(Stamp /\ MonitorSkipsHold /\ hold) /\ NoStamp
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndR BY IndSplit
+<1>tk. TypeOKT /\ TyStampS BY <1>0, TypeOKParts
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq, cutK, cutTgt, cutDone,
+                     cutGone, attached, mark, reverted, sb, pin, pend, acked, riskRec, badAdmit, badLoss,
+                     ackedEver, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ UNCHANGED <<members, path>>
+  BY DEF MarkStale, trustVars
+<1>p. (InSyncR \ PTH_Marked) \cap members # {} BY Record DEF MarkStale, PTH_Marked
+<1>a. \A q \in R : dState'[q] = IF q \in PTH_Marked THEN "stale" ELSE dState[q]
+  BY Record DEF MarkStale, StaleMarks, PTH_Marked
+<1>1. TypeOK' BY <1>0, S_TyPath
+<1>2. \A q \in R : dState'[q] = dState[q] \/ (dState[q] = "insync" /\ dState'[q] = "stale")
+  BY <1>a DEF InSyncR, PTH_Marked
+<1>3. \A q \in R : CatchingUp(q) => path'[q] = path[q] BY <1>u
+<1>4. InSyncR' # {}
+  <2>1. PICK w \in (InSyncR \ PTH_Marked) \cap members : TRUE BY <1>p
+  <2>2. w \in R /\ dState[w] = "insync" /\ w \notin PTH_Marked BY <2>1 DEF InSyncR, PTH_Marked
+  <2>3. dState'[w] = "insync" BY <2>2, <1>a
+  <2>. QED BY <2>2, <2>3 DEF InSyncR
+<1>5. attached => members' \subseteq InSyncR'
+  <2>. SUFFICES ASSUME attached, NEW q \in members' PROVE q \in InSyncR' OBVIOUS
+  <2>0. q \in members BY <1>u
+  <2>1. q \in R /\ dState[q] = "insync" BY <2>0, <1>0 DEF IndS, I_MembersS, InSyncR
+  <2>2. q \notin PTH_Marked BY <2>0 DEF PTH_Marked
+  <2>3. dState'[q] = "insync" BY <2>1, <2>2, <1>a
+  <2>. QED BY <2>1, <2>3 DEF InSyncR
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>u, PTH_Step
+
+\* --- Drain (rev 15): FaultOut's removal of a member and MarkStale's mark of it at once.  Another in_sync
+\* leg (the record floor) is left: R_InSyncNE'.  LossS is NoStamp here (Stamp is FALSE) -----------------
+LEMMA I_DrainR ==
+  ASSUME IndAll, NEW r \in R, Drain(r) /\ (IF DrainStamps THEN LossS(r) ELSE NoStamp)
+  PROVE  IndAll'
+<1>0. TypeOK /\ IndT /\ IndS /\ IndR BY IndSplit
+<1>tk. TypeOKT /\ TyStampS BY <1>0, TypeOKParts
+<1>ns. NoStamp BY Record DEF LossS
+<1>u. /\ UNCHANGED <<ver, head, hAl, hPar, sPres, sCon, sAl, sPar, anc, recorded, nextSeq, cutK, cutTgt, cutDone,
+                     cutGone, attached, mark, reverted, sb, pin, pend, acked, riskRec, badAdmit, badLoss,
+                     ackedEver, zx>>
+      /\ UNCHANGED <<cfgAt, conf, tr, htr, cutAck>>
+      /\ UNCHANGED path
+  BY DEF Drain, trustVars
+<1>p. attached /\ r \in members /\ dState[r] = "insync" /\ InSyncR \ {r} # {} /\ members' = members \ {r}
+  BY Record DEF Drain
+<1>a. \A q \in R : dState'[q] = IF q = r THEN "stale" ELSE dState[q] BY DEF Drain, StaleMarks
+<1>1. TypeOK' BY <1>0, S_TyDrain
+<1>2. \A q \in R : dState'[q] = dState[q] \/ (dState[q] = "insync" /\ dState'[q] = "stale")
+  BY <1>a, <1>p
+<1>3. \A q \in R : CatchingUp(q) => path'[q] = path[q] BY <1>u
+<1>4. InSyncR' # {}
+  <2>1. PICK w \in InSyncR \ {r} : TRUE BY <1>p
+  <2>2. w \in R /\ dState[w] = "insync" /\ w # r BY <2>1 DEF InSyncR
+  <2>3. dState'[w] = "insync" BY <2>2, <1>a
+  <2>. QED BY <2>2, <2>3 DEF InSyncR
+<1>5. attached => members' \subseteq InSyncR'
+  <2>. SUFFICES ASSUME attached, NEW q \in members' PROVE q \in InSyncR' OBVIOUS
+  <2>1. q \in members /\ q # r BY <1>p
+  <2>2. q \in R /\ dState[q] = "insync" BY <2>1, <1>0 DEF IndS, I_MembersS, InSyncR
+  <2>3. dState'[q] = "insync" BY <2>1, <2>2, <1>a
+  <2>. QED BY <2>2, <2>3 DEF InSyncR
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>ns, <1>u, <1>p, PTH_Step

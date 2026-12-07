@@ -5,12 +5,12 @@ candidate conjuncts of its inductive invariant are each checked as an invariant 
 the proof's setting: the record shape (Stamp FALSE, AckAfterMark TRUE, StageDefer FALSE),
 `Resize` FALSE (rev 17's rules), and the crash and the zombie move both on.
 
-`FlintCatchupSGRInd.tla` (`eccf5dee`) holds the candidates. It is S's `FlintCatchupSInd`
-(`c70f9660`), unchanged but its header and its EXTENDS (`FlintCatchupSGSymV`: SYMMETRY and VIEW),
-with the record's own conjuncts (`R_`) at the end:
+`FlintCatchupSGRInd.tla` (`eccf5dee`, then `c0b8c9d9`: see "After the proof's agents") holds the
+candidates. It is S's `FlintCatchupSInd` (`c70f9660`), unchanged but its header and its EXTENDS
+(`FlintCatchupSGSymV`: SYMMETRY and VIEW), with the record's own conjuncts (`R_`) at the end:
 - `R_HoldIn`: every record-in_sync leg holds every acked write.
 - `R_InSyncNE`: an in-sync leg is left.
-- `R_ZxStale`: the zombie's leg is stale.
+- `R_ZxStale`: the zombie's leg is not in sync (stale, since the strengthening below).
 - `R_ZxOut`: the zombie's leg is not a member.
 - `R_JunkZx`: the zombie's junk only on its leg.
 
@@ -60,6 +60,24 @@ proof step needs:
 `I_Hold` (detached) and `Inv_AckedHeld` both need an in-sync leg, and the checker names the first
 violated conjunct in the list. The cfgs' `\* expect:` lines name `R_InSyncNE`, and are kept as they
 ran.
+
+**After the proof's agents (2026-12-07).** Two changes, each checked here before the proof used
+it:
+- **`R_ZxStale` strengthened** to `zx # 0 => dState[zx] = "stale"` (was `# "insync"`). The zombie
+  and admit agents both asked for it: a standby zombie leg breaks `I_StandbyLegal` at the zombie's
+  write. `FlintCatchupSGRInd.tla` is now `c0b8c9d9`. Rerun with the 44:
+
+  | Arm | Kept | Distinct | Depth |
+  |---|---|---|---|
+  | `Peel2_R2f1e2` | 44 of 44 | 587,607 | 35 |
+  | `Peel2_R2f1e3` | 44 of 44 | 16,315,057 | 46 |
+  | `Peel2_R3f1e2` | 44 of 44 | 43,000,463 | 46 |
+
+  `Peel2_R3f2e2` was not rerun on `c0b8c9d9`.
+- **`RFrozen`** (`FlintCatchupSGRFrozen.tla`, `ef4be688`): with no stamp, the stamp's variables
+  keep their Init values, except the zombie's writes (`zjv`) and hygiene's ghost (`zfreed`). The
+  proof's `IndR` carries it. `Frozen_R2f1e2` holds (587,607, depth 35), and so does
+  `Frozen_R3f1e2` (43,000,463, depth 46).
 
 ## How they ran
 

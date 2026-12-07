@@ -94,8 +94,11 @@ against `Code_` 126,842) and its trust confirm adds them (both: 867,974 against 
 | `Rz_R2_lost_b13m3` | HOLD | 44,045,060 | 41 |
 | `Rz_R2_crash_b13m3` | HOLD | 83,324,303 | 42 |
 | `Rz_R2_zombie_b13m3` | HOLD | 81,721,384 | 45 |
-| `Rz_R2_both_b13m3`; `RzGhostData_`, `RzGhostAcked_`, `RzFsEarlyData_` (lost, both) | running (workstation) | | |
-| `Rz_R2_*_b12m4` | queued (cluster) | | |
+| `Rz_R2_both_b13m3` | HOLD | 193,008,599 | 49 |
+| `RzGhostData_R2_{lost,both}_b13m3` (the ghost fs, the fs-size invariants off) | HOLD | 44,122,459 / 194,703,716 | 41 / 49 |
+| `RzGhostAcked_R2_{lost,both}_b13m3` (the ghost fs grown to the acked size) | HOLD | 36,669,537 / 158,288,712 | 40 / 49 |
+| `RzFsEarlyData_R2_{lost,both}_b13m3` (the fs grown with the array, the fs-size invariants off) | HOLD | 60,622,872 / 274,265,773 | 41 / 49 |
+| `Rz_R2_*_b12m4` (three grows) | queued (cluster) | | |
 | `RzGhost_R2_{lost,crash,zombie,both}_b13m3` (the fs size a ghost) | VIOL `Inv_FsLegsFit` | 149,513 to 415,681 | 12 |
 | `RzCtl_R2_{lost,crash,zombie,both}_b13m3` (no barrier) | VIOL `Inv_NoNewLoss` | 1,155 to 2,059 | 6 |
 | `RzNoGuard_R2_{lost,both}_b13m3` (no leg-size guard) | VIOL `Inv_ShortNeverServes` | 265, 357 | 4 |
@@ -112,6 +115,15 @@ against `Code_` 126,842) and its trust confirm adds them (both: 867,974 against 
 
 With the fs grow a write (`FsGrowIsWrite`, the code), step 4 waits behind the barrier until r1 is
 marked stale.
+
+Even with the fs size a ghost, no acked write is lost:
+- `RzGhostData_` holds the data invariants.
+- `RzFsEarlyData_` holds them even with the fs, or a block consumer's device, growing as soon as
+  the array does. The barrier acks no write while an in-sync leg is out of the raid.
+- `RzGhostAcked_` grows the fs to the acked request's size only, the stamp shape's fix of
+  2026-12-04. It holds every invariant, `Inv_FsLegsFit` included.
+
+So the record shape needs no NodeExpandVolume change.
 
 ## How they ran
 
