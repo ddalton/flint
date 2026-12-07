@@ -5,7 +5,6 @@ metadata:
 spec:
   group: chert.us
   names:
-    categories: []
     kind: FlintLeanWorkspace
     plural: flintleanworkspaces
     shortNames:

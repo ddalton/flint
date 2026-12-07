@@ -201,7 +201,7 @@ fn error_policy(ws: Arc<FlintLeanWorkspace>, err: &Error, _ctx: Arc<Ctx>) -> Act
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     spdk_csi_driver::install_crypto_provider();
-    let client = Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
 
     let identity = std::env::var("FLINT_LEAN_OP_IDENTITY")
         .ok()

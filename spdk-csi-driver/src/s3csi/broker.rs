@@ -616,7 +616,7 @@ impl Broker {
         };
         let api: Api<TokenReview> = Api::all(self.client.clone());
         let tr = TokenReview {
-            spec: TokenReviewSpec { token: Some(token.to_string()), audiences: Some(vec![self.cfg.audience.clone()]) },
+            spec: TokenReviewSpec { token: token.to_string(), audiences: Some(vec![self.cfg.audience.clone()]) },
             ..Default::default()
         };
         review_outcome(api.create(&PostParams::default(), &tr).await, &self.cfg.audience)

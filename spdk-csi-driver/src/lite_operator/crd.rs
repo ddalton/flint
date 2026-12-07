@@ -760,7 +760,11 @@ pub enum Lifecycle {
     Suspended,
 }
 
-/// What CR deletion does to the PVC.
+/// What CR deletion does to the PVC. Absent = `Retain`.
+/// The BUCKET is never touched, under any policy.
+// The CRD's `spec.reclaim` description comes from THIS comment since kube 4
+// (1.65.0): kube-derive now takes the enum's doc over the field's. Keep the
+// two the same.
 #[derive(JsonSchema, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub enum Reclaim {
     /// Keep the PVC. The default, and the reason the PVC carries no

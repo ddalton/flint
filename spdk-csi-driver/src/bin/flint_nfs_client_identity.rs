@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(if s.starts_with("ready\n") { 0 } else { 1 });
     }
     if let Some(hosts) = args.krb5_hosts {
-        let client = kube::Client::try_default().await?;
+        let client = spdk_csi_driver::kube_client().await?;
         return spdk_csi_driver::lite_operator::client_hosts::run(
             client,
             hosts,
@@ -106,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let node = std::env::var("NODE_NAME").ok();
     let client = match (args.node_label, &node) {
-        (true, Some(_)) => Some(kube::Client::try_default().await?),
+        (true, Some(_)) => Some(spdk_csi_driver::kube_client().await?),
         (true, None) => anyhow::bail!("--node-label needs NODE_NAME (the downward API's spec.nodeName)"),
         _ => None,
     };

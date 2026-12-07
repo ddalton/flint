@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     spdk_csi_driver::install_crypto_provider();
     let cfg = BrokerConfig::from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let client = kube::Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
     tracing::info!(backend = ?cfg.backend, listen = %cfg.listen, node_principal = %cfg.node_principal, "flint-s3-broker starting");
     Broker::new(cfg, client).serve().await;
     Ok(())

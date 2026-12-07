@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 use tonic::transport::Server;
-use kube::Client;
 use warp::Filter;
 use tracing_subscriber;
 
@@ -169,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // See spdk_csi_driver::install_crypto_provider.
     spdk_csi_driver::install_crypto_provider();
 
-    let kube_client = Client::try_default().await?;
+    let kube_client = spdk_csi_driver::kube_client().await?;
     let node_id = std::env::var("NODE_ID")
         .unwrap_or_else(|_| std::env::var("HOSTNAME").unwrap_or("unknown-node".to_string()));
     

@@ -97,7 +97,7 @@ async fn get_current_namespace() -> Result<String, Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
     let target_namespace = get_current_namespace().await?;
     tracing::info!("[OPERATOR] Using namespace for custom resources: {}", target_namespace);
     

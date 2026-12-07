@@ -213,15 +213,18 @@ mod guide_pins {
     }
 }
 
-/// kube's `controller::Error::QueueError` displays as "event queue error"
+/// kube 3's `controller::Error::QueueError` displayed as "event queue error"
 /// and nothing more: the watcher error under it (a 410 "too old resource
-/// version" that forced a relist, a 403) lives only in its `source()`.
+/// version" that forced a relist, a 403) lived only in its `source()`.
 /// The operator logged `{e}`, so every watch failure read the same, and
 /// the step 6 rig could not tell a relist happened at 10,000 shares.
+/// kube 4 (1.65.0) appends the source to the text itself, and still returns
+/// it from `source()`: `error_chain` must now name it once, not twice.
 #[cfg(test)]
 mod error_chain_tests {
     use super::error_chain;
     use kube::core::Status;
+    use std::error::Error as _;
     use kube::runtime::{controller, watcher};
 
     #[test]
@@ -234,7 +237,11 @@ mod error_chain_tests {
         };
         let e: controller::Error<std::io::Error, watcher::Error> =
             controller::Error::QueueError(watcher::Error::WatchError(gone.boxed()));
-        assert_eq!(e.to_string(), "event queue error", "the control: Display alone hides it");
+        // The control: kube 4's own text already names the 410 (kube 3's
+        // said only "event queue error"), and `source()` still yields it,
+        // so a chain that appended every source would print it twice.
+        assert!(e.to_string().contains("too old resource version"), "{e}");
+        assert!(e.source().is_some_and(|s| s.to_string().contains("too old resource version")));
         let line = error_chain(&e);
         assert!(line.starts_with("event queue error: "), "{line}");
         assert!(line.contains("too old resource version: 80353 (80433)"), "{line}");

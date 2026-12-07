@@ -7,7 +7,6 @@ metadata:
 spec:
   group: chert.us
   names:
-    categories: []
     kind: FlintShare
     plural: flintshares
     shortNames:

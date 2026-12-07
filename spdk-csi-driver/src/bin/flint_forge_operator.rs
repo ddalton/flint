@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     spdk_csi_driver::install_crypto_provider();
 
-    let client = Client::try_default().await?;
+    let client = spdk_csi_driver::kube_client().await?;
 
     // The CRD is applied from the compiled-in copy at startup, the same
     // posture the other two operators take: the chart's `crds/` copy is

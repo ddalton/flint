@@ -834,7 +834,7 @@ const KIND_LABEL: &str = "chert.us/kind";
 
 impl ConfigMapStore {
     pub async fn new(namespace: &str) -> WitnessResult<Self> {
-        let client = kube::Client::try_default().await.map_err(|e| {
+        let client = crate::kube_client().await.map_err(|e| {
             // No client is UNREACHABLE, never a refusal: a witness we
             // cannot reach must make callers defer, not act.
             WitnessError::Unreachable(format!("kube client: {e}"))

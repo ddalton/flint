@@ -118,6 +118,105 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// The Kubernetes client every flint binary builds: `kube::Client::try_default()`
+/// with kube 3's two client defaults put back. Nothing in flint calls
+/// `try_default` itself (a test below holds every source file to that).
+///
+/// 1.65.0 moved kube from 3.0.0 to 4.2.1 for RUSTSEC-2026-0600: kube's
+/// `openssl-tls` connector trusted OpenSSL's default CA store beside the
+/// configured cluster CA. flint builds kube with rustls only and never
+/// compiled that connector, but no 3.x release carries the fix, so the move
+/// to 4.2.1 is what clears the advisory. kube 4 also changed two client
+/// defaults, and fixing an advisory in code flint never ran should not change
+/// how flint talks to the API server. So both go back to what kube 3.0.0 did:
+///
+/// * `read_timeout`: kube 3 gave up on a response that stalled for 295 s.
+///   kube 4 sets none and guards watch streams with a watcher-level idle
+///   timeout instead, so a one-shot call to an API server that stopped
+///   answering without closing the connection would block its caller for good.
+/// * `default_retry`: kube 4 retries a 429, 503 or 504 inside the call, up to
+///   15 times with a backoff that grows to 1000 s. flint's loops retry on
+///   their own tick and log each failure; a call that silently retries for
+///   minutes would stall the loop that made it instead.
+///
+/// Connect (30 s) and write (295 s) timeouts did not change between the two.
+/// The rustls provider is installed here too, before the client is built
+/// (see `install_crypto_provider`): a binary that forgets it still cannot
+/// reach the panic through this function.
+pub async fn kube_client() -> Result<kube::Client, kube::Error> {
+    install_crypto_provider();
+    let config = kube::Config::infer().await.map_err(kube::Error::InferConfig)?;
+    kube::Client::try_from(with_kube3_client_defaults(config))
+}
+
+/// kube-client 3.0.0's `DEFAULT_READ_TIMEOUT`, which 4.0 removed.
+pub const KUBE3_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(295);
+
+/// The two kube 3 defaults `kube_client` restores, apart so a test can see them.
+pub fn with_kube3_client_defaults(mut config: kube::Config) -> kube::Config {
+    config.read_timeout = Some(KUBE3_READ_TIMEOUT);
+    config.default_retry = false;
+    config
+}
+
+#[cfg(test)]
+mod kube_client_tests {
+    /// The control: kube 4.2.1's own defaults are the ones changed back. If a
+    /// kube upgrade restores them upstream, this fails and the override can go.
+    #[test]
+    fn kube4_defaults_differ_from_kube3_in_read_timeout_and_retry() {
+        let c = kube::Config::new("http://127.0.0.1:9".parse().unwrap());
+        assert_eq!(c.read_timeout, None, "kube's default read timeout changed again");
+        assert!(c.default_retry, "kube's default retry layer changed again");
+    }
+
+    // A tokio test: building a client spawns its tower buffer task.
+    #[tokio::test]
+    async fn a_flint_kube_client_keeps_kube3s_read_timeout_and_no_retry_layer() {
+        let base = kube::Config::new("http://127.0.0.1:9".parse().unwrap());
+        let (connect, write) = (base.connect_timeout, base.write_timeout);
+        let c = super::with_kube3_client_defaults(base);
+        assert_eq!(c.read_timeout, Some(std::time::Duration::from_secs(295)));
+        assert!(!c.default_retry);
+        assert_eq!((c.connect_timeout, c.write_timeout), (connect, write), "only the two kube 3 defaults move");
+        super::install_crypto_provider();
+        kube::Client::try_from(c).expect("a client builds from the restored config");
+    }
+
+    /// Every client goes through `kube_client`: a `Client::try_default()` call
+    /// anywhere else would quietly get kube 4's defaults back. Comment lines
+    /// are skipped (the history above names the call); lib.rs is skipped
+    /// because `kube_client` documents it.
+    #[test]
+    fn nothing_but_kube_client_builds_a_default_kube_client() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src.clone()];
+        let (mut scanned, mut offenders) = (0, Vec::new());
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).expect("src dir").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().and_then(|x| x.to_str()) != Some("rs") || p == src.join("lib.rs") {
+                    continue;
+                }
+                scanned += 1;
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                for (i, line) in text.lines().enumerate() {
+                    let t = line.trim_start();
+                    if !t.starts_with("//") && line.contains("Client::try_default(") {
+                        offenders.push(format!("{}:{}", p.display(), i + 1));
+                    }
+                }
+            }
+        }
+        assert!(scanned > 100, "scanned only {scanned} files: the walk broke and this checks nothing");
+        assert!(offenders.is_empty(), "build kube clients with crate::kube_client(), not try_default: {offenders:?}");
+    }
+}
+
 #[cfg(test)]
 mod crypto_provider_tests {
     /// The call that panicked in the field. `ClientConfig::builder()`
@@ -191,7 +290,11 @@ mod crypto_provider_tests {
                 // but that is cargo's complaint to make, not ours.
                 Err(_) => continue,
             };
-            if !src.contains("Client::try_default") {
+            // Since 1.65.0 a binary builds its client with
+            // `spdk_csi_driver::kube_client()`, which installs the provider
+            // itself; the order is still held here for the binary's own
+            // earlier TLS use.
+            if !src.contains("::kube_client()") {
                 continue;
             }
             checked += 1;
@@ -202,7 +305,7 @@ mod crypto_provider_tests {
                      process-level CryptoProvider' (the 1.26.0/1.27.0 regression)"
                 )
             });
-            let client = src.find("Client::try_default").expect("checked above");
+            let client = src.find("::kube_client()").expect("checked above");
             assert!(
                 install < client,
                 "{path} installs the crypto provider AFTER building its kube client — the panic \
