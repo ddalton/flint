@@ -2121,6 +2121,23 @@ impl SpdkCsiDriver {
         // and whether the assembly's record write below may fail.
         let barrier = self.membership_barrier_active().await?;
 
+        // A leg on this node is judged only once its lvstore has loaded.
+        // After an spdk-tgt restart the node agent re-creates the disk bdev
+        // and examine loads the lvstore, up to a minute later, and a local
+        // leg looked up before that reads as missing. Without the barrier
+        // the F36c defer held such a stage back (the missing leg is the
+        // writer's); with it nothing did: the raid assembled without the
+        // leg, which stayed out until the next stage, and the standby
+        // admission below failed on the same lookup (gate1650, 2026-12-07:
+        // a 3-replica volume left on two legs after drill 2.2a). Waiting
+        // only delays the assembly; an lvstore still absent at the deadline
+        // leaves its leg to be judged missing, as before.
+        let local_lvstores = local_lvstores_to_await(replicas, current_node);
+        if !local_lvstores.is_empty() {
+            self.wait_for_local_lvstores(volume_id, &local_lvstores, LOCAL_LVSTORE_WAIT)
+                .await;
+        }
+
         // Staging is sync-state-aware (incremental-rebuild phase 4). A
         // record-STALE leg is excluded whether or not the volume has epoch
         // history (2026-10-27). The epoch gate this replaced ("without
@@ -3531,6 +3548,58 @@ impl SpdkCsiDriver {
         Ok(())
     }
 
+    /// Wait, at most `budget`, until every lvstore in `names` is loaded on
+    /// this node's spdk-tgt (see `create_raid_from_replicas`). Returns the
+    /// ones still absent at the deadline; a failed query counts as absent.
+    async fn wait_for_local_lvstores(
+        &self,
+        volume_id: &str,
+        names: &[String],
+        budget: std::time::Duration,
+    ) -> Vec<String> {
+        let start = std::time::Instant::now();
+        let payload = json!({ "method": "bdev_lvol_get_lvstores" });
+        let mut waited = false;
+        loop {
+            let absent = match self.call_node_agent(&self.node_id, "/api/spdk/rpc", &payload).await {
+                Ok(response) => lvstores_not_loaded(names, &response),
+                Err(_) => names.to_vec(),
+            };
+            if absent.is_empty() {
+                if waited {
+                    println!(
+                        "✅ [DRIVER] Local lvstore(s) loaded after {:.1}s; judging the local legs of {}",
+                        start.elapsed().as_secs_f64(),
+                        volume_id
+                    );
+                }
+                return absent;
+            }
+            if start.elapsed() >= budget {
+                println!(
+                    "⚠️ [DRIVER] Local lvstore(s) {:?} still not loaded after {}s; the local legs of {} \
+                     are judged without them",
+                    absent,
+                    budget.as_secs(),
+                    volume_id
+                );
+                return absent;
+            }
+            if !waited {
+                println!(
+                    "⏳ [DRIVER] Local lvstore(s) {:?} not loaded yet (spdk-tgt restarted?); waiting up \
+                     to {}s before judging the local legs of {}",
+                    absent,
+                    budget.as_secs(),
+                    volume_id
+                );
+                waited = true;
+            }
+            let _ = self.wait_for_examine().await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
     /// Fetch the raid bdev record by name on the local SPDK, if present.
     async fn get_raid_bdev(
         &self,
@@ -4295,6 +4364,33 @@ pub fn is_pv_not_found(e: &(dyn std::error::Error + Send + Sync + 'static)) -> b
     e.downcast_ref::<PvNotFound>().is_some()
 }
 
+/// How long a stage waits for this node's lvstores before it judges a local
+/// leg (`create_raid_from_replicas`). The restart gate saw a node's disk bdev
+/// come back about 50 s after its spdk-tgt was killed (gate1650, drill 1.9).
+const LOCAL_LVSTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The lvstores on `node` that hold a leg in `replicas`, each once, in order.
+fn local_lvstores_to_await(replicas: &[ReplicaInfo], node: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in replicas.iter().filter(|r| r.node_name == node && !r.lvs_name.is_empty()) {
+        if !out.contains(&r.lvs_name) {
+            out.push(r.lvs_name.clone());
+        }
+    }
+    out
+}
+
+/// Of `want`, the lvstores a `bdev_lvol_get_lvstores` response does not list.
+/// A response without a result list lists none.
+fn lvstores_not_loaded(want: &[String], response: &Value) -> Vec<String> {
+    let loaded: Vec<&str> = response
+        .get("result")
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|l| l.get("name").and_then(|n| n.as_str())).collect())
+        .unwrap_or_default();
+    want.iter().filter(|w| !loaded.contains(&w.as_str())).cloned().collect()
+}
+
 /// Volume information
 #[derive(Debug, Clone)]
 pub struct VolumeInfo {
@@ -4831,5 +4927,50 @@ mod all_legs_tests {
     async fn a_failed_leg_returns_the_legs_that_succeeded() {
         let legs = (0..4).map(|i| async move { if i % 2 == 1 { Err(format!("leg {i}")) } else { Ok(i) } });
         assert_eq!(all_legs(legs).await, Err((1, "leg 1".to_string(), vec![0, 2])));
+    }
+}
+
+#[cfg(test)]
+mod local_lvstore_wait_tests {
+    use super::{local_lvstores_to_await, lvstores_not_loaded};
+    use crate::minimal_models::ReplicaInfo;
+    use serde_json::json;
+
+    fn leg(node: &str, lvs: &str) -> ReplicaInfo {
+        ReplicaInfo {
+            node_name: node.to_string(),
+            node_uid: String::new(),
+            disk_pci_address: String::new(),
+            lvol_uuid: format!("{node}-{lvs}-lvol"),
+            lvol_name: String::new(),
+            lvs_name: lvs.to_string(),
+            nqn: None,
+            target_ip: None,
+            target_port: None,
+            health: "online".to_string(),
+        }
+    }
+
+    // gate1650 2.2a: the raid host's own leg must be waited for; the remote
+    // legs' lvstores are not this node's to wait on.
+    #[test]
+    fn a_stage_waits_only_for_this_nodes_lvstores_each_once() {
+        let legs = [leg("a", "lvs_a0"), leg("b", "lvs_b0"), leg("a", "lvs_a1"), leg("a", "lvs_a0"), leg("c", "lvs_c0")];
+        assert_eq!(local_lvstores_to_await(&legs, "a"), vec!["lvs_a0", "lvs_a1"]);
+        assert!(local_lvstores_to_await(&legs, "z").is_empty());
+        assert!(local_lvstores_to_await(&[leg("a", "")], "a").is_empty());
+    }
+
+    // The response the stage saw right after the restart: no lvstore yet.
+    #[test]
+    fn an_lvstore_counts_as_loaded_only_when_listed() {
+        let want = vec!["lvs_a0".to_string(), "lvs_a1".to_string()];
+        assert_eq!(lvstores_not_loaded(&want, &json!({"result": []})), want);
+        assert_eq!(
+            lvstores_not_loaded(&want, &json!({"result": [{"name": "lvs_a1"}, {"name": "lvs_x"}]})),
+            vec!["lvs_a0"]
+        );
+        assert!(lvstores_not_loaded(&want, &json!({"result": [{"name": "lvs_a0"}, {"name": "lvs_a1"}]})).is_empty());
+        assert_eq!(lvstores_not_loaded(&want, &json!({"error": "spdk-tgt not up"})), want);
     }
 }
