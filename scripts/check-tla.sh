@@ -156,18 +156,23 @@
 # automatic arms the model previously idealized away while claiming
 # correspondence; constants GateDeadline/StaleFloor/MonitorCurrent):
 #   10a. FlintReplicationGateReal.cfg    strict — BOTH shipped arms ON
-#      (the gate's 180s defer deadline + the 2-base-floor forced-stale
-#      admission): InvCore (everything except Inv_NoFalseRisk, which
-#      only the idealization satisfies) + post-storm liveness must HOLD
-#      over the mixed insync+stale serving states.
+#      (the gate's 180s defer deadline + the forced-stale admission):
+#      InvCore (everything except Inv_NoFalseRisk, which only the
+#      idealization satisfies) + Inv_StaleServesAlone + post-storm
+#      liveness must HOLD over the forced-stale serving states.
 #   10b. FlintReplicationGateRealHollow.cfg GateDeadline teeth — TLC must
 #      FIND Inv_NoFalseRisk violated: the deadline arm excuses a merely
 #      BLACKHOLED (recoverable) writer — the hollow risk the code
 #      deliberately trades for "Never hang" (drill 2.4).
 #   10c. FlintReplicationGateRealStale.cfg StaleFloor teeth — TLC must
 #      FIND Inv_NoStaleServe violated: a record-Stale leg auto-admitted
-#      beside the in-sync survivor, gate reads Proceed, NO risk marker
-#      (only the StaleReplicaAdmitted event).
+#      with no in-sync leg attached, serving alone, gate reads Proceed,
+#      NO risk marker (only the StaleReplicaAdmitted event).
+#   10c'. FlintReplicationGateRealStaleMix.cfg the fill's teeth (2026-12-07)
+#      — with StaleFloorMixes (the fill to two bases as it shipped until
+#      then) TLC must FIND Inv_StaleServesAlone violated: the stale leg
+#      admitted BESIDE the in-sync survivor, a mix raid1 serves reads from
+#      (on EC2 the stage's fsck wrote its repair of that mix to both legs).
 #   10d. FlintReplicationMonitorLag.cfg   MonitorCurrent=FALSE teeth —
 #      TLC must FIND the one-monitor-tick silent stale-read: a
 #      deconfigured-not-yet-marked leg recovers and re-enters a fresh
@@ -635,7 +640,8 @@ liveness_mutation_run FlintReplication FlintReplicationP4.cfg "P4 mutation (Spec
 strict_run FlintReplication FlintReplicationGateReal.cfg "availability envelope strict (GateDeadline+StaleFloor: the shipped NodeStage arms)"
 
 mutation_run FlintReplication FlintReplicationGateRealHollow.cfg "deadline-arm teeth (GateDeadline: hollow risk excused on transient evidence)" "Inv_NoFalseRisk"
-mutation_run FlintReplication FlintReplicationGateRealStale.cfg "forced-stale teeth (StaleFloor: stale leg served beside a survivor, no marker)" "Inv_NoStaleServe"
+mutation_run FlintReplication FlintReplicationGateRealStale.cfg "forced-stale teeth (StaleFloor: a stale leg served alone, no marker)" "Inv_NoStaleServe"
+mutation_run FlintReplication FlintReplicationGateRealStaleMix.cfg "the fill's teeth (StaleFloorMixes: a stale leg served beside the in-sync survivor, as shipped until 2026-12-07)" "Inv_StaleServesAlone"
 mutation_run FlintReplication FlintReplicationMonitorLag.cfg "record-currency-axiom teeth (MonitorCurrent=FALSE: the one-tick stale-read window)" "Inv_NoSilentLoss"
 
 strict_run FlintReplication FlintReplicationMaint.cfg "maintenance strict breadth (drain+barrier+lease, rolls enabled)"
@@ -1002,7 +1008,7 @@ liveness_mutation_run FlintLocalLeg FlintLocalLegF36Only.cfg "F36 sees local bas
 strict_run FlintLocalLeg FlintLocalLegFixed.cfg "local stale leg fixed (membership check before the revert + precise clear_head_sb), 2 legs, liveness included"
 mutation_run FlintLocalLeg FlintLocalLegDeleteOnline.cfg "fixed but the precise path's phantom-delete loop deletes the online raid" "Inv"
 mutation_run FlintLocalLeg FlintLocalLegShipped3.cfg "SHIPPED local stale leg, 3 legs" "Inv"
-strict_run FlintLocalLeg FlintLocalLegFixed3.cfg "local stale leg fixed, 3 legs (fill-to-two with stale legs), liveness included"
+strict_run FlintLocalLeg FlintLocalLegFixed3.cfg "local stale leg fixed, 3 legs (a stale leg serves only alone), liveness included"
 
 mutation_run FlintClaims FlintClaimsNoGrace.cfg "F50 mutation (MarkerGrace=FALSE: scrub under a live window, cold admission)" "Inv_NoColdAdmission"
 

@@ -2675,18 +2675,22 @@ impl SpdkCsiDriver {
             }
         }
 
-        // Last-resort fallback: if exclusions left us below the 2-base
-        // minimum, admit stale replicas rather than brick the volume —
-        // exactly the pre-phase-4 behavior, still surfaced loudly via the
-        // StaleReplicaAdmitted event below.
+        // Last-resort fallback: with NO leg attached, admit ONE stale
+        // replica rather than brick the volume, surfaced loudly via the
+        // StaleReplicaAdmitted event below. Never beside an attached leg:
+        // raid1 would serve a mix of the two images, and the stage's fsck
+        // writes its "repair" of that mix to both legs (the in-sync copy
+        // included). See replica_sync::forced_stale_quota. This filled to
+        // two bases while assembly needed two; one assembles since ea948edb.
         let mut forced_stale: Vec<String> = Vec::new();
-        if base_bdevs.len() < 2 && !excluded_stale.is_empty() {
+        let forced_quota = crate::replica_sync::forced_stale_quota(base_bdevs.len());
+        if forced_quota > 0 && !excluded_stale.is_empty() {
             println!(
-                "⚠️ [DRIVER] Below the 2-base minimum with stale replicas excluded — \
-                 forced stale admission (divergence hazard, evented)"
+                "⚠️ [DRIVER] No attachable in-sync leg with stale replicas excluded — \
+                 forced stale admission of one leg, serving alone (missed-tail hazard, evented)"
             );
             for (i, replica) in &excluded_stale {
-                if base_bdevs.len() >= 2 {
+                if forced_stale.len() >= forced_quota {
                     break;
                 }
                 // Audit 2026-07-29 (the model's StaleFloor pool guards):
@@ -2702,8 +2706,7 @@ impl SpdkCsiDriver {
                 // address order). This fallback trades a missed TAIL for
                 // availability; those heads are not a tail
                 // (Inv_NoVirginServing: EmptyHeadRestore, EmptyHeadU11).
-                // One loop covers both the pool fill and the last-resort
-                // single-leg serve.
+                // The loop now serves only the last-resort single leg.
                 let rec = record.as_ref().and_then(|r| r.get(&replica.lvol_uuid));
                 let now = crate::replica_sync::now_rfc3339();
                 if !crate::replica_sync::forced_stale_admissible(rec, &now) {

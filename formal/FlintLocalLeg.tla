@@ -16,8 +16,9 @@
 (*   - the raid is the live consumer raid: its configured bases are       *)
 (*     `members`; a write lands on every member and is acked;             *)
 (*   - stage assembles the record-in_sync legs, admits standbys (final    *)
-(*     delta), and the forced-stale fallback (driver.rs:2587) fills to two *)
-(*     bases with record-STALE legs, which stay Stale;                    *)
+(*     delta), and with no leg attached the forced-stale fallback serves *)
+(*     ONE record-STALE leg alone, which stays Stale (2026-12-07: it filled *)
+(*     to two bases until then, a stale leg beside an attached one);      *)
 (*   - a member's path can fail: the raid drops it, the record still says *)
 (*     in_sync until the health monitor marks it (the detection lag).  The *)
 (*     record converges before the next assembly (Unstage waits for it):  *)
@@ -53,7 +54,11 @@ CONSTANTS
   Legs,              \* e.g. {a, b} or {a, b, c}; leg l lives on node l
   Spare,             \* a node with no leg (the consumer may stage there)
   MaxWrites, MaxFaults, MaxStages,
-  ClearSbPrecise, F36SeesLocal, DeleteSkipsOnline
+  ClearSbPrecise, F36SeesLocal, DeleteSkipsOnline,
+  StageFillsToTwo    \* TRUE = the forced-stale fallback as it shipped until
+                     \* 2026-12-07: below two bases it filled to two with
+                     \* stale legs, beside an attached one.  FALSE = the fix:
+                     \* one stale leg, alone, only when no base attached.
 
 ASSUME Spare \notin Legs
 
@@ -146,10 +151,12 @@ Unstage ==
 
 \* NodeStage on node n (the consumer may have moved): in_sync legs attach
 \* (one may fail to attach: `drop`), standbys are admitted with the final
-\* delta, and if fewer than two bases result the forced-stale fallback adds
-\* record-Stale legs with a built head (never an empty one, 4dfd3878) — they
-\* stay Stale.  The record marks a left-out in_sync leg stale
-\* (record_assembly_sync_state).  Admission needs a source.
+\* delta, and if no base results the forced-stale fallback adds ONE
+\* record-Stale leg with a built head (never an empty one, 4dfd3878), which
+\* serves alone and stays Stale (replica_sync::forced_stale_quota; until
+\* 2026-12-07 it filled to two bases, beside an attached leg: StageFillsToTwo).  The record
+\* marks a left-out in_sync leg stale (record_assembly_sync_state).
+\* Admission needs a source.
 Stage(n) ==
   /\ ~staged /\ stages < MaxStages
   /\ \E drop \in SUBSET InSync, forced \in SUBSET {l \in Legs : state[l] = "stale"} :
@@ -159,8 +166,9 @@ Stage(n) ==
        IN /\ Cardinality(drop) <= 1
           /\ base \cup forced # {}
           /\ \A l \in forced : content[l] # {} /\ session[l] = "idle"
-          /\ forced # {} => Cardinality(base) < 2
-          /\ Cardinality(base \cup forced) <= 2 \/ forced = {}
+          /\ forced # {} => (IF StageFillsToTwo
+                              THEN Cardinality(base) < 2 /\ Cardinality(base \cup forced) <= 2
+                              ELSE base = {} /\ Cardinality(forced) = 1)
           /\ members' = base \cup forced
           /\ content' = [l \in Legs |-> IF l \in stand
                                           THEN content[CHOOSE s \in attach : TRUE]

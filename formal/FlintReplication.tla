@@ -402,6 +402,16 @@ CONSTANTS
                \* risk annotation when the gate read Proceed.  FALSE =
                \* the idealization every legacy cfg checked (stale
                \* service strictly via the LastResortServe runbook).
+  StaleFloorMixes, \* 2026-12-07: TRUE = the fallback's fill as it shipped
+               \* until then: below 2 attached in-sync bases it admitted
+               \* stale legs up to two bases, so a record-Stale leg served
+               \* BESIDE an in-sync survivor.  raid1 reads from either; on
+               \* EC2 the stage's fsck read that mix (the root directory
+               \* from one leg, the inode table from the other), cleared
+               \* every entry and wrote the repair to both legs.  FALSE =
+               \* the fix (replica_sync::forced_stale_quota): ONE stale
+               \* leg, alone, only when no in-sync leg attached.  Moot
+               \* when StaleFloor = FALSE.
   MonitorCurrent, \* THE RECORD-CURRENCY AXIOM (2026-07-29: previously
                \* misdocumented as "SPDK raid1 examine" — the shipped
                \* code creates every raid with superblock:false and
@@ -2155,9 +2165,14 @@ Assemble ==
            \* stale members serve either way (knowingly behind).
            Kept == (IF MonitorCurrent THEN NewestOf(AIn) ELSE AIn) \cup ASt
        IN
-       \* The 2-base floor: stale material only while in-sync attachers
-       \* are short of 2, and never past 2 bases.
-       /\ ((~NoEnforce /\ ASt # {}) => (Cardinality(AIn) < 2 /\ Cardinality(A) <= 2))
+       \* The floor.  StaleFloorMixes (as shipped until 2026-12-07): stale
+       \* material while in-sync attachers are short of 2, never past 2
+       \* bases.  The fix: one stale leg, alone, and only when no in-sync
+       \* leg attached (replica_sync::forced_stale_quota).
+       /\ ((~NoEnforce /\ ASt # {}) =>
+             (IF StaleFloorMixes
+              THEN Cardinality(AIn) < 2 /\ Cardinality(A) <= 2
+              ELSE AIn = {} /\ Cardinality(A) = 1))
        /\ \/ /\ writerSet \subseteq A
              /\ UNCHANGED <<riskSurfaced, falseRisk, bounceRisk>>
           \/ /\ GateStrict
@@ -4463,6 +4478,18 @@ Inv_NoFalseRisk == ~falseRisk
 \* StaleReplicaAdmitted event).  Its violation trace is the reachability
 \* proof for every StaleServed exemption above.
 Inv_NoStaleServe == ~StaleServed
+
+\* 2026-12-07 (EC2, the unstage drill): a forced-stale member serves ALONE.
+\* raid1 reads from any member, so a stale leg beside another serves
+\* neither image: the stage's fsck read the root directory from the
+\* in-sync leg and the inode table from the stale one, cleared every
+\* entry, and wrote that to both legs.  The content invariants cannot see
+\* it: they exempt the stale leg per leg, and content here is a write
+\* set, not a filesystem.  This names the shape.  The fill to two
+\* (StaleFloorMixes) must violate it: GateRealStaleMix.  Not in InvCore:
+\* NoEnforce (attach everything) serves stale legs beside in-sync ones
+\* by design.
+Inv_StaleServesAlone == \A l \in serving : state[l] = "stale" => serving = {l}
 
 \* THE EMPTY-HEAD THEOREM (ModelVirgin worlds): no raid member is a head that
 \* was recreated empty and never admitted — a restore placeholder, a U11

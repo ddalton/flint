@@ -442,6 +442,12 @@ path observed live. June's "data intact" ran through standby admission
 yet for the 7b-2 trigger loop; (2) 7b-2 should consider a per-volume
 policy preferring unavailability over stale admission once hot rejoin
 owns the heal path.
+*Update 2026-12-07:* the mix is gone. With catch-up enabled, a restage
+on EC2 right after a leg was recorded stale (before its heal) hit the
+same fallback beside the in-sync leg; the stage's `fsck -fp` read that
+mix and wrote its repair to both legs, emptying the filesystem. The
+fallback now admits one stale replica only when no leg attached, serving
+alone (`replica_sync::forced_stale_quota`; CHANGELOG).
 
 **Cluster left standing for 7b-1.** kubeconfig `/tmp/trove-aws-kc-runj`
 (copied to `tests/system/config/kubeconfig`); controller env pinned:

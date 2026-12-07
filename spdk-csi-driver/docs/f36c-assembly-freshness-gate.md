@@ -150,8 +150,9 @@ the just-admitted chaser.
      outage; it never manufactures an indefinite one (the 2.4
      regression).
 5. **Ordering vs forced-stale admission:** the gate evaluates BEFORE
-   the below-2-base forced-stale block in
-   `create_raid_from_replicas` — forced stale admission is legal
+   the forced-stale block in `create_raid_from_replicas` (one stale
+   leg, alone, only when no leg attached; until 2026-12-07 it filled
+   to two bases, beside an in-sync leg) — forced stale admission is legal
    only in the permanent branch, otherwise a Stale leg rides in
    underneath the gate while it defers.
 6. **Prereqs (verified at implementation):** node-plugin RBAC already
