@@ -1,0 +1,15 @@
+RUN Rec_R3f1e2_lost 2026-12-06T02:52:58Z vc0101 | tla-mc 0.4.1 | FlintCatchupSG 996fb5ae cfg 19ef01dd FlintCatchupSGSymV.tla 564c9c54 | -compile -workers 36 -fpmem 12000 -queue-mem 6000 -metadir /tmp/ddalton-sg/Rec_R3f1e2_lost FlintCatchupSGSymV.tla | expect pass
+DONE Rec_R3f1e2_lost rc=0 wall=65s | 8941997 states generated, 2568273 distinct states found. Depth 31 | Model checking completed. No error has been found. | expect pass
+RUN Rec_R3f1e2_crash 2026-12-06T02:54:04Z vc0101 | tla-mc 0.4.1 | FlintCatchupSG 996fb5ae cfg 7cfe0f32 FlintCatchupSGSymV.tla 564c9c54 | -compile -workers 36 -fpmem 12000 -queue-mem 6000 -metadir /tmp/ddalton-sg/Rec_R3f1e2_crash FlintCatchupSGSymV.tla | expect pass
+DONE Rec_R3f1e2_crash rc=0 wall=73s | 21500372 states generated, 5354255 distinct states found. Depth 35 | Model checking completed. No error has been found. | expect pass
+RUN Rec_R3f1e2_zombie 2026-12-06T02:55:17Z vc0101 | tla-mc 0.4.1 | FlintCatchupSG 996fb5ae cfg 122d2b8c FlintCatchupSGSymV.tla 564c9c54 | -compile -workers 36 -fpmem 12000 -queue-mem 6000 -metadir /tmp/ddalton-sg/Rec_R3f1e2_zombie FlintCatchupSGSymV.tla | expect pass
+DONE Rec_R3f1e2_zombie rc=0 wall=111s | 45325977 states generated, 12083077 distinct states found. Depth 41 | Model checking completed. No error has been found. | expect pass
+RUN Rec_R3f2e2_lost 2026-12-06T02:57:08Z vc0101 | tla-mc 0.4.1 | FlintCatchupSG 996fb5ae cfg 4c237307 FlintCatchupSGSymV.tla 564c9c54 | -compile -workers 36 -fpmem 12000 -queue-mem 6000 -metadir /tmp/ddalton-sg/Rec_R3f2e2_lost FlintCatchupSGSymV.tla | expect pass
+DONE Rec_R3f2e2_lost rc=0 wall=166s | 91232190 states generated, 24114062 distinct states found. Depth 38 | Model checking completed. No error has been found. | expect pass
+BATCHR DONE 2026-12-06T02:59:54Z
+RUN Rec_R3f2e2_crash 2026-12-06T02:56:02Z vc0131 | tla-mc 0.4.1 | FlintCatchupSG 996fb5ae cfg 140110f3 FlintCatchupSGSymV.tla 564c9c54 | -workers 36 -fpmem 12000 -queue-mem 6000 -metadir /tmp/ddalton-sg/Rec_R3f2e2_crash FlintCatchupSGSymV.tla | expect pass
+DONE Rec_R3f2e2_crash rc=0 wall=522s | 211972485 states generated, 48916397 distinct states found. Depth 41 | Model checking completed. No error has been found. | expect pass
+BATCHR DONE 2026-12-06T03:04:44Z
+RUN Rec_R3f2e2_zombie 2026-12-06T02:56:03Z vc0132 | tla-mc 0.4.1 | FlintCatchupSG 996fb5ae cfg 92e91e30 FlintCatchupSGSymV.tla 564c9c54 | -workers 36 -fpmem 12000 -queue-mem 6000 -metadir /tmp/ddalton-sg/Rec_R3f2e2_zombie FlintCatchupSGSymV.tla | expect pass
+DONE Rec_R3f2e2_zombie rc=0 wall=964s | 340583600 states generated, 86153537 distinct states found. Depth 47 | Model checking completed. No error has been found. | expect pass
+BATCHR DONE 2026-12-06T03:12:07Z

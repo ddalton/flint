@@ -2193,6 +2193,26 @@ and it goes"). The resize generalization (revs 19 and 20, PR 88's
 Finding 3, a stage falling back to a record a majority release left
 unwritten, cannot arise here: the record is written at every loss.
 
+**Checked on the final rules (2026-12-06).** §5 ran arm (b) on rev 13.
+On rev 17's final setting (`FlintCatchupSG` rev 20 with resize off, which
+is rev 17 exactly; `Stamp` off, `AckAfterMark` on, the defer dropped), the
+record shape holds `Inv_NoNewLoss`, `Inv_MembersHold` and `Inv_RaidHolds`
+over the full space on the lost mark, the consumer crash and the zombie
+move. That covers two and three replicas, one and two failures, and two
+and three epochs; the largest pass is 8,803,835,162 states (three
+replicas, two failures, the zombie move). The same arms without the
+barrier fail `Inv_NoNewLoss` at depth 6 or 7. Results, inputs and md5s:
+`formal/results/2026-12-06-record-shape/RESULTS.md`. Two things are not
+covered:
+- **Resize.** SG's resize is the stamp shape's: a leg's grow ends by
+  moving the stamp, and the leg-size guard is on the stamped stages only.
+  With the stamp off, every stage attaches a short leg at depth 4. This
+  shape's resize needs its own arm, which is item 7 for this shape.
+- **The unstage capture.** The model's capture marks every in-sync leg
+  the raid lacks, the last one too, which the shipped capture's gate
+  rules out. So the arms run with it off. Under record-before-ack its
+  marks are redundant.
+
 **SPDK** (series patch 0014):
 - **Create.** `bdev_raid_create` takes `membership_barrier` (raid1 only)
   and `barrier_hold_ms`.
