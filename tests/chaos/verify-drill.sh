@@ -180,9 +180,18 @@ if [ -n "$NFS_POD_CUR" ]; then
     || rm -f "$ART/nfs-server-previous.log"
 fi
 # Errors mentioning our volume in the final 60s = unresolved at drill end.
+# A lookup that finds nothing is not one: the driver probes subsystems by NQN
+# (nvmeof_export.rs get_subsystem, e.g. a leg's legacy "nfs-server-<pv>_N"
+# export) and reads a miss as "absent", but the transport still logs the
+# failed RPC at ERROR. SPDK v26.05 answered "-19 No such device", which names
+# no volume; v26.09 (spdk-tgt 1.8.0 on) answers "Subsystem with NQN '<nqn>'
+# not found", and the NQN names the volume, so the scan counted every miss
+# (gate1650, 2026-12-07: drills 2.2a and 1.9). Only that exact miss is
+# dropped; every other error naming the volume still counts.
+LOOKUP_MISS="nvmf_get_subsystems.*Subsystem with NQN '[^']*' not found"
 VOLID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null || echo "$PV")
 CUTOFF=$(( $(epoch) - 60 ))
-RECENT_ERR=$(grep -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | tail -20 || true)
+RECENT_ERR=$(grep -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | grep -vE "$LOOKUP_MISS" | tail -20 || true)
 if [ -n "$RECENT_ERR" ]; then
   # crude recency filter: driver logs carry RFC3339 timestamps at line start
   LAST_TS=$(echo "$RECENT_ERR" | tail -1 | grep -oE '^[0-9T:.-]+Z' || true)

@@ -75,6 +75,17 @@ covered by the stability guarantee.
   is removed; the expand is refused while a leg lags, so the volume
   grows at its next stage. No write is lost.
 
+  A stage now waits up to 60 s for the lvstores of its node's legs
+  before it judges them. Without the barrier the freshness defer held
+  back a stage whose writer's leg was missing; with the barrier it does
+  not, and the restart gate (2026-12-07) found what that wait had
+  covered: after spdk-tgt restarted on the node serving a volume, the
+  stage ran before the node's lvstore had loaded, read the local leg as
+  missing and assembled the raid without it. The leg stayed out until
+  the next stage, so a 3-replica volume ran on two, and a later loss of
+  both remote legs stalled its writes for 60 s instead of 5 s. No
+  acknowledged write was at risk.
+
   Tests:
   - `bdev_raid_ut` and `raid1_ut` (16 and 6 tests, valgrind clean) and
     every suite `spdk-patches.sh test` runs;
