@@ -134,6 +134,16 @@ old consumer's path. With `CONTROL=1` and `HELM_EXTRA="--set
 driver.membershipBarrier=disabled"`, it runs as a control: it passes when
 its checks catch the missing barrier.
 
+`cluster-barrier-drill.sh` runs the same two drills on a real multi-node
+cluster (written for a trove EC2 cluster: separate hosts and kernels,
+NVMe-oF over the network), at two or three replicas (`REPLICAS`), and adds
+what kind cannot reach (`DRILLS`): two legs cut at once (`record2`), the leg
+back before the record (`rejoin`), the node agent killed while writes are
+held (`agentrestart`), a pod deleted while writeback is held (`unstage`),
+and an online resize (`resize`). `CONTROL=1` with the barrier disabled is
+the control, as on kind. Its header lists what it needs and how it reaches
+a node.
+
 ### Pre-requisites
 
 Both StorageClasses must exist before running:

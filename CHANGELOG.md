@@ -65,8 +65,15 @@ covered by the stability guarantee.
   the resize at three replicas is queued. The shape is also proved safe
   in TLAPS for any number of replicas, with the crash and the zombie move
   on (resize model-checked only).
-  Drilled on kind, with a control run without the barrier; not yet on
-  separate hosts.
+  Drilled on kind and on EC2, each with a control run without the
+  barrier.
+
+  A known limit, in SPDK and not fixed here: `raid1_resize` sizes the
+  array from every base whose descriptor is open, and a lost base under
+  the hold keeps its descriptor open. A grow requested while writes are
+  held keeps the old size, and nothing re-runs the resize when the base
+  is removed; the expand is refused while a leg lags, so the volume
+  grows at its next stage. No write is lost.
 
   Tests:
   - `bdev_raid_ut` and `raid1_ut` (16 and 6 tests, valgrind clean) and
@@ -95,6 +102,30 @@ covered by the stability guarantee.
       still called the cut leg in sync.
     - **fenced:** 32,014 of the 35,460 writes the old consumer
       acknowledged were missing on the new node.
+  - `tests/system/cluster-barrier-drill.sh` on EC2 (2026-12-07; five
+    i4i.xlarge spot nodes, instance-store NVMe), at two and three
+    replicas:
+    - **record:** one leg cut, and at three replicas two legs cut at
+      once. The raid counted the loss about 39 s after the cut, no write
+      was acknowledged while the record was frozen, every cut leg read
+      stale once it thawed, the held writes completed 1 to 5 s after the
+      thaw, and every acknowledged write read back.
+    - **fenced:** no write was acknowledged after the old consumer's
+      first error, and every write it had acknowledged (7,465 at three
+      replicas) read back on the new node, through the moved pod and
+      through a fresh stage.
+    - **edge cases:** with the cut leg back before the record, the loss
+      stayed unconfirmed and the writes held. With the node agent
+      SIGKILLed while writes were held, spdk-tgt kept the hold and the
+      restarted agent recorded the loss and released them. With the pod
+      deleted while writeback was held, the unstage waited and then
+      completed, and the restaged volume read back whole (after the fix
+      below). An online grow from 1 Gi to 2 Gi kept every file.
+    - **the control** caught the missing barrier in every drill: 3,131,
+      3,186 and 3,239 writes were acknowledged while the record still
+      called a cut leg in sync, and 38,989 of 46,545 (three replicas) and
+      40,994 of 48,202 (two replicas) acknowledged writes were missing on
+      the new node.
 
 ### Fixed
 
