@@ -9,13 +9,34 @@ next release.
 
 | Leg | Script | What runs |
 |---|---|---|
-| `spdk` | `tests/system/kind-spdk.sh` | Chainsaw `standard`, `clean-shutdown`, `replica-rebuild`, and the barrier drill (an NVMe-oF cut, a kubelet stop under the out-of-service taint), over a loop device on a sparse file |
+| `spdk` | `tests/system/kind-spdk.sh SYS_RW=1` | Chainsaw `standard`, `clean-shutdown`, `replica-rebuild` |
+| `barrier` | `tests/system/kind-spdk.sh SUITES=barrier` | the raid1 membership barrier drill (an NVMe-oF cut under a frozen sync record; a kubelet stop under the out-of-service taint), with `/sys` read-only, as it was checked |
 | `sanity` | `tests/sanity/kind-sanity.sh` | csi-sanity, passes `raw-r1 raw-r3 shim-r1 shim-r3` |
 | `pnfs` | `tests/system/kind-nfs-only.sh PNFS=1` | the pNFS suite (AUTH_SYS) |
 
 The images are built once per run, as published (`cargo zigbuild`, musl,
 `Dockerfile.*.prebuilt`), and every leg runs them with `BUILD=0`. Each leg
 gets its own throwaway kind cluster, named `nightly-<leg>`.
+
+**The SPDK legs' disk.** With `SPDK_DISK_SERIAL` set, they run on the whole
+disk with that serial, which every SPDK leg WIPES (found by serial: NVMe
+device names can swap across reboots). Unset, they run on a loop device over
+a sparse file in `$WORK`.
+
+**Two kind traps the SPDK legs work around** (tests/system/README.md, "single-host
+limits"; tests/sanity/README.md):
+
+- `SYS_RW=1` remounts each kind node's `/sys` read-write, as a real node's
+  privileged pod has it. Read-only, an unstage's `nvme disconnect` fails
+  silently, the controller keeps reconnecting until `ctrl_loss_tmo`, and the
+  next node's connect of that volume is refused: the second pod of
+  snapshot-restore, pvc-clone and volume-expansion, and the clean-shutdown
+  remount, then never start.
+- The host's `nvme_core io_timeout` is raised to 600 s for the SPDK legs and
+  restored after. On kind a kernel NVMe/TCP controller that resets never
+  reconnects (the reconnect runs in the host's network namespace), so any
+  fault that stalls I/O past the 30 s default loses the path for good, where
+  a real node reconnects.
 
 **csi-sanity always runs every spec**, so its leg compares instead of
 trusting an exit code: it fails on a failed spec that

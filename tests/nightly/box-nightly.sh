@@ -37,7 +37,11 @@
 #      ($HOME/nightly/ctx; SRC and CTX stay under $HOME, where a
 #      snap-packaged docker can read a build context)  REF (main)
 #      LEGS ("spdk barrier sanity pnfs")  FORCE (0; 1 = run even if the last run
-#      tested this commit)  SPDK_DISK_SIZE (60G)  MIN_ROOT_GB (15)
+#      tested this commit)  SPDK_DISK_SERIAL (unset: the SPDK legs run on a
+#      loop device over a sparse file of SPDK_DISK_SIZE, 60G, in $WORK; set:
+#      on the whole disk with that serial, found by serial because device
+#      names can change across reboots, and WIPED by every SPDK leg)
+#      MIN_ROOT_GB (15)
 #      MIN_WORK_GB (60)  KEEP_RESULTS (30)  MAX_TARGET_GB (60)
 #      NVME_IO_TIMEOUT (600: the host's nvme_core io_timeout during the SPDK
 #      legs; restored after. On kind a kernel NVMe/TCP controller that resets
@@ -120,8 +124,15 @@ restore_io_timeout() {
   sudo -n tee "$IO_TIMEOUT" < "$WORK/io_timeout.saved" >/dev/null && rm -f "$WORK/io_timeout.saved"
 }
 restore_io_timeout   # a killed run's
+SPDK_DISK=""
+if [ -n "${SPDK_DISK_SERIAL:-}" ]; then
+  SPDK_DISK=$(lsblk -dnpo NAME,SERIAL | awk -v s="$SPDK_DISK_SERIAL" '$2 == s { print $1 }')
+  [ -n "$SPDK_DISK" ] || refuse "no disk has the serial $SPDK_DISK_SERIAL (SPDK_DISK_SERIAL)"
+fi
+# The rig's volume group on our own disk is a killed run's (kind-spdk.sh
+# removes it); on any other device it is another rig's.
 pv=$(sudo -n pvs --noheadings -o pv_name -S "vg_name=$VG" 2>/dev/null | tr -d ' ')
-[ -z "$pv" ] || refuse "volume group $VG is on $pv, not on this runner's loop device"
+[ -z "$pv" ] || [ "$pv" = "$SPDK_DISK" ] || refuse "volume group $VG is on $pv, not on this runner's disk"
 [ "$(gb_free /)" -ge "$MIN_ROOT_GB" ] || refuse "/ has $(gb_free /) GB free, under $MIN_ROOT_GB (kind and docker live there)"
 [ "$(gb_free "$WORK")" -ge "$MIN_WORK_GB" ] || refuse "$WORK has $(gb_free "$WORK") GB free, under $MIN_WORK_GB"
 
@@ -160,20 +171,22 @@ build() {
 }
 
 # ── the legs ──
-kind_spdk() { # <leg> <suites> [VAR=value...]: kind-spdk.sh over a fresh loop device
-  local leg=$1 suites=$2 loop rc; shift 2
-  rm -f "$IMG" && truncate -s "$SPDK_DISK_SIZE" "$IMG" || return 1
-  loop=$(sudo -n losetup --find --show --direct-io=on "$IMG") || return 1
+kind_spdk() { # <leg> <suites> [VAR=value...]: kind-spdk.sh on SPDK_DISK, or a fresh loop device
+  local leg=$1 suites=$2 disk=$SPDK_DISK confirm=${SPDK_DISK_SERIAL:-} loop="" rc; shift 2
+  if [ -z "$disk" ]; then
+    rm -f "$IMG" && truncate -s "$SPDK_DISK_SIZE" "$IMG" || return 1
+    loop=$(sudo -n losetup --find --show --direct-io=on "$IMG") || return 1
+    disk=$loop confirm=$IMG
+  fi
   cat "$IO_TIMEOUT" > "$WORK/io_timeout.saved" &&
     echo "$NVME_IO_TIMEOUT" | sudo -n tee "$IO_TIMEOUT" >/dev/null || return 1
   mkdir -p "$OUT/$leg"
-  env "$@" CLUSTER="nightly-$leg" REG_PORT=$REG_PORT TAG=$TAG BUILD=0 DISK="$loop" CONFIRM_WIPE="$IMG" \
+  env "$@" CLUSTER="nightly-$leg" REG_PORT=$REG_PORT TAG=$TAG BUILD=0 DISK="$disk" CONFIRM_WIPE="$confirm" \
     KUBECONFIG_PRIVATE="$OUT/$leg/kubeconfig" SUITES="$suites" REPORT_DIR="$OUT/$leg" \
     "$SRC/tests/system/kind-spdk.sh"
   rc=$?
   restore_io_timeout
-  sudo -n losetup -d "$loop"
-  rm -f "$IMG"
+  if [ -n "$loop" ]; then sudo -n losetup -d "$loop"; rm -f "$IMG"; fi
   return "$rc"
 }
 leg_spdk() { kind_spdk spdk "standard clean-shutdown replica-rebuild" SYS_RW=1; }
@@ -239,7 +252,8 @@ fi
         grep -E '^ *✗' "$OUT/$leg.log" | head -10 | sed 's/^ */          /' ;;
     esac
     echo "          last lines of $leg.log:"
-    tail -5 "$OUT/$leg.log" | sed 's/^/            /'
+    # (not spdk_tgt's once-a-second reactor stats, which a failed leg's log ends in)
+    grep -v -E 'reactor\.c:.*get_rusage' "$OUT/$leg.log" | tail -5 | sed 's/^/            /'
   done
   echo "verdict $VERDICT"
   [ ! -f "$SRC/tests/nightly/box-nightly.sh" ] || cmp -s "$0" "$SRC/tests/nightly/box-nightly.sh" ||
