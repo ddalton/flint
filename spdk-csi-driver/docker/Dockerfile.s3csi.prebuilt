@@ -38,7 +38,7 @@
 # brings. Pinned by the multi-arch index digest; override with
 # --build-arg BASE_IMAGE. Default user root, as before: the DaemonSet is
 # privileged and the broker Deployment sets its own non-root user.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:b71197549d072ad4f359219953cb065745604010f24d884d75ab46d651da9a0b
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd
 FROM ${BASE_IMAGE}
 
 # BIN_DIR holds per-arch subdirs (amd64/, arm64/); TARGETARCH is buildx's
