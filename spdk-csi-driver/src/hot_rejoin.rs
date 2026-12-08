@@ -2873,9 +2873,10 @@ pub struct VolumeHotRejoinView {
     pub record: VolumeSyncRecord,
     /// Node consuming the volume per its VolumeAttachment.
     pub consumer: Option<String>,
-    /// The PV is RWX — Tier-1's NFS-pod bounce owns its reassembly.
-    pub rwx: bool,
-    /// The PV is the synthetic backing PV of an RWX volume. It is itself an
+    /// The PV is NFS-shared (RWX or ROX, [`crate::replica_sync::is_nfs_shared_pv`]):
+    /// its raid serves under the backing PV on the NFS server's node.
+    pub nfs_shared: bool,
+    /// The PV is the synthetic backing PV of an NFS-shared volume. It is itself an
     /// attached multi-replica RWO PV that never opts into rejoin-bounce, so
     /// a literal policy (B) would hot-rejoin it — Decision 1's explicit
     /// exclusion: `plan_cutover` owns those bounces.
@@ -2932,16 +2933,16 @@ pub fn plan_hot_rejoin(
     let vol = &view.volume_id;
     if view.nfs_backing {
         return HotRejoinDecision::Wait(
-            "synthetic RWX backing PV — the record-home (parent) PV owns admission",
+            "synthetic NFS backing PV — the record-home (parent) PV owns admission",
         );
     }
     // S2: with in-place admission ON (the default), RWX volumes admit via
     // the window on the NFS server's node like any RWO consumer — no
     // bounce, no fh-identity churn, no F48 two-head phase. The kill
     // switch returns them to the cutover planner's Tier-1 bounce.
-    if view.rwx && !cfg.rwx_inplace {
+    if view.nfs_shared && !cfg.rwx_inplace {
         return HotRejoinDecision::Wait(
-            "RWX volume — in-place admission disabled (FLINT_RWX_INPLACE_ADMISSION); the Tier-1 NFS bounce owns reassembly",
+            "NFS-shared volume — in-place admission disabled (FLINT_RWX_INPLACE_ADMISSION); the Tier-1 NFS bounce owns reassembly",
         );
     }
     if view.degraded_direct {
@@ -3121,12 +3122,13 @@ async fn hot_rejoin_tick(
         };
 
         let annotations = pv.metadata.annotations.as_ref();
-        let rwx = crate::replica_sync::is_rwx_pv(&pv);
+        let nfs_shared = crate::replica_sync::is_nfs_shared_pv(&pv);
         // The node holding the SERVING raid: the record-home PV's own VA
-        // for RWO; for RWX the raid lives under the synthetic backing PV
-        // on the NFS server's node — the parent PV's VA is the NFS
-        // *client*, the wrong node for every window operation (S2).
-        let consumer = if rwx {
+        // for RWO; for an NFS-shared volume (RWX or ROX) the raid lives
+        // under the synthetic backing PV on the NFS server's node — the
+        // parent PV's VA is an NFS *client*, the wrong node for every
+        // window operation (S2).
+        let consumer = if nfs_shared {
             let sid = crate::identity::StorageId::of_handle(&volume_id);
             consumers.get(&crate::identity::backing_pv_name(sid.as_str())).cloned()
         } else {
@@ -3135,7 +3137,7 @@ async fn hot_rejoin_tick(
         let view = VolumeHotRejoinView {
             volume_id: volume_id.clone(),
             consumer,
-            rwx,
+            nfs_shared,
             nfs_backing: crate::replica_sync::nfs_backing_parent(&pv).is_some(),
             degraded_direct: annotations
                 .and_then(|a| a.get("chert.us/degraded-direct"))
@@ -3193,7 +3195,7 @@ async fn hot_rejoin_tick(
                 let _claim = claim;
                 let store = crate::catchup::KubeStore { client: driver.kube_client.clone() };
                 let mut rec_cfg = CatchupConfig::from_env();
-                if view.rwx {
+                if view.nfs_shared {
                     rec_cfg.staged_domain = crate::identity::StagedDomain::NfsBacking;
                 }
                 reconcile_marked(
@@ -3253,7 +3255,7 @@ async fn hot_rejoin_tick(
                 let backoff = backoff.clone();
                 let inline_deny = inline_deny.clone();
                 let mut mech_cfg = HotRejoinConfig::from_env();
-                if view.rwx {
+                if view.nfs_shared {
                     mech_cfg.staged_domain = crate::identity::StagedDomain::NfsBacking;
                 }
                 let inline_denied = inline_deny
@@ -6498,7 +6500,7 @@ mod tests {
             volume_id: VOL.to_string(),
             record,
             consumer: Some("consumer".to_string()),
-            rwx: false,
+            nfs_shared: false,
             nfs_backing: false,
             rwo_bounce_enabled: false,
             hot_rejoin_disabled: false,
@@ -6642,14 +6644,14 @@ mod tests {
         // RWX parent, S2 default: in-place admission — the window runs on
         // the NFS server's node like any consumer.
         let mut v = hr_view(standby_b_record());
-        v.rwx = true;
+        v.nfs_shared = true;
         assert_eq!(plan_hot_rejoin(&v, &cfg), HotRejoinDecision::Rejoin);
 
-        // The FLINT_RWX_INPLACE_ADMISSION kill switch returns RWX to the
-        // Tier-1 bounce.
+        // The FLINT_RWX_INPLACE_ADMISSION kill switch returns an NFS-shared
+        // volume (RWX or ROX) to the Tier-1 bounce.
         let mut off = cfg.clone();
         off.rwx_inplace = false;
-        assert!(matches!(plan_hot_rejoin(&v, &off), HotRejoinDecision::Wait(r) if r.contains("RWX")));
+        assert!(matches!(plan_hot_rejoin(&v, &off), HotRejoinDecision::Wait(r) if r.contains("NFS-shared volume")));
 
         // The surgical opt-out.
         let mut v = hr_view(standby_b_record());

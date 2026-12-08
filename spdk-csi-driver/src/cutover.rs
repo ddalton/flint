@@ -1539,13 +1539,14 @@ async fn cutover_tick(
             .and_then(|a| a.get(DATA_PATH_LOST_ANNOTATION))
             .cloned();
         let own_flag = flag_value.is_some();
-        let is_rwx = replica_sync::is_rwx_pv(&pv);
-        if is_rwx && own_flag {
-            // Pre-fix agents flagged RWX PVs (the workload-attachment false
-            // positive); current agents skip RWX PVs entirely, so nothing
-            // ever clears such a flag and it holds bounce verification open
-            // forever. Clear it here — the live RWX signal is the backing
-            // PV's flag, folded in below.
+        let nfs_shared = replica_sync::is_nfs_shared_pv(&pv);
+        if nfs_shared && own_flag {
+            // Pre-fix agents flagged NFS-shared PVs (the workload-attachment
+            // false positive: RWX before its skip, ROX until 2026-12-08);
+            // current agents skip them entirely, so nothing ever clears
+            // such a flag and it holds bounce verification open forever.
+            // Clear it here — the live signal is the backing PV's flag,
+            // folded in below.
             use kube::api::{Patch, PatchParams};
             let patch = serde_json::json!({
                 "metadata": { "annotations": { DATA_PATH_LOST_ANNOTATION: null } }
@@ -1553,13 +1554,13 @@ async fn cutover_tick(
             match pvs.patch(&volume_id, &PatchParams::default(), &Patch::Merge(&patch)).await {
                 Ok(_) => info!(
                     volume_id,
-                    "[CUTOVER] Cleared stale data-path flag on RWX PV (pre-fix residue)"
+                    "[CUTOVER] Cleared stale data-path flag on NFS-shared PV (pre-fix residue)"
                 ),
-                Err(e) => warn!(volume_id, error = %e, "[CUTOVER] Failed to clear stale RWX data-path flag"),
+                Err(e) => warn!(volume_id, error = %e, "[CUTOVER] Failed to clear stale NFS-shared data-path flag"),
             }
         }
         let mut data_path_flagged =
-            (own_flag && !is_rwx) || alias_flags.contains_key(&volume_id);
+            (own_flag && !nfs_shared) || alias_flags.contains_key(&volume_id);
 
         // ORPHANED-FLAG SWEEP (F60 §4, churn door 3).  A data-path-lost flag
         // is clearable ONLY by the node that wrote it (node_agent.rs,
@@ -1569,7 +1570,7 @@ async fn cutover_tick(
         // volume whose data path may be perfectly healthy.  Nobody else can
         // clear it, so the controller must.
         if data_path_flagged {
-            let carrier = if own_flag && !is_rwx {
+            let carrier = if own_flag && !nfs_shared {
                 flag_value.as_deref().map(|v| (volume_id.clone(), v.to_string()))
             } else {
                 alias_flags.get(&volume_id).cloned()

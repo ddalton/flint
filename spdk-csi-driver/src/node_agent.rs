@@ -3581,16 +3581,32 @@ impl NodeAgent {
         // the fast detector would otherwise resurrect it forever.
         let mut desired_ublk: std::collections::HashSet<String> = Default::default();
         let mut attributable_lvols: std::collections::HashSet<String> = Default::default();
-        for pv in pvs.list(&ListParams::default()).await?.items {
+        let pv_items = pvs.list(&ListParams::default()).await?.items;
+        let nfs_backed: std::collections::HashSet<String> = pv_items
+            .iter()
+            .filter_map(crate::replica_sync::nfs_backing_parent)
+            .collect();
+        for pv in pv_items {
             let Some(pv_name) = pv.metadata.name.clone() else { continue };
             let Some(csi) = pv.spec.as_ref().and_then(|s| s.csi.as_ref()) else { continue };
             if csi.driver != "disk.csi.chert.us" {
                 continue;
             }
-            // RWX PVs are NFS-mounted; their block export belongs to the
-            // synthetic backing PV's own PV/VA pair.
-            if crate::replica_sync::is_rwx_pv(&pv) {
-                continue;
+            // NFS-served PVs (RWX and ROX) are NFS-mounted; their block
+            // export belongs to the synthetic backing PV's own PV/VA pair.
+            // Their own VAs are NFS CLIENTS: taking one for a block consumer
+            // fences the export to a reader's node and removes the NFS
+            // server's own host — the ROX cut of 2026-12-08, when this
+            // skipped RWX only. A backing PV is the second signal.
+            match crate::replica_sync::nfs_served_by(&pv, &nfs_backed) {
+                Some(crate::replica_sync::NfsServedBy::AccessModes) => continue,
+                Some(crate::replica_sync::NfsServedBy::BackingPv) => {
+                    warn!(volume_id = %pv_name,
+                          "[REHYDRATE] PV has an NFS backing PV but its access modes read as block — \
+                           treating it as NFS-served (its VAs are NFS clients); its export is the backing PV's");
+                    continue;
+                }
+                None => {}
             }
             let Some(attrs) = csi.volume_attributes.as_ref() else { continue };
             // Replica volumes: export ownership lives with
@@ -4214,12 +4230,13 @@ impl NodeAgent {
 
             debug!(volume_id, "[RECONCILE] Processing volume");
 
-            // RWX PVs are NFS-mounted; their replica exports belong to the
-            // synthetic backing PV's entry (same replicas, handle-named).
-            // Reconciling both creates a second, alias-named export that
-            // claims the lvol and starves the real one (-32602 forever).
-            if crate::replica_sync::is_rwx_pv(&pv) {
-                debug!(volume_id, "[RECONCILE] RWX PV — exports owned by its nfs-server backing PV, skipping");
+            // NFS-shared PVs (RWX and ROX) are NFS-mounted; their replica
+            // exports belong to the synthetic backing PV's entry (same
+            // replicas, handle-named). Reconciling both creates a second,
+            // alias-named export that claims the lvol and starves the real
+            // one (-32602 forever).
+            if crate::replica_sync::is_nfs_shared_pv(&pv) {
+                debug!(volume_id, "[RECONCILE] NFS-shared PV — exports owned by its nfs-server backing PV, skipping");
                 skip_count += 1;
                 continue;
             }
@@ -5851,13 +5868,13 @@ impl NodeAgent {
             if !matches!(crate::replica_sync::replicas_from_pv(&pv), Ok(Some(_))) {
                 continue;
             }
-            // RWX consumers NFS-mount the volume: they hold an attachment
-            // but never a raid, so "attached here + raid missing" is the
-            // steady state on every workload node — a permanent false
-            // positive that drives endless layer-3 bounces. The synthetic
-            // backing PV (handle nfs-server-…) carries the real raid
-            // coverage on the NFS server's node.
-            if crate::replica_sync::is_rwx_pv(&pv) {
+            // NFS-shared consumers (RWX and ROX) NFS-mount the volume: they
+            // hold an attachment but never a raid, so "attached here + raid
+            // missing" is the steady state on every workload node — a
+            // permanent false positive that drives endless layer-3 bounces.
+            // The synthetic backing PV (handle nfs-server-…) carries the
+            // real raid coverage on the NFS server's node.
+            if crate::replica_sync::is_nfs_shared_pv(&pv) {
                 continue;
             }
             // Single-survivor DIRECT serve (permanent node loss dropped the

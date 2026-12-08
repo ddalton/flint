@@ -1291,8 +1291,9 @@ async fn gather_volume_maint(driver: &SpdkCsiDriver) -> Result<Vec<VolumeMaint>,
         else {
             continue;
         };
-        let rwx = replica_sync::is_rwx_pv(&pv);
-        let (consumer, staged_domain) = if rwx {
+        // NFS-shared (RWX or ROX): the raid serves under the backing PV on
+        // the NFS server's node; this PV's own VAs are NFS clients.
+        let (consumer, staged_domain) = if replica_sync::is_nfs_shared_pv(&pv) {
             let sid = crate::identity::StorageId::of_handle(&volume_id);
             (
                 consumers
