@@ -429,7 +429,13 @@ drill_record() {
 
   local reason; reason=$(leg_reason "$pv" "$uB")
   info "leg $uB: $(leg_state "$pv" "$uB"), reason: $reason"
-  if leg_is "$pv" "$uB" stale && grep -q "membership barrier" <<<"$reason"; then
+  # The controller's catch-up tick (every 60 s) can rewrite the reason before
+  # it is read here, to "catch-up: head reverted to empty" when it starts the
+  # leg's full build; `since` keeps the barrier's time. The barrier's
+  # ReplicaStale event is not rewritten, so either one shows the barrier
+  # marked the leg. With the barrier off (CONTROL=1) neither exists.
+  if leg_is "$pv" "$uB" stale && { grep -q "membership barrier" <<<"$reason" ||
+       events_of "$pv" | grep -F "ReplicaStale: Replica $uB " | grep -q "membership barrier"; }; then
     verdict ok "record: the leg was marked stale by the barrier step, after the thaw"
   else
     verdict bad "record: the leg's record after the thaw: $(leg_state "$pv" "$uB") ($reason)"
