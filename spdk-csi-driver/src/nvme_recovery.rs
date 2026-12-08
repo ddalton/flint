@@ -431,11 +431,20 @@ impl DeadTargetTimeouts {
         }
     }
 
-    /// The `bdev_nvme_set_options` params object. `None` when every knob is
-    /// disabled (nothing to send). The RPC merges over current options
-    /// server-side, so only the configured fields are included.
-    pub fn set_options_params(&self) -> Option<serde_json::Value> {
+    /// The `bdev_nvme_set_options` params object. The RPC merges over current
+    /// options server-side, so only the configured timeouts are included.
+    ///
+    /// `enable_flush: true` is always included, whatever the timeouts say:
+    /// SPDK defaults it to false, and bdev_nvme then completes every FLUSH
+    /// without sending it (bdev_nvme.c, "No need to send flush"). That
+    /// dropped the FLUSH on a raid1's remote replica legs and on a local PCIe
+    /// drive alike, so an fsync never reached a drive with a volatile write
+    /// cache (2-replica box run 2026-12-08: 201 host FLUSHes, 0 at the
+    /// drive). bdev_nvme still skips the FLUSH when the namespace reports no
+    /// volatile write cache, so a drive without one pays nothing.
+    pub fn set_options_params(&self) -> serde_json::Value {
         let mut params = serde_json::Map::new();
+        params.insert("enable_flush".into(), serde_json::json!(true));
         if self.transport_ack_timeout_exp > 0 {
             params.insert(
                 "transport_ack_timeout".into(),
@@ -450,7 +459,7 @@ impl DeadTargetTimeouts {
             params
                 .insert("tcp_connect_timeout_ms".into(), serde_json::json!(self.tcp_connect_timeout_ms));
         }
-        if params.is_empty() { None } else { Some(serde_json::Value::Object(params)) }
+        serde_json::Value::Object(params)
     }
 }
 
@@ -903,7 +912,7 @@ mod tests {
         let t = DeadTargetTimeouts::default();
         // 2^13 ms ≈ 8.2s blackhole bound; +fast_io_fail(20s) ≈ 30s < 60s.
         assert_eq!(t.transport_ack_timeout_exp, 13);
-        let p = t.set_options_params().expect("defaults produce params");
+        let p = t.set_options_params();
         assert_eq!(p["transport_ack_timeout"], 13);
         assert_eq!(p["timeout_us"], 30_000_000_u64);
         assert_eq!(p["action_on_timeout"], "reset");
@@ -919,18 +928,36 @@ mod tests {
             io_timeout_secs: 0,
             tcp_connect_timeout_ms: 5_000,
         };
-        let p = t.set_options_params().unwrap();
+        let p = t.set_options_params();
         assert!(p.get("transport_ack_timeout").is_none());
         assert!(p.get("timeout_us").is_none());
         assert!(p.get("action_on_timeout").is_none(), "reset without a timeout is meaningless");
         assert_eq!(p["tcp_connect_timeout_ms"], 5_000_u64);
-        // Everything off → nothing to send at all.
+        // Every timeout off: only enable_flush is left to send.
         let off = DeadTargetTimeouts {
             transport_ack_timeout_exp: 0,
             io_timeout_secs: 0,
             tcp_connect_timeout_ms: 0,
         };
-        assert!(off.set_options_params().is_none());
+        let p = off.set_options_params();
+        assert_eq!(p, serde_json::json!({ "enable_flush": true }));
+    }
+
+    #[test]
+    fn bdev_nvme_always_sends_flush() {
+        // SPDK's default enable_flush = false completes every FLUSH in
+        // bdev_nvme without sending it: a remote replica leg's and a local
+        // PCIe drive's volatile cache were never flushed. No timeout setting
+        // may turn it off.
+        for (exp, io, conn) in [(13, 30, 10_000), (0, 0, 0), (0, 30, 0), (20, 0, 0)] {
+            let t = DeadTargetTimeouts {
+                transport_ack_timeout_exp: exp,
+                io_timeout_secs: io,
+                tcp_connect_timeout_ms: conn,
+            };
+            assert_eq!(t.set_options_params()["enable_flush"], true, "{exp} {io} {conn}");
+        }
+        assert_eq!(DeadTargetTimeouts::from_lookup(|_| None).set_options_params()["enable_flush"], true);
     }
 
     #[test]

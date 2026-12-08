@@ -82,24 +82,22 @@ struct TargetExport {
 }
 
 /// P4: apply the global dead-target timeouts (`bdev_nvme_set_options`) to a
-/// fresh spdk-tgt. Must run before the first controller attach; -EPERM
-/// means controllers already exist — either this boot already applied them
-/// or the target predates the agent (pre-fix window), and the options land
-/// on the next tgt restart. Best-effort by design: a failure here degrades
-/// detection latency back to pre-P4 behavior, never correctness.
+/// fresh spdk-tgt, with `enable_flush: true` (without it bdev_nvme drops
+/// every FLUSH: see `DeadTargetTimeouts::set_options_params`). Must run
+/// before the first controller attach; -EPERM means controllers already
+/// exist — either this boot already applied them or the target predates the
+/// agent (pre-fix window), and the options land on the next tgt restart (the
+/// first attach after a restart also applies them, `spdk_native`).
 async fn apply_dead_target_timeouts(disk_service: &MinimalDiskService) {
     let timeouts = crate::nvme_recovery::DeadTargetTimeouts::from_env();
-    let Some(params) = timeouts.set_options_params() else {
-        info!("[NODE_AGENT] Dead-target timeouts disabled by env — skipping bdev_nvme_set_options");
-        return;
-    };
+    let params = timeouts.set_options_params();
     let payload = json!({ "method": "bdev_nvme_set_options", "params": params });
     match disk_service.call_spdk_rpc(&payload).await {
         Ok(_) => info!(
             transport_ack_timeout_exp = timeouts.transport_ack_timeout_exp,
             io_timeout_secs = timeouts.io_timeout_secs,
             tcp_connect_timeout_ms = timeouts.tcp_connect_timeout_ms,
-            "[NODE_AGENT] Dead-target timeouts applied (P4: blackholed leg now faults in ~2^exp ms + fast_io_fail)"
+            "[NODE_AGENT] Dead-target timeouts and enable_flush applied (P4: blackholed leg now faults in ~2^exp ms + fast_io_fail; FLUSH reaches bdev_nvme's controllers)"
         ),
         Err(e) if e.to_string().contains("not permitted") => info!(
             "[NODE_AGENT] bdev_nvme_set_options refused — controllers already attached; \

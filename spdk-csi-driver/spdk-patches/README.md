@@ -58,6 +58,7 @@ to this directory or the Dockerfile.
 | 0012 | blob: a write that covers a new cluster is the cluster's only write | performance (0010's cost) | candidate with 0010, not filed |
 | 0013 | bdev: lvol and raid bdevs report a volatile write cache | fix (v26.09 hosts stop sending FLUSH) | Flint only |
 | 0014 | bdev/raid: membership barrier: hold raid1 writes that miss a lost base until the loss is confirmed | feature (catch-up: the record before the ack) | Flint only |
+| 0015 | bdev/uring, blob, nvmf: a FLUSH or a FUA write reaches the drive | fix (an fsync, a journal commit or an O_DSYNC write was acknowledged with the data in the drive's volatile write cache) | candidate, not filed |
 
 The order is the order the patches were written in. Several touch
 `lib/blob/blobstore.c` and depend on the ones before them, so the numbers
