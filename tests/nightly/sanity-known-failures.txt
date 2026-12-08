@@ -1,0 +1,72 @@
+# csi-sanity specs that fail by design or by a known, documented limit
+# (tests/sanity/README.md, "Known failures"), one per line: <pass><TAB><spec>.
+# box-nightly.sh fails its sanity leg on a failed spec missing here, and on a
+# spec listed here that passed: remove its line in the change that fixed it.
+#
+# raw-r1, raw-r3: csi-sanity's own names (48-128 bytes) exceed the driver's
+#   46-byte storage-id limit, and the raw passes write no PV, so every spec
+#   that creates a volume, or reads its PV, fails (INVALID_ARGUMENT or
+#   NOT_FOUND).
+# shim-r1, shim-r3: CreateSnapshot with an existing name and another source
+#   answers OK (snapshot names embed the source volume).
+# shim-r3: cloning a replicated volume is FAILED_PRECONDITION until the clone
+#   path supports replicated sources; ControllerExpand of a never-staged
+#   replicated volume is UNAVAILABLE (no sync record yet), which both expand
+#   specs hit.
+#
+# Generated from the nightly run 20261208T1614Z (main ea9c1bb5).
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source snapshot
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source volume
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should fail when requesting to create a volume with already existing name and different capacity
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should fail when the volume source snapshot is not found
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should fail when the volume source volume is not found
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should not fail when creating volume with maximum-length name
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should not fail when requesting to create a volume with already existing name and same capacity
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should return appropriate values SingleNodeWriter NoCapacity
+raw-r1	[It] Controller Service [Controller Server] CreateVolume should return appropriate values SingleNodeWriter WithCapacity 1Gi
+raw-r1	[It] Controller Service [Controller Server] DeleteVolume should return appropriate values (no optional values added)
+raw-r1	[It] Controller Service [Controller Server] ValidateVolumeCapabilities should fail when no volume capabilities are provided
+raw-r1	[It] Controller Service [Controller Server] ValidateVolumeCapabilities should return appropriate values (no optional values added)
+raw-r1	[It] Controller Service [Controller Server] volume lifecycle should be idempotent
+raw-r1	[It] Controller Service [Controller Server] volume lifecycle should work
+raw-r1	[It] CreateSnapshot [Controller Server] should fail when requesting to create a snapshot with already existing name and different source volume ID
+raw-r1	[It] CreateSnapshot [Controller Server] should succeed when creating snapshot with maximum-length name
+raw-r1	[It] CreateSnapshot [Controller Server] should succeed when requesting to create a snapshot with already existing name and same source volume ID
+raw-r1	[It] DeleteSnapshot [Controller Server] should return appropriate values (no optional values added)
+raw-r1	[It] ExpandVolume [Controller Server] should work
+raw-r1	[It] Node Service NodeExpandVolume should fail when no volume path is provided
+raw-r1	[It] Node Service NodeExpandVolume should work if node-expand is called after node-publish
+raw-r1	[It] Node Service NodeGetVolumeStats should fail when volume does not exist on the specified path
+raw-r1	[It] Node Service NodeUnpublishVolume should remove target path
+raw-r1	[It] Node Service should be idempotent
+raw-r1	[It] Node Service should work
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source snapshot
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source volume
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should fail when requesting to create a volume with already existing name and different capacity
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should fail when the volume source snapshot is not found
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should fail when the volume source volume is not found
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should not fail when creating volume with maximum-length name
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should not fail when requesting to create a volume with already existing name and same capacity
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should return appropriate values SingleNodeWriter NoCapacity
+raw-r3	[It] Controller Service [Controller Server] CreateVolume should return appropriate values SingleNodeWriter WithCapacity 1Gi
+raw-r3	[It] Controller Service [Controller Server] DeleteVolume should return appropriate values (no optional values added)
+raw-r3	[It] Controller Service [Controller Server] ValidateVolumeCapabilities should fail when no volume capabilities are provided
+raw-r3	[It] Controller Service [Controller Server] ValidateVolumeCapabilities should return appropriate values (no optional values added)
+raw-r3	[It] Controller Service [Controller Server] volume lifecycle should be idempotent
+raw-r3	[It] Controller Service [Controller Server] volume lifecycle should work
+raw-r3	[It] CreateSnapshot [Controller Server] should fail when requesting to create a snapshot with already existing name and different source volume ID
+raw-r3	[It] CreateSnapshot [Controller Server] should succeed when creating snapshot with maximum-length name
+raw-r3	[It] CreateSnapshot [Controller Server] should succeed when requesting to create a snapshot with already existing name and same source volume ID
+raw-r3	[It] DeleteSnapshot [Controller Server] should return appropriate values (no optional values added)
+raw-r3	[It] ExpandVolume [Controller Server] should work
+raw-r3	[It] Node Service NodeExpandVolume should fail when no volume path is provided
+raw-r3	[It] Node Service NodeExpandVolume should work if node-expand is called after node-publish
+raw-r3	[It] Node Service NodeGetVolumeStats should fail when volume does not exist on the specified path
+raw-r3	[It] Node Service NodeUnpublishVolume should remove target path
+raw-r3	[It] Node Service should be idempotent
+raw-r3	[It] Node Service should work
+shim-r1	[It] CreateSnapshot [Controller Server] should fail when requesting to create a snapshot with already existing name and different source volume ID
+shim-r3	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source volume
+shim-r3	[It] CreateSnapshot [Controller Server] should fail when requesting to create a snapshot with already existing name and different source volume ID
+shim-r3	[It] ExpandVolume [Controller Server] should work
+shim-r3	[It] Node Service NodeExpandVolume should work if node-expand is called after node-publish

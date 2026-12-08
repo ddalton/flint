@@ -1,0 +1,11 @@
+# Once a night, only if the host is up then: a missed night is not run at
+# boot (Persistent=false), when the host may have been started for other work.
+[Unit]
+Description=flint nightly, 02:00 Pacific
+
+[Timer]
+OnCalendar=*-*-* 02:00 America/Los_Angeles
+Persistent=false
+
+[Install]
+WantedBy=timers.target
