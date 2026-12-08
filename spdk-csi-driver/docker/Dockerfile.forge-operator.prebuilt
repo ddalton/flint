@@ -33,7 +33,7 @@
 # with the service account's mounted CA; an out-of-cluster kubeconfig
 # needs the system store), and musl-static binaries on top. Pinned by
 # the multi-arch index digest; override with --build-arg BASE_IMAGE.
-ARG BASE_IMAGE=cgr.dev/chainguard/static:latest@sha256:54b5f14edad6f2554774d499539e837588a501bd5bf22ac6cd97b1068c35d44d
+ARG BASE_IMAGE=cgr.dev/chainguard/static:latest@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
 FROM ${BASE_IMAGE}
 
 ARG BIN_DIR=docker/prebuilt
