@@ -3,7 +3,20 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: rwx-writer-1
+  labels:
+    app: rwx-writer
 spec:
+  # Spread the writers over the nodes, so the shared file has writers on
+  # more than one NFS client: the case the lock below is for.
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app: rwx-writer
   containers:
   - name: writer
     image: busybox
@@ -13,7 +26,16 @@ spec:
     - |
       echo "Starting writer-1 at $(date)" | tee /data/writer-1.log
       for i in $(seq 1 10); do
-        echo "writer-1: Message $i at $(date)" >> /data/shared.log
+        # NFS has no atomic append: two clients appending at once can both
+        # write at the size they last saw, and one line overwrites the other
+        # (open(2), O_APPEND). Every append to shared.log is made holding an
+        # exclusive lock on shared.lock (an NFSv4 LOCK): the append's open
+        # then sees every earlier line, and its close flushes the line before
+        # the lock is released.
+        if ! ( flock -x 9 && echo "writer-1: Message $i at $(date)" >> /data/shared.log ) 9>>/data/shared.lock; then
+          echo "writer-1: FAILED to lock shared.lock or append message $i"
+          exit 1
+        fi
         echo "writer-1: Progress $i/10" >> /data/writer-1.log
         sleep 1
       done
@@ -33,7 +55,20 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: rwx-writer-2
+  labels:
+    app: rwx-writer
 spec:
+  # Spread the writers over the nodes, so the shared file has writers on
+  # more than one NFS client: the case the lock below is for.
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app: rwx-writer
   containers:
   - name: writer
     image: busybox
@@ -43,7 +78,16 @@ spec:
     - |
       echo "Starting writer-2 at $(date)" | tee /data/writer-2.log
       for i in $(seq 1 10); do
-        echo "writer-2: Message $i at $(date)" >> /data/shared.log
+        # NFS has no atomic append: two clients appending at once can both
+        # write at the size they last saw, and one line overwrites the other
+        # (open(2), O_APPEND). Every append to shared.log is made holding an
+        # exclusive lock on shared.lock (an NFSv4 LOCK): the append's open
+        # then sees every earlier line, and its close flushes the line before
+        # the lock is released.
+        if ! ( flock -x 9 && echo "writer-2: Message $i at $(date)" >> /data/shared.log ) 9>>/data/shared.lock; then
+          echo "writer-2: FAILED to lock shared.lock or append message $i"
+          exit 1
+        fi
         echo "writer-2: Progress $i/10" >> /data/writer-2.log
         sleep 1
       done
@@ -63,7 +107,20 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: rwx-writer-3
+  labels:
+    app: rwx-writer
 spec:
+  # Spread the writers over the nodes, so the shared file has writers on
+  # more than one NFS client: the case the lock below is for.
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app: rwx-writer
   containers:
   - name: writer
     image: busybox
@@ -73,7 +130,16 @@ spec:
     - |
       echo "Starting writer-3 at $(date)" | tee /data/writer-3.log
       for i in $(seq 1 10); do
-        echo "writer-3: Message $i at $(date)" >> /data/shared.log
+        # NFS has no atomic append: two clients appending at once can both
+        # write at the size they last saw, and one line overwrites the other
+        # (open(2), O_APPEND). Every append to shared.log is made holding an
+        # exclusive lock on shared.lock (an NFSv4 LOCK): the append's open
+        # then sees every earlier line, and its close flushes the line before
+        # the lock is released.
+        if ! ( flock -x 9 && echo "writer-3: Message $i at $(date)" >> /data/shared.log ) 9>>/data/shared.lock; then
+          echo "writer-3: FAILED to lock shared.lock or append message $i"
+          exit 1
+        fi
         echo "writer-3: Progress $i/10" >> /data/writer-3.log
         sleep 1
       done
@@ -88,4 +154,3 @@ spec:
     persistentVolumeClaim:
       claimName: rwx-test-pvc
   restartPolicy: Never
-

@@ -12,6 +12,22 @@ covered by the stability guarantee.
 
 ## [Unreleased]
 
+### Fixed
+
+- The `rwx-single-replica` system test (nfs-only and standard suites)
+  appended to one shared file from several NFS clients without a lock and
+  accepted 5 of each writer's 10 lines. NFS has no atomic append, so two
+  clients appending at once can write at the same offset and lose a line.
+  On 2026-12-08 the test failed once on main's CI (its verifier's output
+  was not captured); on a kind cluster on the build box, appends from two
+  nodes lost lines in every round. The Linux kernel NFS server loses these
+  appends too: in 30 rounds of rapid appends from two nodes, knfsd lost
+  119 of 900 and Flint 229 of 900. Each append is now made holding an
+  exclusive `flock` (an NFSv4 LOCK), the writers are spread over the
+  nodes, and the verifier requires all 30 lines. It now waits for the
+  writers to complete instead of sleeping a fixed 15 s, and on failure CI
+  captures the verifier's and the writers' output.
+
 ## [1.65.0] - 2026-12-08
 
 The CSI driver moves, and every image and chart moves with it. raid1
