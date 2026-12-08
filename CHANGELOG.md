@@ -14,6 +14,24 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- An fsync on a flint volume was acknowledged with the data possibly still
+  in the drive's volatile write cache, so a power loss could take writes an
+  application had been told were durable. Nothing below a volume ever
+  flushed the drive: the io_uring disk bdev took no FLUSH, the blobstore
+  never flushed its device, and a 2- or 3-replica volume's remote legs
+  completed every FLUSH without sending it (SPDK's `bdev_nvme` default
+  `enable_flush = false`). The NVMe-oF target also dropped the FUA bit, which
+  Linux sets on journal commits and `O_DSYNC` writes instead of sending a
+  FLUSH. Now a FLUSH reaches every replica's drive, and a FUA write completes
+  only after a FLUSH that follows it (SPDK patch 0015, and the node agent
+  always sets `enable_flush`). On the box, 200 fsyncs went from 0 drive
+  FLUSHes to 402 on a 1-replica volume and to 804 on a 2-replica volume
+  (both replicas' drives), and 200 `O_DSYNC` writes from 0 to 202 and 404.
+  On a drive with a volatile cache an fsync now waits for that flush, as it
+  does on a local disk. Drives that report no volatile write cache, such as
+  AWS i4i instance storage, are unaffected: the kernel and `bdev_nvme` skip
+  the flush, so it costs nothing there.
+
 - A ReadOnlyMany volume read from a node other than its NFS server's could
   cut the NFS server off from its own disk. The node agent's export
   rehydration pass, which runs every 60 s on every node, treated only

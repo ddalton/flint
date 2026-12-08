@@ -219,6 +219,8 @@ Both patch variants carry the change: `spdk-csi-driver/raid-skip-rebuild.patch` 
 
 `bdev_nvme` completes FLUSH locally unless both `bdev->write_cache` and `g_opts.enable_flush` are set (`bdev_nvme.c:3442`). `enable_flush` defaults to `false` and flint's `bdev_nvme_set_options` call sets only timeouts. So on v26.05 the raid1's FLUSH fan-out reaches the local lvol and is dropped for every remote leg; the peer's lvol FLUSH handler runs only for its own local raid. Whether that matters is bounded by 4.3's last paragraph, but it is not the behaviour the F5 narrative describes. To make it real: pass `enable_flush: true` in `bdev_nvme_set_options`, and on v26.09 also ship `write-cache-advertise.patch` so the peer advertises VWC.
 
+Done 2026-12-08: `nvme_recovery::DeadTargetTimeouts::set_options_params` always sends `enable_flush: true`, from the node agent at bring-up and from a restarted target's first attach (`spdk_native`). Found again by a box run: a 2-replica volume's 201 host FLUSHes reached the drive 0 times. With patch 0015 (the uring bdev and the blobstore flush the drive) a FLUSH now reaches every replica's drive.
+
 ### 6.4 Smaller findings
 
 - `catchup.rs:1465-1476` attaches the copy controller without the P4 dead-target transport bounds that every hot-rejoin attach applies (`hot_rejoin.rs:231-233`).
