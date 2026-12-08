@@ -133,10 +133,23 @@ So the record shape needs no NodeExpandVolume change.
 - **The stamp shape, unchanged.** rev 20's `Wait_R2_lost_b1m3` (`2026-12-05-stage-fix` on PR 88's
   branch: the stamp's resize with both fixes and the stage fix) runs on rev 20 (vc0131) and on
   rev 22 (vc0132), its cfg with the new knobs at rev 21's values: running.
+- **The vc cluster** (`cluster.queue`, 20 rows): the same 25 nodes as rev 21, tla-mc 0.4.2, 40 workers
+  each, `-fpmem 16000 -queue-mem 6000`, PORT 27740, slots with `SLOT_MARGIN=1800`. Staged
+  2026-12-08 00:32Z by `stage-after-r21.sh`, once rev 21's queue had ended (the nodes' old
+  `queue.list` kept as `queue.list.r21-20261207`). Caps:
+
+  | Rows | Cap per run |
+  |---|---|
+  | `r22-ctl-r3-*` | 30 min |
+  | `r22-rz-r2-*-b12m4` | 4 h; `both` 8 h |
+  | `r22-code-r3f1e2-*` | 2 h |
+  | `r22-rz-r3-*-{b1m3,b13m3}` | 8 h; `both` 16 h |
 
 ## Not done
 
-- Three replicas: the `Rz_R3_*`, `RzCtl_R3_*` and `Code_R3f1e2_*` cfgs, for the cluster.
+- Three replicas, and the two-replica arms with a third grow: running on the cluster (above).
+  Rev 21's `Rec_R3f2e3_both` lost a node to memory at depth 35, so the `both` rows here may need
+  more memory than these nodes have spare.
 - The liveness observation below is not modelled.
 
 ## A liveness observation (SPDK, not modelled)

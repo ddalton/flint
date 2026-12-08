@@ -70,7 +70,13 @@ Every run so far gave the verdict its arm wanted.
 | `RecNoCap_R3f2e2_both` | HOLD | 253,577,668 | 51 | cluster |
 | `Rec_R3f2e3_lost` | HOLD | 988,875,927 | 48 | cluster, 311 s |
 | `Rec_R3f2e3_crash` | HOLD | 5,188,144,801 | 53 | cluster, 1,451 s |
-| `Rec_R3f2e3_{zombie,both}`, `RecNoCap_R3f2e3_both` | running | | | cluster |
+| `Rec_R3f2e3_zombie` | HOLD | 11,864,114,213 | 59 | cluster, 3,733 s |
+| `Rec_R3f2e3_both` | no violation to depth 34; lost at 35 | 15,380,009,882 (depth 34 complete) | 34 | cluster, 19,820 s: a node's watchdog stopped it (below) |
+| `RecNoCap_R3f2e3_both` | not run | | | skipped (2026-12-07): it only compares rev 21's capture with none, and rev 22's `Code_` arms cover the code's capture |
+
+`Rec_R3f2e3_both` did not finish. At depth 35 the fingerprint tables doubled: on 17 of the 25 nodes the checker grew by about 30 GB, to as much as 106 GB. vc0120's watchdog then stopped its checker at its 12 GB floor (23:55:40Z), and the run cannot go on without a node. Node 0's DONE line says "ERROR (MISMATCH)", which is how `cluster.sh` reports any run that did not end; no invariant was violated. Every level through depth 34 was checked in full: 15,380,009,882 distinct states. The other R3f2e3 shapes are full passes, the largest the zombie at 11,864,114,213. A full pass of `both` needs more memory per node than these 25 have spare: more nodes, or a larger `-fpmem` from the start so the table never doubles.
+
+While the 16 nodes worked through depth 35, the other 9 sat idle waiting for them. `queue.sh`'s stall check stops a checker that used under 900 s of CPU in an hour, so `keepalive.sh` ran a niced CPU process named `checker` on each node from 23:31Z (the user's call). `keepalive-guard.sh` removed every keepalive once a node was lost (23:57Z), and the 15 nodes still running were stopped by hand, the run being lost.
 
 So the gated capture holds where the ungated one lost the last in-sync leg, and the record shape
 holds with the crash and the zombie move on together. The capture changes the space both ways.
