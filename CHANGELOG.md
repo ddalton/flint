@@ -14,6 +14,40 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- A ReadOnlyMany volume read from a node other than its NFS server's could
+  cut the NFS server off from its own disk. The node agent's export
+  rehydration pass, which runs every 60 s on every node, treated only
+  ReadWriteMany volumes as served through NFS, which it has done since it
+  arrived in 1.16.0; flint serves ROX through NFS too. On the volume's node,
+  the pass took a ROX reader's VolumeAttachment for the volume's block
+  consumer: it rebuilt the volume's NVMe-oF export for the reader's node
+  and removed the NFS server's node from the export's allowed hosts. SPDK
+  drops a removed host's connections, so the NFS server lost its backing
+  disk within a minute of the reader attaching, and its reconnects were
+  refused until a later pass put its node back (60 s later in the run that
+  found it). With the chart's default `nvmeof` backend this includes an NFS
+  server on the volume's own node. Meanwhile the server's I/O stalled and
+  readers' uncached reads hung. On the reader's node the same pass built an
+  NVMe-oF chain to a volume it only mounts over NFS. On a kind cluster the
+  cut never healed (a reconnect there is always refused), so the server's
+  writes were dropped at `ctrl_loss_tmo` and every `sync` on the host hung
+  behind it, which is what failed the `clean-shutdown` system test in the
+  standard suite. The pass now uses the CSI RPCs' own classification:
+  a volume is NFS-served when its access modes include ReadWriteMany or
+  ReadOnlyMany. As a second check, it treats a PV that has an NFS backing
+  PV as NFS-served whatever its access modes say, and logs a warning.
+  Six other places told NFS-served volumes apart with the same RWX-only
+  test, and now use the same classification: replica export
+  reconciliation, lost-data-path detection, hot-rejoin, catch-up, the
+  maintenance roll and the cutover planner's flag clearing. No failure
+  from them was observed: a two-replica ROX volume read from its NFS
+  server's node ran 180 s with no false data-path loss and no server
+  bounce before this change. A new system test in the standard suite,
+  `rox-cross-node-reader`, puts a ROX volume's only reader on a node other
+  than its NFS server's and watches the server node's connection to its
+  disk for two passes. Built from main before this fix, it failed 36 s
+  into the watch, when the pass ran; with the fix the connection stayed
+  live for all 150 s.
 - The `rwx-single-replica` system test (nfs-only and standard suites)
   appended to one shared file from several NFS clients without a lock and
   accepted 5 of each writer's 10 lines. NFS has no atomic append, so two

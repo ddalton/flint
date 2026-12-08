@@ -1,0 +1,194 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/v0.2.15/.schemas/json/test-chainsaw-v1alpha1.json
+#
+# A ROX volume read from a node other than its NFS server's must not cut the
+# NFS server off from its own disk. Until 2026-12-08 the node agent's export
+# rehydration pass (every 60 s) skipped only RWX PVs, so it took a ROX
+# reader's VolumeAttachment for a block consumer: it fenced the volume's
+# NVMe-oF export to the reader's node and removed the NFS server's node,
+# whose kernel lost its connection to the backing disk. See README.md.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rox-cross-node-reader
+spec:
+  steps:
+  - name: 00-source
+    try:
+    - apply:
+        file: 00-source.yaml
+    - assert:
+        file: 00-assert.yaml
+  - name: 01-snapshot
+    try:
+    - apply:
+        file: 01-snapshot.yaml
+    - assert:
+        file: 01-assert.yaml
+  - name: 02-reader-on-another-node
+    try:
+    - script:
+        shell: bash
+        timeout: 300s
+        content: |
+          set -u
+          fail() { echo "FAIL: $*"; exit 1; }
+          # The ROX volume is restored from the snapshot, on the source
+          # volume's node; its NFS server follows it there. The one reader
+          # goes to any other schedulable node.
+          src_pv=$(kubectl -n "$NAMESPACE" get pvc source-pvc -o jsonpath='{.spec.volumeName}')
+          storage=$(kubectl get pv "$src_pv" -o jsonpath='{.spec.csi.volumeAttributes.disk\.chert\.us/node-name}')
+          [ -n "$storage" ] || fail "source PV '$src_pv' has no disk.chert.us/node-name"
+          reader_node=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.taints[*].effect}{"\n"}{end}' \
+            | awk -v s="$storage" '$1 != s && $0 !~ /NoSchedule|NoExecute/ {print $1; exit}')
+          [ -n "$reader_node" ] || fail "no schedulable node other than the storage node '$storage': this test needs two"
+          echo "source volume on '$storage'; the reader goes to '$reader_node'"
+          kubectl -n "$NAMESPACE" apply -f - <<YAML
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: rox-pvc
+          spec:
+            accessModes: [ReadOnlyMany]
+            storageClassName: flint
+            dataSource:
+              name: rox-cross-node-snapshot
+              kind: VolumeSnapshot
+              apiGroup: snapshot.storage.k8s.io
+            resources:
+              requests:
+                storage: 1Gi
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: rox-reader
+          spec:
+            restartPolicy: Never
+            nodeSelector:
+              kubernetes.io/hostname: $reader_node
+            containers:
+              - name: reader
+                image: busybox:latest
+                command: ["/bin/sh", "-c", "cat /data/test-file.txt; sleep 3600"]
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+                    readOnly: true
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: rox-pvc
+                  readOnly: true
+          YAML
+          kubectl -n "$NAMESPACE" wait --for=condition=Ready pod/rox-reader --timeout=240s || fail "rox-reader is not Ready"
+          # Ready is before its `cat` has printed: poll. A read that never
+          # returns is a server that lost its disk mid-read.
+          for i in $(seq 1 45); do
+            kubectl -n "$NAMESPACE" logs rox-reader 2>/dev/null | grep -q ROX_CROSS_NODE_DATA && break
+            sleep 2
+          done
+          kubectl -n "$NAMESPACE" logs rox-reader 2>/dev/null | grep -q ROX_CROSS_NODE_DATA ||
+            fail "rox-reader on '$reader_node' has not read the snapshot's data after 90 s (its NFS read hangs: has the NFS server lost its disk?)"
+          echo "rox-reader on '$reader_node' reads the snapshot's data"
+  - name: 03-nfs-server-keeps-its-disk
+    try:
+    - script:
+        shell: bash
+        timeout: 330s
+        content: |
+          set -u
+          fail() { echo "FAIL: $*"; exit 1; }
+          pv=$(kubectl -n "$NAMESPACE" get pvc rox-pvc -o jsonpath='{.spec.volumeName}')
+          nqn="nqn.2024-11.com.flint:volume:$pv"
+          reader_node=$(kubectl -n "$NAMESPACE" get pod rox-reader -o jsonpath='{.spec.nodeName}')
+          srv_node=$(kubectl get pods -A --field-selector "metadata.name=flint-nfs-$pv" -o jsonpath='{.items[0].spec.nodeName}')
+          [ -n "$srv_node" ] || fail "no NFS server pod flint-nfs-$pv"
+          echo "ROX volume $pv: NFS server on '$srv_node', its only reader on '$reader_node'"
+          # The layout the test depends on: otherwise it would pass without
+          # exercising anything.
+          [ "$srv_node" != "$reader_node" ] || fail "layout: the NFS server is on the reader's node; the test needs them apart"
+          vas=$(kubectl get volumeattachment -o jsonpath="{range .items[?(@.spec.source.persistentVolumeName=='$pv')]}{.spec.nodeName}{' '}{end}")
+          echo "the ROX PV's VolumeAttachments (NFS clients): ${vas:-none}"
+          backend=$(kubectl get pods -A -l app=flint-csi-node --field-selector "spec.nodeName=$srv_node" \
+            -o jsonpath='{.items[0].spec.containers[*].env[?(@.name=="BLOCK_DEVICE_BACKEND")].value}')
+          echo "block backend: ${backend:-unset}"
+          # The consumer's own view: the NFS server node's kernel controller
+          # for the volume, the connection its backing disk is mounted on.
+          host="nqn.2024-11.com.flint:node:$srv_node"
+          kubectl -n "$NAMESPACE" apply -f - <<YAML
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: nvme-probe
+          spec:
+            restartPolicy: Never
+            nodeSelector:
+              kubernetes.io/hostname: $srv_node
+            containers:
+              - name: probe
+                image: busybox:latest
+                command: ["sleep", "3600"]
+          YAML
+          kubectl -n "$NAMESPACE" wait --for=condition=Ready pod/nvme-probe --timeout=120s || fail "nvme-probe is not Ready"
+          states() {
+            kubectl -n "$NAMESPACE" exec nvme-probe -- sh -c '
+              for c in /sys/class/nvme/nvme*; do
+                [ "$(cat $c/subsysnqn 2>/dev/null)" = "$1" ] &&
+                  [ "$(cat $c/hostnqn 2>/dev/null)" = "$2" ] &&
+                  echo "${c##*/}=$(cat $c/state 2>/dev/null)"
+              done; true' sh "$nqn" "$host"
+          }
+          first=$(states)
+          if [ -z "$first" ]; then
+            if [ "$backend" = ublk ]; then
+              echo "SKIP: ublk backend: a same-node backing disk is a ublk device, with no NVMe-oF connection to watch"
+              exit 0
+            fi
+            fail "no NVMe-oF controller from '$srv_node' for $nqn: the NFS server's backing disk is not connected"
+          fi
+          echo "t=0s: $first"
+          # The rehydration pass runs every 60 s: watch over two of them.
+          start=$(date +%s)
+          while [ $(( $(date +%s) - start )) -lt 150 ]; do
+            sleep 5
+            s=$(states)
+            t=$(( $(date +%s) - start ))
+            bad=$(printf '%s\n' "$s" | grep -v '=live$' || true)
+            if [ -z "$s" ] || [ -n "$bad" ]; then
+              fail "at t=${t}s the NFS server's connection to its own disk is ${s:-gone} (was: $first). A ROX reader on another node must not fence the volume's export away from the NFS server."
+            fi
+            echo "t=${t}s: $s"
+          done
+          echo "PASS: the NFS server on '$srv_node' kept its disk for 150 s with its only reader on '$reader_node'"
+  - name: 04-cleanup
+    try:
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: Pod
+          name: nvme-probe
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: Pod
+          name: rox-reader
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          name: rox-pvc
+    - delete:
+        ref:
+          apiVersion: snapshot.storage.k8s.io/v1
+          kind: VolumeSnapshot
+          name: rox-cross-node-snapshot
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: Pod
+          name: source-writer
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          name: source-pvc

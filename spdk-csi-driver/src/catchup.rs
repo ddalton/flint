@@ -3401,12 +3401,12 @@ async fn orchestrator_tick(
         let driver = driver.clone();
         let mut cfg = cfg.clone();
         let replace_cfg = replace_cfg.clone();
-        // The data-path node: the record-home PV's own VA for RWO; for
-        // RWX the raid serves under the synthetic backing PV on the NFS
-        // server's node (the parent PV's VA is the NFS *client*). Used
-        // for fencing-aware source selection and — S2 — the hot-rejoin
-        // reconcile family's raid operations.
-        let consumer = if replica_sync::is_rwx_pv(&pv) {
+        // The data-path node: the record-home PV's own VA for RWO; for an
+        // NFS-shared volume (RWX or ROX) the raid serves under the
+        // synthetic backing PV on the NFS server's node (the parent PV's
+        // VA is an NFS *client*). Used for fencing-aware source selection
+        // and — S2 — the hot-rejoin reconcile family's raid operations.
+        let consumer = if replica_sync::is_nfs_shared_pv(&pv) {
             cfg.staged_domain = crate::identity::StagedDomain::NfsBacking;
             let sid = crate::identity::StorageId::of_handle(&volume_id);
             consumers.get(&crate::identity::backing_pv_name(sid.as_str())).cloned()

@@ -1565,17 +1565,67 @@ pub fn nfs_backing_parent(pv: &PersistentVolume) -> Option<String> {
         .map(|parent| parent.to_string())
 }
 
-/// RWX PVs are NFS-mounted by their consumers: the workload node holds a
-/// VolumeAttachment but never assembles a raid (the raid lives under the
-/// NFS server pod, staged via the synthetic backing PV). Raid-presence
-/// checks keyed on this PV's attachment are structurally wrong on every
-/// node and must skip it.
-pub fn is_rwx_pv(pv: &PersistentVolume) -> bool {
-    pv.spec
+/// Why the export-rehydration pass treats a PV as NFS-served (its VAs are
+/// NFS clients, not block consumers), or `None` for a block-consumed PV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfsServedBy {
+    /// [`is_nfs_shared_pv`]: RWX or ROX access modes.
+    AccessModes,
+    /// The PV's modes read as block, but a synthetic backing PV
+    /// (`nfs-server-<its handle>`) exists, so ControllerPublish did route it
+    /// through an NFS server. Classification and routing disagree: a safety
+    /// net, never expected to fire.
+    BackingPv,
+}
+
+/// The rehydration pass's NFS test: [`is_nfs_shared_pv`], backed by the
+/// independent evidence of a backing PV. `backed` holds the parent handle
+/// of every backing PV in the same listing ([`nfs_backing_parent`]). The
+/// pass rewrites export host lists, so a misclassified user PV there cuts
+/// the NFS server off from its disk: it gets a second signal.
+pub fn nfs_served_by(
+    pv: &PersistentVolume,
+    backed: &std::collections::HashSet<String>,
+) -> Option<NfsServedBy> {
+    if is_nfs_shared_pv(pv) {
+        return Some(NfsServedBy::AccessModes);
+    }
+    if nfs_backing_parent(pv).is_some() {
+        return None;
+    }
+    let handle = pv.spec.as_ref()?.csi.as_ref()?.volume_handle.as_str();
+    backed.contains(handle).then_some(NfsServedBy::BackingPv)
+}
+
+/// A user PV that flint serves through an NFS server pod: ReadWriteMany
+/// AND ReadOnlyMany (flint's only shared implementation is the NFS path;
+/// ControllerPublish routes both there). Its consumers NFS-mount it: a
+/// workload node holds a VolumeAttachment but never connects the block
+/// device or assembles a raid. The one block consumer is the NFS server's
+/// node, staged through the synthetic backing PV (handle `nfs-server-…`,
+/// RWO, so never NFS-shared itself). Every export, raid-presence and
+/// consumer decision keyed on this PV's attachments is structurally wrong
+/// and must use the backing PV instead.
+///
+/// This is the CSI RPCs' own classification
+/// ([`crate::identity::RoleResolver::role_from_modes`]). Until 2026-12-08
+/// the background loops used an RWX-only check, so a ROX volume's reader
+/// attachments read as block consumers: the export rehydration pass fenced
+/// the volume's NVMe-oF export to a reader's node and removed the NFS
+/// server's own node, cutting the server off from its disk.
+pub fn is_nfs_shared_pv(pv: &PersistentVolume) -> bool {
+    if nfs_backing_parent(pv).is_some() {
+        return false;
+    }
+    let modes = pv
+        .spec
         .as_ref()
-        .and_then(|s| s.access_modes.as_ref())
-        .map(|m| m.iter().any(|a| a == "ReadWriteMany"))
-        .unwrap_or(false)
+        .and_then(|s| s.access_modes.as_deref())
+        .unwrap_or(&[]);
+    matches!(
+        crate::identity::RoleResolver::role_from_modes(modes),
+        crate::identity::Role::NfsShared { .. }
+    )
 }
 
 /// The authoritative replica-identity JSON for this PV: the re-placement
@@ -2343,12 +2393,58 @@ mod tests {
     }
 
     #[test]
-    fn rwx_pv_detected_by_access_mode() {
-        assert!(is_rwx_pv(&pv_with("pvc-abc", &["ReadWriteMany"])));
-        assert!(is_rwx_pv(&pv_with("pvc-abc", &["ReadWriteOnce", "ReadWriteMany"])));
-        assert!(!is_rwx_pv(&pv_with("pvc-abc", &["ReadWriteOnce"])));
-        // The synthetic backing PV is RWO — only the user-facing PV is RWX.
-        assert!(!is_rwx_pv(&pv_with("nfs-server-pvc-abc", &["ReadWriteOnce"])));
+    fn rehydrate_nfs_test_has_a_second_signal() {
+        let backed: std::collections::HashSet<String> =
+            ["pvc-shared".to_string()].into_iter().collect();
+        let none = std::collections::HashSet::new();
+        // Modes decide first.
+        assert_eq!(
+            nfs_served_by(&pv_with("pvc-rox", &["ReadOnlyMany"]), &none),
+            Some(NfsServedBy::AccessModes)
+        );
+        // Modes read as block but a backing PV exists: still NFS-served.
+        assert_eq!(
+            nfs_served_by(&pv_with("pvc-shared", &["ReadWriteOnce"]), &backed),
+            Some(NfsServedBy::BackingPv)
+        );
+        // The backing PV itself is the block consumer, never skipped.
+        assert_eq!(nfs_served_by(&pv_with("nfs-server-pvc-shared", &["ReadWriteOnce"]), &backed), None);
+        // A plain RWO volume with no backing PV is block.
+        assert_eq!(nfs_served_by(&pv_with("pvc-rwo", &["ReadWriteOnce"]), &backed), None);
+    }
+
+    #[test]
+    fn nfs_shared_pv_is_rwx_or_rox() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("pvc-abc", &["ReadWriteMany"], true),
+            ("pvc-abc", &["ReadWriteOnce", "ReadWriteMany"], true),
+            // ROX is NFS-served too: before 2026-12-08 the loops missed it.
+            ("pvc-abc", &["ReadOnlyMany"], true),
+            ("pvc-abc", &["ReadWriteOnce", "ReadOnlyMany"], true),
+            ("pvc-abc", &["ReadOnlyMany", "ReadWriteMany"], true),
+            ("pvc-abc", &["ReadWriteOnce"], false),
+            ("pvc-abc", &["ReadWriteOncePod"], false),
+            ("pvc-abc", &[], false),
+            // The synthetic backing PV is the block consumer: never shared,
+            // even if its modes ever said otherwise.
+            ("nfs-server-pvc-abc", &["ReadWriteOnce"], false),
+            ("nfs-server-pvc-abc", &["ReadOnlyMany"], false),
+        ];
+        for (handle, modes, want) in cases {
+            let pv = pv_with(handle, modes);
+            assert_eq!(is_nfs_shared_pv(&pv), *want, "{handle} {modes:?}");
+            // The CSI RPCs' classification agrees on every user PV.
+            if nfs_backing_parent(&pv).is_none() {
+                assert_eq!(
+                    matches!(
+                        crate::identity::RoleResolver::role_from_modes(modes),
+                        crate::identity::Role::NfsShared { .. }
+                    ),
+                    *want,
+                    "diverges from RoleResolver for {modes:?}"
+                );
+            }
+        }
     }
 
     #[test]
