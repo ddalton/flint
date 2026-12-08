@@ -98,7 +98,10 @@ against `Code_` 126,842) and its trust confirm adds them (both: 867,974 against 
 | `RzGhostData_R2_{lost,both}_b13m3` (the ghost fs, the fs-size invariants off) | HOLD | 44,122,459 / 194,703,716 | 41 / 49 |
 | `RzGhostAcked_R2_{lost,both}_b13m3` (the ghost fs grown to the acked size) | HOLD | 36,669,537 / 158,288,712 | 40 / 49 |
 | `RzFsEarlyData_R2_{lost,both}_b13m3` (the fs grown with the array, the fs-size invariants off) | HOLD | 60,622,872 / 274,265,773 | 41 / 49 |
-| `Rz_R2_*_b12m4` (three grows) | queued (cluster) | | |
+| `Rz_R2_lost_b12m4` (three grows) | HOLD | 226,365,630 | 47 |
+| `Rz_R2_crash_b12m4` | HOLD | 422,471,112 | 48 |
+| `Rz_R2_zombie_b12m4` | HOLD | 403,994,670 | 51 |
+| `Rz_R2_both_b12m4` | HOLD | 938,910,919 | 55 |
 | `RzGhost_R2_{lost,crash,zombie,both}_b13m3` (the fs size a ghost) | VIOL `Inv_FsLegsFit` | 149,513 to 415,681 | 12 |
 | `RzCtl_R2_{lost,crash,zombie,both}_b13m3` (no barrier) | VIOL `Inv_NoNewLoss` | 1,155 to 2,059 | 6 |
 | `RzNoGuard_R2_{lost,both}_b13m3` (no leg-size guard) | VIOL `Inv_ShortNeverServes` | 265, 357 | 4 |
@@ -125,6 +128,20 @@ Even with the fs size a ghost, no acked write is lost:
 
 So the record shape needs no NodeExpandVolume change.
 
+**Three replicas (the cluster, so far).**
+
+| Arm | Verdict | Distinct | Depth |
+|---|---|---|---|
+| `RzCtl_R3_{lost,crash,zombie,both}_b13m3` (no barrier) | VIOL `Inv_NoNewLoss` | 10,625 to 28,092 | 7 |
+| `Code_R3f1e2_lost` | HOLD | 2,568,273 | 31 |
+| `Code_R3f1e2_crash` | HOLD | 5,354,255 | 34 |
+| `Code_R3f1e2_zombie` | HOLD | 12,083,077 | 41 |
+| `Code_R3f1e2_both` | HOLD | 43,000,463 | 46 |
+| `Rz_R3_lost_b1m3` | HOLD | 3,034,833,618 | 50 |
+| `Rz_R3_{crash,zombie,both}_b1m3`, `Rz_R3_*_b13m3` | running (cluster) | | |
+
+At three replicas too, the code's capture reaches as many states as the capture off: lost, crash and zombie are 2026-12-06's capture-off `Rec_R3f1e2_` counts exactly, and both is rev 21's `RecNoCap_R3f1e2_both`. Only the crash's depth is shorter (34, not 35).
+
 ## How they ran
 
 - **Workstation** (`runs.out`): `run.sh`, tla-mc 0.4.1 interpreted, 8 workers.
@@ -147,7 +164,7 @@ So the record shape needs no NodeExpandVolume change.
 
 ## Not done
 
-- Three replicas, and the two-replica arms with a third grow: running on the cluster (above).
+- Three replicas: the resize arms after `Rz_R3_lost_b1m3`, running on the cluster (above).
   Rev 21's `Rec_R3f2e3_both` lost a node to memory at depth 35, so the `both` rows here may need
   more memory than these nodes have spare.
 - The liveness observation below is not modelled.
