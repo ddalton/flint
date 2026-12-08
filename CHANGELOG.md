@@ -207,6 +207,26 @@ covered by the stability guarantee.
   `Value`. flint parses JSON from the network (the S3 and lite gateway
   APIs, the node agent's), so these are fixed, not accepted. The driver
   moves from 1.0.140, the other crates from 1.0.151.
+- **rusqlite 0.43 (bundled SQLite 3.54.1), for RUSTSEC-2026-0459; the
+  advisory is fixed, no longer accepted** (2026-12-08;
+  `spdk-csi-driver/Cargo.toml` + `Cargo.lock`, `osv-scanner.toml`). The
+  SQLite bundled before 3.54.0 (CVE-2026-119375) could return stale
+  page-cache memory from a query on a crafted database whose `-wal` file
+  has a mismatched page size. The attacker must plant both files where
+  the process opens its database, so 1.63.0 and 1.64.0 shipped with the
+  advisory accepted. SQLite is the NFSv4 and pNFS state store
+  (`state_backend/sqlite.rs`, `extent_alloc.rs`), linked by the
+  per-volume NFS server, the pNFS server and the lite NFS proxy. rusqlite
+  moves from 0.31.0 to 0.43.0 and libsqlite3-sys from 0.28.0 (SQLite
+  3.45.0) to 0.40.0 (SQLite 3.54.1). The acceptance is removed from
+  `osv-scanner.toml`: the CVE gate passes without it, and fails on this
+  advisory with the old lockfile.
+  - rusqlite is built with only the `cache` default feature
+    (`prepare_cached`). The other default, `ffi-sqlite-wasm-rs`, is for
+    wasm targets and would add two crates to the lockfile.
+  - rusqlite no longer binds a `u64` unless its `fallible_uint` feature is
+    on. The state backend already binds offsets and ids as `i64`; one
+    extent-allocator test bound a `u64` and now casts it the same way.
 
 ## [1.64.0] - 2026-11-24
 

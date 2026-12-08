@@ -3100,7 +3100,7 @@ mod tests {
         let rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM extents WHERE volume = ?1 AND physical_offset = ?2",
-                params![VOL, phys1],
+                params![VOL, phys1 as i64],
                 |r| r.get(0),
             )
             .unwrap();
@@ -3109,7 +3109,7 @@ mod tests {
         let free_rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM extent_free WHERE volume = ?1 AND physical_offset = ?2",
-                params![VOL, phys1],
+                params![VOL, phys1 as i64],
                 |r| r.get(0),
             )
             .unwrap();
