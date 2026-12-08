@@ -37,6 +37,7 @@
 #      SPDK_BASE (dilipdalton/spdk-tgt:<the chart's pinned tag>)
 #      KIND_NODE_IMAGE (kindest/node:v1.34.0)  REPORT_DIR (unset)
 #      NODE_MEMORY (unset, e.g. 8g)  NODE_CPU_SHARES (unset, e.g. 205)
+#      SYS_RW (0; 1 = each node's /sys read-write, see the node loop)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -194,6 +195,15 @@ for n in $(kind get nodes --name "$CLUSTER"); do
     docker update ${NODE_MEMORY:+--memory "$NODE_MEMORY" --memory-swap "$NODE_MEMORY"} \
       ${NODE_CPU_SHARES:+--cpu-shares "$NODE_CPU_SHARES"} "$n" >/dev/null
   fi
+  # SYS_RW=1: /sys read-write in the node, as a real node's privileged pod
+  # has it, so an unstage's `nvme disconnect` removes its kernel controller
+  # (tests/sanity/kind-sanity.sh does the same). Read-only, the disconnect
+  # fails silently and the controller retries until ctrl_loss_tmo; the next
+  # stage of that volume from another node is then refused, which fails the
+  # second pod of snapshot-restore, pvc-clone and volume-expansion and the
+  # clean-shutdown remount. Off by default: the barrier drill was checked
+  # with /sys read-only.
+  if [ "${SYS_RW:-0}" = 1 ]; then docker exec "$n" mount -o remount,rw /sys; fi
   docker exec "$n" mkdir -p "/etc/containerd/certs.d/localhost:${REG_PORT}"
   printf '[host."http://%s:5000"]\n' "$REG_NAME" |
     docker exec -i "$n" cp /dev/stdin "/etc/containerd/certs.d/localhost:${REG_PORT}/hosts.toml"

@@ -1,0 +1,11 @@
+# A systemd --user unit: install with tests/nightly/README.md.
+[Unit]
+Description=flint nightly: the CSI driver's SPDK-side tests against main (tests/nightly)
+
+[Service]
+Type=oneshot
+ExecStart=%h/nightly/bin/box-nightly.sh
+Nice=10
+CPUWeight=50
+MemoryMax=24G
+TimeoutStartSec=5h
