@@ -22,6 +22,17 @@ spec:
         file: 02-verify.yaml
     - assert:
         file: 02-assert.yaml
+    # The verifier prints which check failed and the files it read; the
+    # writers print a failed lock.
+    catch:
+    - podLogs:
+        name: rwx-verifier
+    - podLogs:
+        name: rwx-writer-1
+    - podLogs:
+        name: rwx-writer-2
+    - podLogs:
+        name: rwx-writer-3
   - name: 03-cleanup
     try:
     # kuttl applied these bare objects (a no-op re-apply); the step's

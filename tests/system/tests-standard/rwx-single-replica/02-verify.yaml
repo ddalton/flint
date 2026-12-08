@@ -11,60 +11,71 @@ spec:
     - -c
     - |
       echo "=== RWX Verification Test ==="
-      
-      # Wait for writers to complete (15 seconds)
-      sleep 15
-      
+
+      # Wait for the writers (each takes at least 10 s), at most 120 s.
+      n=0
+      while [ "$(grep -l Completed /data/writer-1.log /data/writer-2.log /data/writer-3.log 2>/dev/null | wc -l)" -lt 3 ]; do
+        n=$((n + 1))
+        if [ $n -gt 120 ]; then
+          echo "FAIL: the writers did not all complete within 120 s"
+          for w in 1 2 3; do echo "--- writer-$w.log"; cat /data/writer-$w.log 2>&1; done
+          exit 1
+        fi
+        sleep 1
+      done
+      echo "All 3 writers completed (waited ${n} s)"
+
       echo ""
-      echo "1. Checking if shared.log exists and has data from all 3 writers..."
+      echo "1. shared.log: every writer's 10 lines, none lost"
       if [ ! -f /data/shared.log ]; then
         echo "FAIL: shared.log does not exist"
         exit 1
       fi
-      
-      # Count messages from each writer
-      writer1_count=$(grep -c "writer-1:" /data/shared.log || true)
-      writer2_count=$(grep -c "writer-2:" /data/shared.log || true)
-      writer3_count=$(grep -c "writer-3:" /data/shared.log || true)
-      
-      echo "   writer-1 messages: $writer1_count"
-      echo "   writer-2 messages: $writer2_count"
-      echo "   writer-3 messages: $writer3_count"
-      
-      if [ "$writer1_count" -lt 5 ] || [ "$writer2_count" -lt 5 ] || [ "$writer3_count" -lt 5 ]; then
-        echo "FAIL: Not enough messages from all writers"
+      fail=0
+      for w in 1 2 3; do
+        c=$(grep -c "^writer-$w: Message [0-9]* at " /data/shared.log)
+        echo "   writer-$w messages: $c"
+        [ "$c" = 10 ] || fail=1
+      done
+      total=$(wc -l < /data/shared.log | tr -d ' ')
+      echo "   lines in shared.log: $total"
+      [ "$total" = 30 ] || fail=1
+      if [ $fail = 1 ]; then
+        # Every append was made holding the lock, so a lost or torn line is
+        # a real failure (of the lock or of the server), not NFS's unlocked
+        # O_APPEND race.
+        echo "FAIL: shared.log should hold exactly 10 lines from each writer"
+        echo "--- shared.log"
+        cat /data/shared.log
         exit 1
       fi
-      
-      echo "PASS: All writers wrote to shared file"
-      
+      echo "PASS: all 30 locked appends from 3 writers are in shared.log"
+
       echo ""
       echo "2. Checking individual writer logs..."
       for i in 1 2 3; do
-        if [ ! -f /data/writer-$i.log ]; then
-          echo "FAIL: writer-$i.log does not exist"
+        c=$(grep -c "^writer-$i: Progress" /data/writer-$i.log)
+        if [ "$c" != 10 ]; then
+          echo "FAIL: writer-$i.log has $c of 10 progress lines"
+          cat /data/writer-$i.log
           exit 1
         fi
-        if ! grep -q "Completed" /data/writer-$i.log; then
-          echo "FAIL: writer-$i did not complete"
-          exit 1
-        fi
-        echo "   writer-$i.log: OK"
+        echo "   writer-$i.log: OK (10 progress lines, completed)"
       done
-      
+
       echo "PASS: All individual logs verified"
-      
+
       echo ""
       echo "3. Display sample of concurrent writes from shared.log:"
       head -30 /data/shared.log
-      
+
       echo ""
       echo "=== ALL TESTS PASSED ==="
       echo "RWX volume successfully shared across 3 pods"
-      
+
       # Create success marker
       echo "SUCCESS" > /data/test-complete
-      
+
       exit 0
     volumeMounts:
     - name: data
@@ -74,4 +85,3 @@ spec:
     persistentVolumeClaim:
       claimName: rwx-test-pvc
   restartPolicy: Never
-
