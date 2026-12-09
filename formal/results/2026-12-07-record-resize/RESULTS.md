@@ -66,7 +66,7 @@ Inv_ShortNeverServes Inv_MoveFinished Inv_NoWipe Inv_FsLegsFit`), under SYMMETRY
 
 ## Results
 
-Every run so far gave the verdict its arm wanted.
+Every run that finished gave the verdict its arm wanted.
 
 **Identity and the code's capture (Resize FALSE).**
 
@@ -137,18 +137,44 @@ So the record shape needs no NodeExpandVolume change.
 | `Code_R3f1e2_crash` | HOLD | 5,354,255 | 34 |
 | `Code_R3f1e2_zombie` | HOLD | 12,083,077 | 41 |
 | `Code_R3f1e2_both` | HOLD | 43,000,463 | 46 |
+| `Code_R3f2e2_lost` | HOLD | 24,114,062 | 38 |
+| `Code_R3f2e2_crash` | HOLD | 48,916,397 | 41 |
+| `Code_R3f2e2_zombie` | HOLD | 86,153,537 | 47 |
+| `Code_R3f2e2_both` | HOLD | 253,577,668 | 51 |
+| `Code_R3f2e3_lost` | HOLD | 1,773,792,966 | 49 |
+| `Code_R3f2e3_crash` | HOLD | 3,779,744,171 | 53 |
+| `Code_R3f2e3_zombie` | HOLD | 8,803,835,150 | 58 |
+| `Code_R3f2e3_both` | HOLD | 29,432,085,351 | 63 |
 | `Rz_R3_lost_b1m3` | HOLD | 3,034,833,618 | 50 |
 | `Rz_R3_crash_b1m3` | HOLD | 6,189,814,410 | 52 |
 | `Rz_R3_zombie_b1m3` | HOLD | 13,160,532,410 | 58 |
-| `Rz_R3_both_b1m3` | no violation through depth 36; a node lost in 37 (below) | 18,453,257,294 (through depth 36) | 36 |
+| `Rz_R3_both_b1m3` | HOLD | 45,790,695,350 | 63 |
 | `Rz_R3_lost_b13m3` | HOLD | 3,260,599,160 | 50 |
 | `Rz_R3_crash_b13m3` | HOLD | 6,638,201,664 | 52 |
 | `Rz_R3_zombie_b13m3` | HOLD | 14,250,426,725 | 58 |
-| `Rz_R3_both_b13m3` | no violation through depth 36; a node lost in 37 (below) | 18,862,848,468 (through depth 36) | 36 |
+| `Rz_R3_both_b13m3` | HOLD | 49,491,508,898 | 64 |
 
-At three replicas too, the code's capture reaches as many states as the capture off: lost, crash and zombie are 2026-12-06's capture-off `Rec_R3f1e2_` counts exactly, and both is rev 21's `RecNoCap_R3f1e2_both`. Only the crash's depth is shorter (34, not 35).
+The two `Rz_R3_both` arms are the second queue's reruns. Their first runs, on the first queue, lost a node in depth 37, with no violation through depth 36 (18,453,257,294 and 18,862,848,468 distinct; below).
 
-**Why the both arms did not finish.** Each lost a node to its watchdog's 12 GB floor (vc0120,
+At one failure (`f1e2`), the code's capture reaches as many states as the capture off. Lost, crash and zombie are 2026-12-06's capture-off `Rec_R3f1e2_` counts exactly, and both is rev 21's `RecNoCap_R3f1e2_both`. Only the crash's depth is shorter (34, not 35).
+
+At two failures and two entries (`f2e2`) the counts are again exact: 2026-12-06's `Rec_R3f2e2_`, and rev 21's `RecNoCap_R3f2e2_both`.
+
+At three entries (`f2e3`) they are close but not equal, at the same depths:
+
+| Shape | `Code_` | 2026-12-06's `Rec_` (capture off) | Difference |
+|---|---|---|---|
+| lost | 1,773,792,966 | 1,773,792,965 | +1 |
+| crash | 3,779,744,171 | 3,779,744,180 | −9 |
+| zombie | 8,803,835,150 | 8,803,835,162 | −12 |
+
+The cluster's counts don't depend on the node count. `Code_R3f2e3_both`'s stopped runs on 33 and 32 nodes (below) match its full pass, to the state, at the depths they reached. Rev 21's `Rec_R3f2e3_both` also matched itself on 25 and 31 nodes through depth 34. So the difference is in the models, not in the checker.
+
+It may not come from the capture. The two sides also differ by model revision: rev 22 with `Resize` FALSE against 2026-12-06's model. Rev 21's capture-off arms matched 2026-12-06's counts wherever both ran (`R2f1e2` lost, crash and zombie), but neither rev 21 nor rev 22 has a capture-off run at `f2e3`. If the capture is the cause, then the argument above, that a capture mark is one the monitor could write just before the unstage, is not exact at `f2e3`. A capture-off run of rev 22 at `R3f2e3_lost` would tell which.
+
+`Code_R3f2e3_both` has no capture-off count, because rev 21's `RecNoCap_R3f2e3_both` was skipped. It is the first full pass of a `both` shape at `f2e3`.
+
+**Why the first both runs did not finish.** Each lost a node to its watchdog's 12 GB floor (vc0120,
 node 7, at 06:35Z; vc0112, node 2, at 13:31Z), and node 0 then hung until `queue.sh`'s stall
 check stopped it. Node 0's DONE lines say "ERROR (MISMATCH)", as for any run that did not end;
 no invariant was violated. Rev 21's `Rec_R3f2e3_both` was lost the same way. The cause is
@@ -170,7 +196,11 @@ no invariant was violated. Rev 21's `Rec_R3f2e3_both` was lost the same way. The
 
 So the earlier reading ("the fingerprint tables doubled", `../2026-12-07-record-r21/`) was
 wrong: they could not double. At `-fpmem 32768` a table can reach 2^22 slots, 32 GB a node only
-if it holds more than 1,610,612,736 fingerprints. The second queue below reruns the three arms so.
+if it holds more than 1,610,612,736 fingerprints. The second queue below reran the three arms so,
+on 31 nodes, and all three are full passes. Each reached more than the 20,132,659,200 that the 25
+nodes held before they spilled. No node's tables grew to 2^22 slots: the largest arm,
+`Rz_R3_both_b13m3`, came to 1,596,500,287 fingerprints a node. At 32768 the spill point is
+3,221,225,472 a node, or 99,857,989,632 on 31 nodes.
 
 ## How they ran
 
@@ -214,9 +244,47 @@ if it holds more than 1,610,612,736 fingerprints. The second queue below reruns 
   arms stood for. `Code_R3f2e3_both` is the `Code_` arm that rev 21's `RecNoCap_R3f2e3_both`,
   skipped 2026-12-07, was left to.
 
+  The seven `Code_R3f2e2_*` and `Code_R3f2e3_{lost,crash,zombie}` runs ran on the 33 nodes, in 70
+  to 71 s each at `f2e2`, and 430 s, 851 s and 3,493 s at `f2e3`. Then two nodes fell behind in
+  turn, and the queue was staged again without each:
+  - **33 nodes.** `Code_R3f2e3_both` started at 20:08:56Z. vc0132, under the CDP cluster's load
+    (a load average of about 43), fell behind. 8 to 12 GB of its peers' frames went through its
+    inbox file each level, while the other nodes waited at the level barrier. The run was stopped
+    at 20:52Z, at depth 31, with no violation (3,117,725,063 distinct).
+  - **32 nodes, without vc0132** (`stage-r3-both-n32.sh`, PORT 27800; each node's list kept as
+    `queue.list.r3both-n33-20261208`). The run started again at 20:58:39Z as
+    `r22-code-r3f2e3-both-n32`. vc0111 then fell behind the same way, on its disk: up to 15.9 GB a
+    level through its inbox file, at 39% iowait. The run was stopped at 21:58Z, at depth 34, with
+    no violation (7,601,624,564 distinct).
+  - **31 nodes, without vc0111 either** (`stage-r3-both-n31.sh`, PORT 27820; lists kept as
+    `queue.list.r3both-n32-20261208`), staged at 22:04Z. The slots ran from 22:06:19Z, the last
+    ending 2026-12-12 08:06Z, with these rows:
+    - `r22-code-r3f2e3-both-n31`, 16 h: full pass in 17,959 s.
+    - `r22-rz-r3-both-b1m3-2`, 20 h: 23,484 s.
+    - `r22-rz-r3-both-b13m3-2`, 20 h: 32,006 s.
+    - `r21-r3f2e3-both-2`, 24 h.
+
+  The stopped runs' DONE lines say "ERROR (MISMATCH)" with rc 143, as for any run that did not
+  end.
+
+  On 31 nodes, other nodes fell behind too, but the runs finished.
+  - In `-n31` it was vc0112. Up to 50 GB a level went through its inbox file, and its checker
+    waited on disk (66% iowait) while the other 30 nodes waited for it.
+  - In `r21-r3f2e3-both-2` it was vc0113 and vc0106, at up to 61 GB a level.
+
+  The six nodes checked, vc0112, vc0113 and vc0106 among them, have the same disks (four Toshiba
+  MG04ACA200NY HDDs). Once a node falls behind, the
+  frames its peers send it go to its inbox file (tla-mc 0.4.2's `-inbox-mem`, 1024 MB in
+  memory), and it reads them back at disk speed, so it stays behind. That costs time, not memory.
+
 ## Not done
 
-- Three replicas: the `both` arms of the second queue (above), running.
+- Rev 21's `Rec_R3f2e3_both`, queued again as `r21-r3f2e3-both-2` (the last row above), is
+  running; it started 2026-12-09 18:30:30Z. Through depth 34 its counts are the lost run's, to the
+  state: 64,277,160,627 generated, 15,380,009,882 distinct. It goes in rev 21's record,
+  `../2026-12-07-record-r21/RESULTS.md`.
+- A capture-off run of rev 22 at `R3f2e3`, which would say where the `f2e3` count differences come
+  from (above).
 - The liveness observation below is not modelled.
 
 ## A liveness observation (SPDK, not modelled)
