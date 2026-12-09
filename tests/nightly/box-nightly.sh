@@ -116,6 +116,15 @@ for c in $(kind get clusters 2>/dev/null); do
     *) refuse "kind cluster $c is up: another rig shares this host" ;;
   esac
 done
+# A registry whose cluster was deleted still holds REG_PORT, and every leg's
+# own registry then fails to start (2026-12-09: a hand-run rig's, left up).
+for c in $(docker ps --filter "publish=$REG_PORT" --format '{{.Names}}' 2>/dev/null); do
+  case "$c" in
+    nightly-*-registry) say "removing $c, a killed run's registry"
+                        docker rm -f "$c" >/dev/null 2>&1 ;;
+    *) refuse "container $c holds 127.0.0.1:$REG_PORT: another rig's registry" ;;
+  esac
+done
 IMG="$WORK/kind-spdk.img"
 for l in $(losetup -nO NAME -j "$IMG" 2>/dev/null); do
   say "detaching $l, a killed run's loop device"
