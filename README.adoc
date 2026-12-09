@@ -345,6 +345,79 @@ comment on that key in `values.yaml` before you do.
 
 ⚠️ **IMPORTANT**: The root filesystem disk cannot be used by SPDK. You must have at least one additional disk per node.
 
+[[volatile-write-cache]]
+==== Drives with a volatile write cache
+
+⚠️ Read this if your nodes use consumer NVMe or SATA SSDs.
+
+Many drives, most consumer SSDs among them, acknowledge a write while it
+is still in a volatile cache, and can write that cache out to flash in any
+order. Flint passes an application's flushes (`fsync`, `O_DSYNC` writes,
+file system journal commits) through to the drive, so data an application
+flushed is on the flash. But SPDK's blobstore, which keeps the map of
+every volume on a disk, assumes the disk keeps writes in the order they
+complete, and flint does not yet order them itself. On a drive with a
+volatile cache, a sudden power loss can therefore damage the volumes on
+that node's disks, not only lose their unflushed writes. When the node
+comes back:
+
+* a volume, or every volume on the disk, can fail to open;
+* two volumes can end up sharing space, so writes to one show up in the
+  other;
+* a deleted volume can come back, with its data cleared;
+* a thin-provisioned volume (the default) can show data from a volume
+  deleted earlier.
+
+Data an application flushed is on the drive, but cannot be read if its
+volume no longer opens. A power loss that takes every node holding a
+volume's replicas, such as a rack or a site outage, can damage all of
+them.
+
+Not affected:
+
+* drives that report no volatile write cache. Many datacenter SSDs with
+  power-loss protection report none, and so do AWS i4i instance storage
+  and EBS; check yours.
+* a crash or restart of `spdk-tgt`, and a clean reboot of the node: the
+  drive stays powered and writes its cache out.
+
+Check each disk you give to flint:
+
+[source,bash]
+----
+cat /sys/block/nvme1n1/queue/write_cache   # "write back": the drive has a volatile cache
+sudo nvme id-ctrl /dev/nvme1 -H | grep -i "volatile write cache"
+----
+
+If a disk reports `write back`, use drives with power-loss protection,
+put the nodes on a UPS that shuts them down cleanly, or turn the drive's
+cache off:
+
+[source,bash]
+----
+sudo nvme set-feature /dev/nvme1 --feature-id=6 --value=0
+sudo nvme get-feature /dev/nvme1 --feature-id=6 -H   # Volatile Write Cache Enable (WCE): Disabled
+----
+
+Spell out `--value`: in nvme-cli 2.x, `-v` means `--verbose`. For a SATA
+drive, `sudo hdparm -W 0 /dev/sdX` turns its cache off.
+
+With the cache off, a write is on the flash when it completes, so the
+blobstore's order holds. It costs write speed, and on a consumer drive it
+can cost almost all of it. On a Crucial P310, sequential 128 KiB writes
+into a new thin volume dropped from 2,557 to 146 MiB/s, and random 4 KiB
+writes to a thick volume from 516,000 to 22,500 IOPS. A drive may turn
+its cache back on at power-up, and may refuse to save the setting (the
+P310 refuses `--save` for it), so run the command at every boot before
+kubelet starts, for example from a systemd unit ordered
+`Before=kubelet.service`.
+`/sys/block/.../queue/write_cache` still says `write back` afterwards:
+check with `nvme get-feature`.
+
+Do not write `write through` into `/sys/block/.../queue/write_cache`. That
+only stops the kernel from sending flushes. The drive keeps its cache on,
+and flushed data is no longer safe either.
+
 ==== Software Requirements
 
 * **Kubernetes cluster** (1.21+) with kubectl access

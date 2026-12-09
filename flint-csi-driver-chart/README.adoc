@@ -31,6 +31,19 @@ these CRDs installed. The chart can also install them for you via
 are already present. Snapshots are optional: all non-snapshot operations
 work without the CRDs.
 
+=== Drives with a volatile write cache
+
+On a drive that acknowledges writes from a volatile cache (`write back` in
+`/sys/block/<disk>/queue/write_cache`, as on most consumer SSDs), a sudden
+power loss can damage the volumes on that node's disks: a volume can fail
+to open, two volumes can end up sharing space, and a deleted volume can
+come back. Drives that report no volatile cache, as many datacenter SSDs
+with power-loss protection, AWS i4i instance storage and EBS do, are not
+affected. Otherwise use a UPS that shuts the nodes down cleanly, or turn
+the drive's cache off at every boot, which costs a consumer drive most of
+its write speed. How to check a disk, and what each option costs:
+https://github.com/ddalton/flint#volatile-write-cache[Drives with a volatile write cache].
+
 === Hugepages Configuration
 
 By default each node running Flint CSI reserves hugepages for SPDK. Configure
