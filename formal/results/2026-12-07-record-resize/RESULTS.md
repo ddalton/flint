@@ -158,9 +158,9 @@ The two `Rz_R3_both` arms are the second queue's reruns. Their first runs, on th
 
 At one failure (`f1e2`), the code's capture reaches as many states as the capture off. Lost, crash and zombie are 2026-12-06's capture-off `Rec_R3f1e2_` counts exactly, and both is rev 21's `RecNoCap_R3f1e2_both`. Only the crash's depth is shorter (34, not 35).
 
-At two failures and two entries (`f2e2`) the counts are again exact: 2026-12-06's `Rec_R3f2e2_`, and rev 21's `RecNoCap_R3f2e2_both`.
+At two failures and MaxEpoch 2 (`f2e2`) the counts are again exact: 2026-12-06's `Rec_R3f2e2_`, and rev 21's `RecNoCap_R3f2e2_both`.
 
-At three entries (`f2e3`) they are close but not equal, at the same depths:
+At MaxEpoch 3 (`f2e3`) they are close but not equal, at the same depths:
 
 | Shape | `Code_` | 2026-12-06's `Rec_` (capture off) | Difference |
 |---|---|---|---|
@@ -170,7 +170,8 @@ At three entries (`f2e3`) they are close but not equal, at the same depths:
 
 The cluster's counts don't depend on the node count. `Code_R3f2e3_both`'s stopped runs on 33 and 32 nodes (below) match its full pass, to the state, at the depths they reached. Rev 21's `Rec_R3f2e3_both` also matched itself on 25 and 31 nodes through depth 34. So the difference is in the models, not in the checker.
 
-It may not come from the capture. The two sides also differ by model revision: rev 22 with `Resize` FALSE against 2026-12-06's model. Rev 21's capture-off arms matched 2026-12-06's counts wherever both ran (`R2f1e2` lost, crash and zombie), but neither rev 21 nor rev 22 has a capture-off run at `f2e3`. If the capture is the cause, then the argument above, that a capture mark is one the monitor could write just before the unstage, is not exact at `f2e3`. A capture-off run of rev 22 at `R3f2e3_lost` would tell which.
+It may not come from the capture. The two sides also differ by model revision: rev 22 with `Resize` FALSE against 2026-12-06's model. Rev 21's capture-off arms matched 2026-12-06's counts wherever both ran (`R2f1e2` lost, crash and zombie), but neither rev 21 nor rev 22 has a capture-off run at `f2e3`. If the capture is the cause, then the argument above, that a capture mark is one the monitor could write just before the unstage, is not exact at `f2e3`. `NoCap_R3f2e3_lost`, a capture-off run of rev 22, is queued to tell which
+(Not done).
 
 `Code_R3f2e3_both` has no capture-off count, because rev 21's `RecNoCap_R3f2e3_both` was skipped. It is the first full pass of a `both` shape at `f2e3`.
 
@@ -263,6 +264,10 @@ nodes held before they spilled. No node's tables grew to 2^22 slots: the largest
     - `r22-rz-r3-both-b1m3-2`, 20 h: 23,484 s.
     - `r22-rz-r3-both-b13m3-2`, 20 h: 32,006 s.
     - `r21-r3f2e3-both-2`, 24 h.
+    - `r22-nocap-r3f2e3-lost` (`NoCap_R3f2e3_lost`: `Code_R3f2e3_lost` with `Capture` FALSE), 1 h.
+      It was appended to the running queue on 2026-12-09 (port 27825). It has no slot, because
+      `queue.sh` keeps the `queue.base` it read when it started. The nodes' `queue.sh` was checked
+      to be byte for byte the one stage writes.
 
   The stopped runs' DONE lines say "ERROR (MISMATCH)" with rc 143, as for any run that did not
   end.
@@ -283,8 +288,9 @@ nodes held before they spilled. No node's tables grew to 2^22 slots: the largest
   running; it started 2026-12-09 18:30:30Z. Through depth 34 its counts are the lost run's, to the
   state: 64,277,160,627 generated, 15,380,009,882 distinct. It goes in rev 21's record,
   `../2026-12-07-record-r21/RESULTS.md`.
-- A capture-off run of rev 22 at `R3f2e3`, which would say where the `f2e3` count differences come
-  from (above).
+- `NoCap_R3f2e3_lost`, queued after it, says where the `f2e3` count differences come from. If it
+  gives 2026-12-06's 1,773,792,965, the capture makes the difference. If it gives `Code_`'s
+  1,773,792,966, the revision does.
 - The liveness observation below is not modelled.
 
 ## A liveness observation (SPDK, not modelled)

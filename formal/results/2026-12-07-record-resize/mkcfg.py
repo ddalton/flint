@@ -36,6 +36,9 @@ Arms (two replicas, one failure, MaxEpoch 2, SymV; shapes lost, crash, zombie, b
                 (FsAfterCtl FALSE), the floor read: must fail Inv_FsLegsFit or Inv_FsFits;
                 RzFsEarlyData_ the same with the fs-size invariants off (and FloorSkips TRUE)
   RzOff_*       Resize FALSE with rev 21's capture: rev 21's Rec_R2f1e2 counts, exactly (identity)
+  NoCap_*       Resize FALSE with the capture off (2026-12-06's setting), R3f2e3 lost only: is
+                Code_R3f2e3_lost's count against 2026-12-06's the capture's or the revision's
+                (2026-12-09)
   Probe_*       FlintCatchupSGRProbe.tla, no symmetry: each must be reached (FAIL)
 """
 import os, sys
@@ -84,6 +87,8 @@ for sh in SHAPES:
     for size in ('R2f1e2', 'R2f1e3', 'R3f1e2', 'R3f2e2', 'R3f2e3'):
         arm(f'Code_{size}_{sh}', 'Resize FALSE, the code\'s capture', 'pass', sh, SIZES[size], None,
             dict(Resize=False), SAFE + ['Inv_ReadUnique'])
+arm('NoCap_R3f2e3_lost', 'Resize FALSE, the capture off', 'pass', 'lost', SIZES['R3f2e3'], None,
+    dict(Resize=False, Capture=False), SAFE + ['Inv_ReadUnique'])
 for sh in ('lost', 'both'):
     arm(f'RzGhostData_R2_{sh}_b13m3', 'the fs size a ghost, the fs-size invariants off', 'pass', sh, R2,
         'b13m3', dict(FsGrowIsWrite=False), DATA)
