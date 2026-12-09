@@ -15,6 +15,10 @@
 #           device on a sparse file (no disk is wiped)
 #   barrier kind-spdk.sh SUITES=barrier: the raid1 membership barrier drill,
 #           on a cluster of its own with /sys read-only, as it was checked
+#   drop    kind-spdk.sh SUITES=replica-drop: a 3-replica volume's leg cut
+#           (8 s, 90 s) and its spdk-tgt killed under a QD1 writer; each
+#           replica read on its own (tests/system/kind-replica-drop-drill.sh),
+#           with /sys read-only, as it was checked; its artifacts in drop/art
 #   sanity  tests/sanity/kind-sanity.sh: csi-sanity, four passes. It runs
 #           every spec whatever fails, so this leg fails on a failed spec
 #           that sanity-known-failures.txt does not list, and on a listed
@@ -36,7 +40,7 @@
 #      this runner's alone: it is reset to origin/$REF every run)  CTX
 #      ($HOME/nightly/ctx; SRC and CTX stay under $HOME, where a
 #      snap-packaged docker can read a build context)  REF (main)
-#      LEGS ("spdk barrier sanity pnfs")  FORCE (0; 1 = run even if the last run
+#      LEGS ("spdk barrier drop sanity pnfs")  FORCE (0; 1 = run even if the last run
 #      tested this commit)  SPDK_DISK_SERIAL (unset: the SPDK legs run on a
 #      loop device over a sparse file of SPDK_DISK_SIZE, 60G, in $WORK; set:
 #      on the whole disk with that serial, found by serial because device
@@ -56,7 +60,7 @@ WORK="${WORK:-/mnt/nvme/nightly}"
 SRC="${SRC:-$HOME/nightly/src}"
 CTX="${CTX:-$HOME/nightly/ctx}"
 REF="${REF:-main}"
-LEGS="${LEGS:-spdk barrier sanity pnfs}"
+LEGS="${LEGS:-spdk barrier drop sanity pnfs}"
 FORCE="${FORCE:-0}"
 SPDK_DISK_SIZE="${SPDK_DISK_SIZE:-60G}"
 MIN_ROOT_GB="${MIN_ROOT_GB:-15}"
@@ -191,6 +195,7 @@ kind_spdk() { # <leg> <suites> [VAR=value...]: kind-spdk.sh on SPDK_DISK, or a f
 }
 leg_spdk() { kind_spdk spdk "standard clean-shutdown replica-rebuild" SYS_RW=1; }
 leg_barrier() { kind_spdk barrier barrier; }
+leg_drop() { kind_spdk drop replica-drop ART="$OUT/drop/art"; }
 leg_sanity() {
   local w="$WORK/sanity" pass d="$OUT/sanity"
   CLUSTER=nightly-sanity REG_PORT=$REG_PORT TAG=$TAG BUILD=0 NICE_SPDK=1 WORK="$w" \
@@ -225,7 +230,7 @@ VERDICT=PASS
 if run build build; then
   for leg in $LEGS; do
     case "$leg" in
-      spdk|barrier|sanity|pnfs) run "$leg" "leg_$leg" || VERDICT=FAIL ;;
+      spdk|barrier|drop|sanity|pnfs) run "$leg" "leg_$leg" || VERDICT=FAIL ;;
       *) RESULT[$leg]=FAIL; DUR[$leg]=0; VERDICT=FAIL; say "unknown leg $leg" ;;
     esac
   done
