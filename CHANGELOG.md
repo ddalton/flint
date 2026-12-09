@@ -103,6 +103,14 @@ covered by the stability guarantee.
   SPDK's unit and functional suites but, as written, costs thin volumes
   82-95% of their first-write speed on such a drive, so it is not shipped.
 
+### Changed
+
+- `osv-scanner.toml` no longer ignores GHSA-qwgh-2vcv-g2f7. On 2026-10-30
+  the advisory narrowed to block-buffer 0.11.0 up to 0.12.1. Flint's
+  lockfiles carry 0.10.4, outside that range, and 0.12.1, which has the fix,
+  so the entry matched nothing and osv-scanner reported it unused. The three
+  unmaintained-crate acceptances stay.
+
 ## [1.65.0] - 2026-12-08
 
 The CSI driver moves, and every image and chart moves with it. raid1
@@ -112,9 +120,11 @@ missed it are acknowledged (series patch 0014; a new chart value,
 restage no longer serves a stale leg beside an in-sync one. kube moves to
 4.2.1 and serde_json to 1.0.157 for three advisories, and rusqlite to 0.43
 (SQLite 3.54.1) for a fourth, which 1.63.0 and 1.64.0 shipped accepted.
-`osv-scanner.toml` still accepts four advisories, as 1.64.0 did: three
-unmaintained-crate notices with no fix, and GHSA-qwgh-2vcv-g2f7, whose fix
-needs digest 0.11 across the dependency graph. `spdk-tgt` moves
+`osv-scanner.toml` accepts three advisories, all unmaintained-crate
+notices with no fix. (Corrected after the release: this line said four,
+counting GHSA-qwgh-2vcv-g2f7, but that entry had matched nothing since the
+advisory narrowed to block-buffer 0.11.0 up to 0.12.1 on 2026-10-30.)
+`spdk-tgt` moves
 to **1.9.0**, the first published image with patch 0014. Published at
 `1.65.0` (and `1.65`, `1`, `latest`), multi-arch (amd64 + arm64):
 `flint-driver`, `flint-pnfs`, `flint-lite-operator` (with its
