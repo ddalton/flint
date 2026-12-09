@@ -899,7 +899,21 @@ EOF
       | select((.eventTime // .lastTimestamp // .metadata.creationTimestamp) >= $since)
       | select(.reason == "ReplicaCatchupStarted" or .reason == "ReplicaFullBuildStarted")
       | select(.message | contains("replica on " + $n + " "))] | length' 2>/dev/null)
+  # A raid assembled without the leg has no slot for it, so a hot rejoin must
+  # refuse before its window. 1.66.0-rc1 (gate166, 12-09) quiesced the raid,
+  # cut E_f and failed the add every ~7 min: "unwound: skip_rebuild add: ...
+  # Code=-22". An unreadable answer fails the check; it never reads as 0.
+  ADDFAILS=$(kubectl get events -A --field-selector "involvedObject.name=$PV" -o json 2>/dev/null |
+    jq --arg since "$(rfc3339 "$T_PART")" '[.items[]
+      | select((.eventTime // .lastTimestamp // .metadata.creationTimestamp) >= $since)
+      | select(.reason == "HotRejoinUnwound")
+      | select(.message | contains("skip_rebuild add"))] | length' 2>/dev/null)
   FAILS=""
+  case "$ADDFAILS" in
+    0) ok "no hot-rejoin window failed its add" ;;
+    ''|*[!0-9]*) FAILS="$FAILS events-unreadable"; note "the PV's Events could not be read" ;;
+    *) FAILS="$FAILS rejoin-add-failed"; note "$ADDFAILS hot-rejoin window(s) quiesced the raid and then failed the add (a raid with no slot for the leg)" ;;
+  esac
   [ -n "$SEEN_STALE" ] && ok "the old node's leg was marked $SEEN_STALE" || { FAILS="$FAILS never-stale"; note "the old node's leg never left in_sync"; }
   [ "${REBUILT:-0}" -gt 0 ] && ok "a catch-up or full build of that leg started ($REBUILT events)" \
                             || { FAILS="$FAILS no-rebuild"; note "no catch-up/full-build Event for the replica on $RAID_HOST since the partition"; }
@@ -910,7 +924,7 @@ EOF
                  || note "that leg was not in_sync again within $(( ${REJOIN_STEPS:-180} * 5 ))s (state $(old_state); a warm standby rejoins at the next reassembly)"
   [ -z "$FAILS" ] || note "2.14 checks failed:$FAILS"
   EXPECT_RESCHEDULE=cross READY_TIMEOUT=120 \
-    NOTES="consumer partition: notready, resume=${T_RESUME}s heal=${T_HEAL}s old-leg=${SEEN_STALE:-never-stale} rebuilds=${REBUILT:-0} back=${BACK:-NO}s${FAILS:+ failed:$FAILS}" verify
+    NOTES="consumer partition: notready, resume=${T_RESUME}s heal=${T_HEAL}s old-leg=${SEEN_STALE:-never-stale} rebuilds=${REBUILT:-0} add-fails=${ADDFAILS:-?} back=${BACK:-NO}s${FAILS:+ failed:$FAILS}" verify
   [ -z "$FAILS" ] || fail "2.14 FAIL:$FAILS"
   ;;
 
