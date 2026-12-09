@@ -144,6 +144,18 @@ and an online resize (`resize`). `CONTROL=1` with the barrier disabled is
 the control, as on kind. Its header lists what it needs and how it reaches
 a node.
 
+`SUITES=replica-drop` runs `kind-replica-drop-drill.sh`: one leg of a
+three-replica block volume drops out under a one-at-a-time writer (its
+NVMe-oF port cut for 8 s, cut for 90 s, or its spdk_tgt killed) and comes
+back through catch-up and hot rejoin. Each leg is then read ON ITS OWN: a
+snapshot of its lvol, exported over NVMe-oF and read from the host. A read
+through the volume can be served by any in-sync leg, so it cannot show that
+one leg lacks a write. The dropped leg must hold a gap-free prefix at the
+drop, and every leg must hold every acknowledged write once it is back. The
+90 s cut is its own control: it must drop the leg, and the leg must then lack
+acknowledged writes. It needs nvme-cli on the host and the host's
+`nvme_core` `io_timeout` at 300 s or more (tests/nightly raises it to 600).
+
 ### Pre-requisites
 
 Both StorageClasses must exist before running:

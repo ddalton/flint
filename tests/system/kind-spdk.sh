@@ -33,7 +33,8 @@
 #      CLUSTER (flint-chainsaw-spdk)  REG_PORT (5002)  TAG (git short sha)
 #      BUILD (1; 0 = both images already exist locally)  KEEP (0)
 #      SUITES ("standard clean-shutdown replica-rebuild"; "barrier" runs
-#      kind-barrier-drill.sh, which needs SPDK_BASE built with series 0014)
+#      kind-barrier-drill.sh, which needs SPDK_BASE built with series 0014;
+#      "replica-drop" runs kind-replica-drop-drill.sh, which needs nvme-cli)
 #      SPDK_BASE (dilipdalton/spdk-tgt:<the chart's pinned tag>)
 #      KIND_NODE_IMAGE (kindest/node:v1.34.0)  REPORT_DIR (unset)
 #      NODE_MEMORY (unset, e.g. 8g)  NODE_CPU_SHARES (unset, e.g. 205)
@@ -60,9 +61,10 @@ export KUBECONFIG="${KUBECONFIG_PRIVATE:-$(mktemp -d)/kubeconfig}"
 step() { printf '\n▶ %s\n' "$*" >&2; }
 fail() { printf '\n✗ %s\n' "$*" >&2; exit 1; }
 
-chainsaw_suite=$(printf '%s\n' $SUITES | grep -vx barrier || true)
+chainsaw_suite=$(printf '%s\n' $SUITES | grep -vx -e barrier -e replica-drop || true)
 for t in docker kind kubectl helm wipefs $( [ -n "$chainsaw_suite" ] && echo chainsaw ) \
-    $( [ "$BUILD" = 1 ] && echo cargo-zigbuild ); do
+    $( [ "$BUILD" = 1 ] && echo cargo-zigbuild ) \
+    $( printf '%s\n' $SUITES | grep -qx replica-drop && echo nvme jq ); do
   command -v "$t" >/dev/null || fail "$t not found in PATH"
 done
 
@@ -244,6 +246,11 @@ for s in $SUITES; do
   if [ "$s" = barrier ]; then
     step "barrier drill (kind-barrier-drill.sh)"
     CLUSTER="$CLUSTER" "$HERE/kind-barrier-drill.sh" || rc=1
+    continue
+  fi
+  if [ "$s" = replica-drop ]; then
+    step "replica drop drill (kind-replica-drop-drill.sh)"
+    CLUSTER="$CLUSTER" "$HERE/kind-replica-drop-drill.sh" || rc=1
     continue
   fi
   case "$s" in
