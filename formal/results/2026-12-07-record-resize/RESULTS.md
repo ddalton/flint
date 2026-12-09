@@ -66,7 +66,7 @@ Inv_ShortNeverServes Inv_MoveFinished Inv_NoWipe Inv_FsLegsFit`), under SYMMETRY
 
 ## Results
 
-Every run so far gave the verdict its arm wanted.
+Every run that finished gave the verdict its arm wanted.
 
 **Identity and the code's capture (Resize FALSE).**
 
@@ -98,7 +98,10 @@ against `Code_` 126,842) and its trust confirm adds them (both: 867,974 against 
 | `RzGhostData_R2_{lost,both}_b13m3` (the ghost fs, the fs-size invariants off) | HOLD | 44,122,459 / 194,703,716 | 41 / 49 |
 | `RzGhostAcked_R2_{lost,both}_b13m3` (the ghost fs grown to the acked size) | HOLD | 36,669,537 / 158,288,712 | 40 / 49 |
 | `RzFsEarlyData_R2_{lost,both}_b13m3` (the fs grown with the array, the fs-size invariants off) | HOLD | 60,622,872 / 274,265,773 | 41 / 49 |
-| `Rz_R2_*_b12m4` (three grows) | queued (cluster) | | |
+| `Rz_R2_lost_b12m4` (three grows) | HOLD | 226,365,630 | 47 |
+| `Rz_R2_crash_b12m4` | HOLD | 422,471,112 | 48 |
+| `Rz_R2_zombie_b12m4` | HOLD | 403,994,670 | 51 |
+| `Rz_R2_both_b12m4` | HOLD | 938,910,919 | 55 |
 | `RzGhost_R2_{lost,crash,zombie,both}_b13m3` (the fs size a ghost) | VIOL `Inv_FsLegsFit` | 149,513 to 415,681 | 12 |
 | `RzCtl_R2_{lost,crash,zombie,both}_b13m3` (no barrier) | VIOL `Inv_NoNewLoss` | 1,155 to 2,059 | 6 |
 | `RzNoGuard_R2_{lost,both}_b13m3` (no leg-size guard) | VIOL `Inv_ShortNeverServes` | 265, 357 | 4 |
@@ -125,18 +128,169 @@ Even with the fs size a ghost, no acked write is lost:
 
 So the record shape needs no NodeExpandVolume change.
 
+**Three replicas (the cluster).**
+
+| Arm | Verdict | Distinct | Depth |
+|---|---|---|---|
+| `RzCtl_R3_{lost,crash,zombie,both}_b13m3` (no barrier) | VIOL `Inv_NoNewLoss` | 10,625 to 28,092 | 7 |
+| `Code_R3f1e2_lost` | HOLD | 2,568,273 | 31 |
+| `Code_R3f1e2_crash` | HOLD | 5,354,255 | 34 |
+| `Code_R3f1e2_zombie` | HOLD | 12,083,077 | 41 |
+| `Code_R3f1e2_both` | HOLD | 43,000,463 | 46 |
+| `Code_R3f2e2_lost` | HOLD | 24,114,062 | 38 |
+| `Code_R3f2e2_crash` | HOLD | 48,916,397 | 41 |
+| `Code_R3f2e2_zombie` | HOLD | 86,153,537 | 47 |
+| `Code_R3f2e2_both` | HOLD | 253,577,668 | 51 |
+| `Code_R3f2e3_lost` | HOLD | 1,773,792,966 | 49 |
+| `Code_R3f2e3_crash` | HOLD | 3,779,744,171 | 53 |
+| `Code_R3f2e3_zombie` | HOLD | 8,803,835,150 | 58 |
+| `Code_R3f2e3_both` | HOLD | 29,432,085,351 | 63 |
+| `Rz_R3_lost_b1m3` | HOLD | 3,034,833,618 | 50 |
+| `Rz_R3_crash_b1m3` | HOLD | 6,189,814,410 | 52 |
+| `Rz_R3_zombie_b1m3` | HOLD | 13,160,532,410 | 58 |
+| `Rz_R3_both_b1m3` | HOLD | 45,790,695,350 | 63 |
+| `Rz_R3_lost_b13m3` | HOLD | 3,260,599,160 | 50 |
+| `Rz_R3_crash_b13m3` | HOLD | 6,638,201,664 | 52 |
+| `Rz_R3_zombie_b13m3` | HOLD | 14,250,426,725 | 58 |
+| `Rz_R3_both_b13m3` | HOLD | 49,491,508,898 | 64 |
+
+The two `Rz_R3_both` arms are the second queue's reruns. Their first runs, on the first queue, lost a node in depth 37, with no violation through depth 36 (18,453,257,294 and 18,862,848,468 distinct; below).
+
+At one failure (`f1e2`), the code's capture reaches as many states as the capture off. Lost, crash and zombie are 2026-12-06's capture-off `Rec_R3f1e2_` counts exactly, and both is rev 21's `RecNoCap_R3f1e2_both`. Only the crash's depth is shorter (34, not 35).
+
+At two failures and MaxEpoch 2 (`f2e2`) the counts are again exact: 2026-12-06's `Rec_R3f2e2_`, and rev 21's `RecNoCap_R3f2e2_both`.
+
+At MaxEpoch 3 (`f2e3`) they are close but not equal, at the same depths:
+
+| Shape | `Code_` | 2026-12-06's `Rec_` (capture off) | Difference |
+|---|---|---|---|
+| lost | 1,773,792,966 | 1,773,792,965 | +1 |
+| crash | 3,779,744,171 | 3,779,744,180 | −9 |
+| zombie | 8,803,835,150 | 8,803,835,162 | −12 |
+
+The cluster's counts don't depend on the node count. `Code_R3f2e3_both`'s stopped runs on 33 and 32 nodes (below) match its full pass, to the state, at the depths they reached. Rev 21's `Rec_R3f2e3_both` also matched itself on 25 and 31 nodes through depth 34. So the difference is in the models, not in the checker.
+
+It may not come from the capture. The two sides also differ by model revision: rev 22 with `Resize` FALSE against 2026-12-06's model. Rev 21's capture-off arms matched 2026-12-06's counts wherever both ran (`R2f1e2` lost, crash and zombie), but neither rev 21 nor rev 22 has a capture-off run at `f2e3`. If the capture is the cause, then the argument above, that a capture mark is one the monitor could write just before the unstage, is not exact at `f2e3`. `NoCap_R3f2e3_lost`, a capture-off run of rev 22, is queued to tell which
+(Not done).
+
+`Code_R3f2e3_both` has no capture-off count, because rev 21's `RecNoCap_R3f2e3_both` was skipped. It is the first full pass of a `both` shape at `f2e3`.
+
+**Why the first both runs did not finish.** Each lost a node to its watchdog's 12 GB floor (vc0120,
+node 7, at 06:35Z; vc0112, node 2, at 13:31Z), and node 0 then hung until `queue.sh`'s stall
+check stopped it. Node 0's DONE lines say "ERROR (MISMATCH)", as for any run that did not end;
+no invariant was violated. Rev 21's `Rec_R3f2e3_both` was lost the same way. The cause is
+`-fpmem 16000`, not the nodes' memory:
+- tla-mc's seen set is 1024 shards, each a table of 8-byte slots that doubles at 3/4 full, up to
+  `-fpmem` / 1024 / 8 slots (`store.rs`, `FpSet::new` and `Table::full`). 16000 MB allows 2,048,000
+  slots: just short of 2^21, so each table stops at 2^20 slots (8 GB a node) and spills to a
+  sorted file at 786,432 fingerprints. That is 805,306,368 a node, or 20,132,659,200 on 25 nodes.
+- Every run that was lost crossed that count in the level it was lost in: these two in depth 37
+  (18.45 B and 18.86 B through 36), rev 21's in depth 35 (15.38 B through 34). Every full pass
+  on the 25 nodes stayed below it (the largest, `Rz_R3_zombie_b13m3`, 14.25 B).
+- On all 25 nodes the checker grew within the same ten-minute sample (05:46Z, 12:49Z): from 43 GB
+  (46 GB for b13m3) by 22 to 50 GB, then on to 75 to 104 GB. Rev 21's grew on 18 of them, at
+  22:58Z, by 16 to 36 GB. The tables cannot grow there, so
+  this is the spill's cost. A key that the Bloom filter can't rule out is read from disk, and most keys are
+  states seen already, so each node's network thread, which claims its peers' keys, slows down.
+  Each asking worker then holds every successor it asked about and has no answer for yet (a full
+  state each). Only the asks' bytes are bounded (`OUT_LIMIT`, `cluster.rs`).
+
+So the earlier reading ("the fingerprint tables doubled", `../2026-12-07-record-r21/`) was
+wrong: they could not double. At `-fpmem 32768` a table can reach 2^22 slots, 32 GB a node only
+if it holds more than 1,610,612,736 fingerprints. The second queue below reran the three arms so,
+on 31 nodes, and all three are full passes. Each reached more than the 20,132,659,200 that the 25
+nodes held before they spilled. No node's tables grew to 2^22 slots: the largest arm,
+`Rz_R3_both_b13m3`, came to 1,596,500,287 fingerprints a node. At 32768 the spill point is
+3,221,225,472 a node, or 99,857,989,632 on 31 nodes.
+
 ## How they ran
 
 - **Workstation** (`runs.out`): `run.sh`, tla-mc 0.4.1 interpreted, 8 workers.
 - `early.runs.out` holds the first runs on rev 22's earlier form (`FlintCatchupSG-513c2fa6.tla`,
   before the capture knobs). They are superseded, and kept because the record is append-only.
 - **The stamp shape, unchanged.** rev 20's `Wait_R2_lost_b1m3` (`2026-12-05-stage-fix` on PR 88's
-  branch: the stamp's resize with both fixes and the stage fix) runs on rev 20 (vc0131) and on
-  rev 22 (vc0132), its cfg with the new knobs at rev 21's values: running.
+  branch: the stamp's resize with both fixes and the stage fix) ran on rev 20 (vc0131) and on
+  rev 22 (vc0132), its cfg with the new knobs at rev 21's values. Both are full passes with the
+  same count, 499,823,824 distinct at depth 44 (`stampid.runs.out`; tla-mc 0.4.1 interpreted, 36
+  workers, ended 2026-12-07). The rev 22 there is its earlier form, `513c2fa6`, before the capture
+  knobs.
+- **The vc cluster** (`cluster.queue`, 20 rows): the same 25 nodes as rev 21, tla-mc 0.4.2, 40 workers
+  each, `-fpmem 16000 -queue-mem 6000`, PORT 27740, slots with `SLOT_MARGIN=1800`. Staged
+  2026-12-08 00:32Z by `stage-after-r21.sh`, once rev 21's queue had ended (the nodes' old
+  `queue.list` kept as `queue.list.r21-20261207`). Caps:
+
+  | Rows | Cap per run |
+  |---|---|
+  | `r22-ctl-r3-*` | 30 min |
+  | `r22-rz-r2-*-b12m4` | 4 h; `both` 8 h |
+  | `r22-code-r3f1e2-*` | 2 h |
+  | `r22-rz-r3-*-{b1m3,b13m3}` | 8 h; `both` 16 h |
+
+  The queue ended 2026-12-08 14:20Z.
+- **The second three-replica queue** (2026-12-08, `stage-r3-both.sh`): 33 nodes, the 25 and
+  vc0106-08, vc0111, vc0113-15 (dropped 2026-12-06) and vc0132. The other seven of the 40 are left
+  out: vc0101 (Impala busy), vc0102 (29 GB available), vc0131 (65 GB), and vc0103-05 and vc0110
+  (Ozone SCM). tla-mc 0.4.2, `-fpmem 32768 -queue-mem 6000`, PORT 27780, `SLOT_MARGIN=1800`. Each
+  node's old `queue.list` was kept as `queue.list.r22-20261208`, or `queue.list.pr88-sf-20261206` on
+  the seven (PR 88's sf-* rows, never run). In order:
+
+  | Rows | Cap per run |
+  |---|---|
+  | `r22-code-r3f2e2-{lost,crash,zombie}`, `both` | 30 min; `both` 1 h |
+  | `r22-code-r3f2e3-{lost,crash,zombie}`, `both` | 1 h, 2 h, 4 h; `both` 16 h |
+  | `r22-rz-r3-both-b1m3-2`, `r22-rz-r3-both-b13m3-2` (the rows above, again) | 20 h each |
+  | `r21-r3f2e3-both-2` (rev 21's row, `../2026-12-07-record-r21/`) | 24 h |
+
+  `Code_R3f2e*` checks the code's capture at two failures, which 2026-12-06's capture-off `Rec_`
+  arms stood for. `Code_R3f2e3_both` is the `Code_` arm that rev 21's `RecNoCap_R3f2e3_both`,
+  skipped 2026-12-07, was left to.
+
+  The seven `Code_R3f2e2_*` and `Code_R3f2e3_{lost,crash,zombie}` runs ran on the 33 nodes, in 70
+  to 71 s each at `f2e2`, and 430 s, 851 s and 3,493 s at `f2e3`. Then two nodes fell behind in
+  turn, and the queue was staged again without each:
+  - **33 nodes.** `Code_R3f2e3_both` started at 20:08:56Z. vc0132, under the CDP cluster's load
+    (a load average of about 43), fell behind. 8 to 12 GB of its peers' frames went through its
+    inbox file each level, while the other nodes waited at the level barrier. The run was stopped
+    at 20:52Z, at depth 31, with no violation (3,117,725,063 distinct).
+  - **32 nodes, without vc0132** (`stage-r3-both-n32.sh`, PORT 27800; each node's list kept as
+    `queue.list.r3both-n33-20261208`). The run started again at 20:58:39Z as
+    `r22-code-r3f2e3-both-n32`. vc0111 then fell behind the same way, on its disk: up to 15.9 GB a
+    level through its inbox file, at 39% iowait. The run was stopped at 21:58Z, at depth 34, with
+    no violation (7,601,624,564 distinct).
+  - **31 nodes, without vc0111 either** (`stage-r3-both-n31.sh`, PORT 27820; lists kept as
+    `queue.list.r3both-n32-20261208`), staged at 22:04Z. The slots ran from 22:06:19Z, the last
+    ending 2026-12-12 08:06Z, with these rows:
+    - `r22-code-r3f2e3-both-n31`, 16 h: full pass in 17,959 s.
+    - `r22-rz-r3-both-b1m3-2`, 20 h: 23,484 s.
+    - `r22-rz-r3-both-b13m3-2`, 20 h: 32,006 s.
+    - `r21-r3f2e3-both-2`, 24 h.
+    - `r22-nocap-r3f2e3-lost` (`NoCap_R3f2e3_lost`: `Code_R3f2e3_lost` with `Capture` FALSE), 1 h.
+      It was appended to the running queue on 2026-12-09 (port 27825). It has no slot, because
+      `queue.sh` keeps the `queue.base` it read when it started. The nodes' `queue.sh` was checked
+      to be byte for byte the one stage writes.
+
+  The stopped runs' DONE lines say "ERROR (MISMATCH)" with rc 143, as for any run that did not
+  end.
+
+  On 31 nodes, other nodes fell behind too, but the runs finished.
+  - In `-n31` it was vc0112. Up to 50 GB a level went through its inbox file, and its checker
+    waited on disk (66% iowait) while the other 30 nodes waited for it.
+  - In `r21-r3f2e3-both-2` it was vc0113 and vc0106, at up to 61 GB a level.
+
+  The six nodes checked, vc0112, vc0113 and vc0106 among them, have the same disks (four Toshiba
+  MG04ACA200NY HDDs). Once a node falls behind, the
+  frames its peers send it go to its inbox file (tla-mc 0.4.2's `-inbox-mem`, 1024 MB in
+  memory), and it reads them back at disk speed, so it stays behind. That costs time, not memory.
 
 ## Not done
 
-- Three replicas: the `Rz_R3_*`, `RzCtl_R3_*` and `Code_R3f1e2_*` cfgs, for the cluster.
+- Rev 21's `Rec_R3f2e3_both`, queued again as `r21-r3f2e3-both-2` (the last row above), is
+  running; it started 2026-12-09 18:30:30Z. Through depth 34 its counts are the lost run's, to the
+  state: 64,277,160,627 generated, 15,380,009,882 distinct. It goes in rev 21's record,
+  `../2026-12-07-record-r21/RESULTS.md`.
+- `NoCap_R3f2e3_lost`, queued after it, says where the `f2e3` count differences come from. If it
+  gives 2026-12-06's 1,773,792,965, the capture makes the difference. If it gives `Code_`'s
+  1,773,792,966, the revision does.
 - The liveness observation below is not modelled.
 
 ## A liveness observation (SPDK, not modelled)
