@@ -351,6 +351,14 @@ case "$DRILL" in
      # redundancy LIVE (raid keeps serving degraded; pg never restarts).
      # Consumes a node — run on a fleet with a spare storage node.
   pre_r2
+  # Never a control-plane node: pre_r2 takes the first replica node that is not the
+  # raid host, and a gate cluster's CP is a storage node too, so terminating "the
+  # remote leg" could take the cluster down. Another remote leg always exists (r3).
+  CPN=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+  if [ -n "$CPN" ] && [ -n "$REMOTE" ] && echo "$CPN" | grep -qxF "$REMOTE"; then
+    REMOTE=$(replica_nodes "$PV" | grep -v "^$RAID_HOST$" | grep -vxF "$CPN" | head -1)
+    note "the first remote leg is a control-plane node: the remote leg is ${REMOTE:-NONE} instead"
+  fi
   [ -n "$REMOTE" ] || fail "no remote leg found"
   evict_load_from "$REMOTE"
   IID=$(instance_id_for_node "$REMOTE")

@@ -189,6 +189,15 @@ fi
 # (gate1650, 2026-12-07: drills 2.2a and 1.9). Only that exact miss is
 # dropped; every other error naming the volume still counts.
 LOOKUP_MISS="nvmf_get_subsystems.*Subsystem with NQN '[^']*' not found"
+# A delete that finds nothing is not one either, for the operation-scoped objects whose
+# cleanup is missing-tolerant by design: a hot rejoin deletes its E_f export
+# (`:hotrejoin:`) and its pad export (`_hrpad<i>`) on EVERY in-sync node and ignores the
+# answer (hot_rejoin.rs, "Cleanup, all missing-tolerant"); the node agent logs each miss
+# at ERROR. 2.8 ends as its replacement leg's hot rejoin completes, so that cleanup fell
+# in its final 60 s (gate166b, 2026-12-09: the only failing check of the gate). Only
+# "not found" on those two NQN shapes is dropped: any other answer, and a miss on any
+# other subsystem, still counts.
+OPSCOPED_MISS="nvmf_delete_subsystem.*Subsystem with NQN '[^']*(:hotrejoin:[^']*|_hrpad[0-9]+)' not found"
 VOLID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null || echo "$PV")
 CUTOFF=$(( $(epoch) - 60 ))
 # A retry that a later restore resolved is not unresolved either. After an
@@ -205,7 +214,7 @@ RESOLVED_RETRY=" $(awk '
   /retry(ing)? next tick/ && match($0, /pvc-[0-9a-f-]+/) { fail[NR] = substr($0, RSTART, RLENGTH) }
   (/\[NVME-RECOVERY #1\] re-exported/ || /\[REHYDRATE\] rebuilt/) && match($0, /pvc-[0-9a-f-]+/) { ok[substr($0, RSTART, RLENGTH)] = NR }
   END { for (l in fail) if ((ok[fail[l]] + 0) > (l + 0)) printf "%d ", l }' "$ART/driver-logs.txt") "
-RECENT_ERR=$(grep -n -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | grep -vE "$LOOKUP_MISS" \
+RECENT_ERR=$(grep -n -iE "error|panic" "$ART/driver-logs.txt" | grep -F "${VOLID:-___}" | grep -vE "$LOOKUP_MISS" | grep -vE "$OPSCOPED_MISS" \
   | awk -v skip="$RESOLVED_RETRY" '{ n = substr($0, 1, index($0, ":") - 1) } index(skip, " " n " ") == 0' \
   | cut -d: -f2- | tail -20 || true)
 if [ -n "$RECENT_ERR" ]; then
