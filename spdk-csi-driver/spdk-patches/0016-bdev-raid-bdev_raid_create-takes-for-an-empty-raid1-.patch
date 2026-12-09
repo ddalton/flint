@@ -1,0 +1,417 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dilip Dalton <dilipdalton@hotmail.com>
+Date: Wed, 9 Dec 2026 13:47:34 -0800
+Subject: [PATCH] bdev/raid: bdev_raid_create takes "" for an empty raid1 slot
+
+A raid1 that is created while one of its members is unreachable can only
+be created without it today: bdev_raid_create refuses an empty base bdev
+name, a name that does not exist yet keeps the raid CONFIGURING until it
+appears, and the slot count is fixed at creation. The returning member
+then has no slot, and bdev_raid_add_base_bdev, which fills only an empty
+slot of an online raid, refuses it with -EINVAL ("no empty slot found").
+The member can come back only when the raid is next created.
+
+Without a superblock, a "" base bdev name now leaves its slot empty, in
+the shape a member the online raid lost leaves it: name and uuid null,
+not configured, not counted operational. The raid comes online with the
+others, and bdev_raid_add_base_bdev fills the slot later, as it fills
+one a lost member left. Only a module whose array runs with members down
+to a minimum (CONSTRAINT_MIN_BASE_BDEVS_OPERATIONAL: raid1) takes empty
+slots, and at least that minimum must be named; anything else is
+-EINVAL. With a superblock the RPC still refuses "".
+
+raid_bdev_configure gives an empty slot the smallest member's data_size
+before the module starts, as a slot a lost member left keeps that
+member's: raid1_start sizes the array as the minimum over every slot (a
+0 made the raid empty), and the add checks a new base against it.
+raid_bdev_create configures only the named slots, up to the last one,
+whose callback may free its context.
+
+Examine matches a configuring raid's slot by name or by uuid; an empty
+slot has neither (spdk_bdev_register gives every bdev a uuid), so only
+bdev_raid_add_base_bdev fills it. An empty slot records no loss, so the
+membership barrier holds nothing for it.
+
+save_config writes an empty slot as removed_base_bdev_N, as it writes a
+slot a lost member left: unchanged.
+
+Flint-only (upstream may take it: no change for any request that names
+every slot).
+---
+ module/bdev/raid/bdev_raid.c                  |  75 ++++++-
+ module/bdev/raid/bdev_raid_rpc.c              |   3 +-
+ schema/schema.yaml                            |   6 +-
+ .../lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c  | 190 ++++++++++++++++++
+ 4 files changed, 267 insertions(+), 7 deletions(-)
+
+diff --git a/module/bdev/raid/bdev_raid.c b/module/bdev/raid/bdev_raid.c
+index dbe40fae3..16a35380b 100644
+--- a/module/bdev/raid/bdev_raid.c
++++ b/module/bdev/raid/bdev_raid.c
+@@ -2102,7 +2102,7 @@ raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 	struct raid_bdev_create_ctx *ctx;
+ 	struct raid_bdev *raid_bdev;
+ 	struct raid_base_bdev_info *base_info;
+-	uint8_t i;
++	uint8_t i, j, last = 0;
+ 	int rc;
+ 
+ 	assert(uuid != NULL);
+@@ -2134,11 +2134,45 @@ raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 	for (i = 0; i < num_base_bdevs; i++) {
+ 		base_info = &raid_bdev->base_bdev_info[i];
+ 
++		if (base_bdev_names[i] == NULL || base_bdev_names[i][0] == '\0') {
++			/*
++			 * flint: an empty slot. The raid starts without a member here, in the
++			 * shape a member the online raid lost leaves its slot (name and uuid
++			 * null, not configured, not operational), and bdev_raid_add_base_bdev
++			 * fills it later. Only for a module whose array runs with members down
++			 * to a minimum (raid1) and without a superblock; see below.
++			 */
++			raid_bdev->num_base_bdevs_operational--;
++			continue;
++		}
+ 		base_info->name = strdup(base_bdev_names[i]);
+ 		if (base_info->name == NULL) {
+ 			raid_bdev_delete(raid_bdev, false, NULL, NULL);
+ 			return -ENOMEM;
+ 		}
++		last = i;
++	}
++
++	if (raid_bdev->num_base_bdevs_operational < num_base_bdevs) {
++		const char *why = NULL;
++
++		if (superblock_enabled) {
++			why = "not with a superblock";
++		} else if (raid_bdev->module->base_bdevs_constraint.type !=
++			   CONSTRAINT_MIN_BASE_BDEVS_OPERATIONAL) {
++			why = "only a raid level that runs down to a minimum of base bdevs (raid1) takes one";
++		} else if (raid_bdev->num_base_bdevs_operational < raid_bdev->min_base_bdevs_operational) {
++			why = "fewer base bdevs named than the raid level needs";
++		}
++		if (why != NULL) {
++			SPDK_ERRLOG("raid bdev %s: cannot leave %u base bdev slot(s) empty: %s "
++				    "(%u named, at least %u needed)\n", name,
++				    num_base_bdevs - raid_bdev->num_base_bdevs_operational, why,
++				    raid_bdev->num_base_bdevs_operational,
++				    raid_bdev->min_base_bdevs_operational);
++			raid_bdev_delete(raid_bdev, false, NULL, NULL);
++			return -EINVAL;
++		}
+ 	}
+ 
+ 	ctx = calloc(1, sizeof(*ctx));
+@@ -2148,23 +2182,32 @@ raid_bdev_create(const char *name, uint32_t strip_size, uint8_t num_base_bdevs,
+ 	}
+ 
+ 	ctx->raid_bdev = raid_bdev;
+-	ctx->remaining = num_base_bdevs;
++	/* flint: the named slots; an empty one is never configured here */
++	ctx->remaining = raid_bdev->num_base_bdevs_operational;
+ 	ctx->create_done_fn = cb_fn;
+ 	ctx->create_done_ctx = cb_ctx;
+ 
+-	for (i = 0; i < num_base_bdevs; i++) {
++	/* up to the last named slot: its callback may free ctx (and the raid) */
++	for (i = 0; i <= last; i++) {
+ 		base_info = &raid_bdev->base_bdev_info[i];
++		if (base_info->name == NULL) {
++			continue;
++		}
+ 
+ 		rc = raid_bdev_configure_base_bdev(base_info, false,
+ 						   raid_bdev_create_configure_base_bdev_cb, ctx);
+ 		if (rc == -ENODEV) {
+ 			SPDK_DEBUGLOG(bdev_raid, "base bdev %s doesn't exist now\n", base_info->name);
+-			assert(ctx->remaining > 1 || i + 1 == num_base_bdevs);
++			assert(ctx->remaining > 1 || i == last);
+ 			raid_bdev_create_configure_base_bdev_cb(ctx, 0);
+ 		} else if (rc != 0) {
+ 			SPDK_DEBUGLOG(bdev_raid, "Failed to add base bdev %s to RAID bdev %s: %s",
+ 				      base_info->name, name, spdk_strerror(-rc));
+-			ctx->remaining -= (num_base_bdevs - i - 1);
++			for (j = i + 1; j <= last; j++) {
++				if (raid_bdev->base_bdev_info[j].name != NULL) {
++					ctx->remaining--;
++				}
++			}
+ 			raid_bdev_create_configure_base_bdev_cb(ctx, rc);
+ 			break;
+ 		}
+@@ -2388,6 +2431,28 @@ raid_bdev_configure(struct raid_bdev *raid_bdev, raid_bdev_action_cb cb, void *c
+ 	}
+ 	raid_bdev->strip_size_shift = spdk_u32log2(raid_bdev->strip_size);
+ 
++	/*
++	 * flint: a slot created empty (bdev_raid_create with "") has no size yet. Give it the
++	 * smallest member's, as a slot a lost member left keeps that member's: the module's
++	 * start sizes the array over every slot (raid1 takes the minimum, so a 0 would make
++	 * the raid empty), and bdev_raid_add_base_bdev checks a new base against it.
++	 */
++	{
++		uint64_t min_size = UINT64_MAX;
++
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			if (base_info->data_size != 0) {
++				min_size = spdk_min(min_size, base_info->data_size);
++			}
++		}
++		RAID_FOR_EACH_BASE_BDEV(raid_bdev, base_info) {
++			if (base_info->data_size == 0 && base_info->name == NULL) {
++				assert(min_size != UINT64_MAX);
++				base_info->data_size = min_size;
++			}
++		}
++	}
++
+ 	rc = raid_bdev->module->start(raid_bdev);
+ 	if (rc != 0) {
+ 		SPDK_ERRLOG("raid module startup callback failed\n");
+diff --git a/module/bdev/raid/bdev_raid_rpc.c b/module/bdev/raid/bdev_raid_rpc.c
+index 05e604f9d..84e709aa2 100644
+--- a/module/bdev/raid/bdev_raid_rpc.c
++++ b/module/bdev/raid/bdev_raid_rpc.c
+@@ -119,7 +119,8 @@ rpc_bdev_raid_create(struct spdk_jsonrpc_request *request,
+ 	num_base_bdevs = ctx->base_bdevs.count;
+ 
+ 	for (i = 0; i < num_base_bdevs; i++) {
+-		if (strlen(ctx->base_bdevs.items[i]) == 0) {
++		/* flint: without a superblock, "" asks for an empty slot (raid_bdev_create) */
++		if (strlen(ctx->base_bdevs.items[i]) == 0 && ctx->superblock) {
+ 			spdk_jsonrpc_send_error_response_fmt(request, -EINVAL,
+ 							     "The base bdev name cannot be empty: %s",
+ 							     spdk_strerror(EINVAL));
+diff --git a/schema/schema.yaml b/schema/schema.yaml
+index 2202c77a0..4ca1a9172 100644
+--- a/schema/schema.yaml
++++ b/schema/schema.yaml
+@@ -4787,7 +4787,11 @@ methods:
+         type: array
+         class: raid_base_bdevs
+         required: true
+-        description: Base bdevs name, whitespace separated list in quotes
++        description: >-
++          Base bdevs name, whitespace separated list in quotes. Without a superblock, a raid1 may
++          name an empty string for a slot to leave it empty, as a base bdev the online raid lost
++          leaves its slot: the raid comes online with the others (at least one), and
++          bdev_raid_add_base_bdev fills the slot later
+       - name: uuid
+         type: uuid
+         description: UUID for this RAID bdev
+diff --git a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+index 4fc958fdf..b9966b6d7 100644
+--- a/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
++++ b/test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut.c
+@@ -142,6 +142,19 @@ static struct raid_bdev_module g_ut_raid_module = {
+ };
+ RAID_MODULE_REGISTER(&g_ut_raid_module)
+ 
++/* flint empty slot: a module whose array runs with members down to one, as raid1's does */
++#define UT_MIRROR_LEVEL 124
++static struct raid_bdev_module g_ut_mirror_module = {
++	.level = UT_MIRROR_LEVEL,
++	.base_bdevs_min = 2,
++	.base_bdevs_constraint = {CONSTRAINT_MIN_BASE_BDEVS_OPERATIONAL, 1},
++	.start = ut_raid_start,
++	.submit_rw_request = ut_raid_submit_rw_request,
++	.submit_null_payload_request = ut_raid_submit_null_payload_request,
++	.submit_process_request = ut_raid_submit_process_request,
++};
++RAID_MODULE_REGISTER(&g_ut_mirror_module)
++
+ /* flint write-cache-advertise.patch: raid_bdev_configure() derives the raid's
+  * write_cache from its bases; the ut's base bdevs report none, so the existing
+  * `write_cache == 0` assertion still holds. */
+@@ -1388,6 +1401,181 @@ test_create_raid_superblock(void)
+ 	reset_globals();
+ }
+ 
++static struct raid_bdev *
++find_raid_bdev(const char *name)
++{
++	struct raid_bdev *pbdev;
++
++	TAILQ_FOREACH(pbdev, &g_raid_bdev_list, global_link) {
++		if (strcmp(pbdev->bdev.name, name) == 0) {
++			return pbdev;
++		}
++	}
++	return NULL;
++}
++
++static void
++ut_empty_slot_add_cb(void *ctx, int status)
++{
++	*(int *)ctx = status;
++}
++
++/* flint: "" in bdev_raid_create leaves the slot empty, in the shape a lost member leaves it */
++static void
++test_create_raid_empty_slot(void)
++{
++	struct rpc_bdev_raid_create_ctx req;
++	struct rpc_bdev_raid_delete_ctx destroy_req;
++	struct raid_bdev *pbdev;
++	struct raid_base_bdev_info *slot, *slot2;
++	struct spdk_thread *process_thread;
++	struct spdk_bdev *base_bdev;
++	uint64_t num_blocks_processed = 0;
++	int add_status = -1;
++	uint8_t i;
++
++	set_globals();
++	CU_ASSERT(raid_bdev_init() == 0);
++
++	create_raid_bdev_create_req(&req, "raid_es", 0, true, 0, false);
++	/* small bases: the add's rebuild walks the whole array (as in test_raid_process) */
++	TAILQ_FOREACH(base_bdev, &g_bdev_list, internal.link) {
++		base_bdev->blockcnt = 128;
++	}
++	req.raid_level = UT_MIRROR_LEVEL;
++	for (i = 1; i <= 2; i++) {
++		free(req.base_bdevs.items[i]);
++		req.base_bdevs.items[i] = strdup("");
++		SPDK_CU_ASSERT_FATAL(req.base_bdevs.items[i] != NULL);
++	}
++	rpc_bdev_raid_create(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 0);
++	free_test_req(&req);
++
++	pbdev = find_raid_bdev("raid_es");
++	SPDK_CU_ASSERT_FATAL(pbdev != NULL);
++	CU_ASSERT(pbdev->state == SPDK_BDEV_RAID_STATE_ONLINE);
++	CU_ASSERT(pbdev->num_base_bdevs == g_max_base_drives);
++	CU_ASSERT(pbdev->num_base_bdevs_operational == g_max_base_drives - 2);
++	CU_ASSERT(pbdev->num_base_bdevs_discovered == g_max_base_drives - 2);
++	slot = &pbdev->base_bdev_info[1];
++	slot2 = &pbdev->base_bdev_info[2];
++	CU_ASSERT(slot->name == NULL && slot2->name == NULL);
++	CU_ASSERT(spdk_uuid_is_null(&slot->uuid) && spdk_uuid_is_null(&slot2->uuid));
++	CU_ASSERT(slot->is_configured == false && slot2->is_configured == false);
++	CU_ASSERT(slot->desc == NULL && slot2->desc == NULL);
++	/* sized as the members are: the array is not empty, and an add can check against it */
++	CU_ASSERT(slot->data_size == pbdev->base_bdev_info[0].data_size);
++	CU_ASSERT(slot2->data_size == pbdev->base_bdev_info[0].data_size);
++	CU_ASSERT(pbdev->bdev.blockcnt == pbdev->base_bdev_info[0].data_size);
++	CU_ASSERT(pbdev->bdev.blockcnt != 0);
++	for (i = 0; i < g_max_base_drives; i++) {
++		if (i != 1 && i != 2) {
++			CU_ASSERT(pbdev->base_bdev_info[i].is_configured == true);
++		}
++	}
++
++	/*
++	 * The membership barrier (raid1 only; switched on here as raid_bdev_create does) counts
++	 * no loss for a slot created empty: nothing is held, and the add below is not refused
++	 * with -EAGAIN as an add to a slot with an unconfirmed loss is.
++	 */
++	pbdev->barrier.enabled = true;
++	CU_ASSERT(pbdev->barrier.fail_seq == 0);
++	CU_ASSERT(slot->barrier_seq == 0);
++
++	/*
++	 * bdev_raid_add_base_bdev takes each slot, as it takes one a lost member left: the
++	 * first with a rebuild, the second in-sync (skip_rebuild, a hot rejoin's add)
++	 */
++	pbdev->module_private = &num_blocks_processed;
++	CU_ASSERT(raid_bdev_add_base_bdev(pbdev, "Nvme1n1", false, ut_empty_slot_add_cb,
++					  &add_status) == 0);
++	poll_app_thread();
++	process_thread = g_latest_thread;
++	while (spdk_thread_poll(process_thread, 0, 0) > 0) {
++		poll_app_thread();
++	}
++	poll_app_thread();
++	CU_ASSERT(add_status == 0);
++	CU_ASSERT(slot->name != NULL && strcmp(slot->name, "Nvme1n1") == 0);
++	CU_ASSERT(slot->is_configured == true);
++	CU_ASSERT(pbdev->process == NULL);
++	CU_ASSERT(num_blocks_processed == pbdev->bdev.blockcnt);
++	CU_ASSERT(pbdev->num_base_bdevs_operational == g_max_base_drives - 1);
++	CU_ASSERT(pbdev->num_base_bdevs_discovered == g_max_base_drives - 1);
++
++	add_status = -1;
++	num_blocks_processed = 0;
++	CU_ASSERT(raid_bdev_add_base_bdev(pbdev, "Nvme2n1", true, ut_empty_slot_add_cb,
++					  &add_status) == 0);
++	poll_app_thread();
++	CU_ASSERT(add_status == 0);
++	CU_ASSERT(slot2->name != NULL && strcmp(slot2->name, "Nvme2n1") == 0);
++	CU_ASSERT(slot2->is_configured == true);
++	CU_ASSERT(pbdev->process == NULL);
++	CU_ASSERT(num_blocks_processed == 0);
++	CU_ASSERT(pbdev->num_base_bdevs_operational == g_max_base_drives);
++	CU_ASSERT(pbdev->num_base_bdevs_discovered == g_max_base_drives);
++
++	/* with the barrier, going offline drains every channel first: the delete completes async */
++	create_raid_bdev_delete_req(&destroy_req, "raid_es", 0);
++	rpc_bdev_raid_delete(NULL, NULL);
++	poll_app_thread();
++	CU_ASSERT(g_rpc_err == 0);
++	verify_raid_bdev_present("raid_es", false);
++
++	raid_bdev_exit();
++	base_bdevs_cleanup();
++	reset_globals();
++}
++
++/* flint: an empty slot is refused without the mirror constraint, with a superblock, or alone */
++static void
++test_create_raid_empty_slot_refused(void)
++{
++	struct rpc_bdev_raid_create_ctx req;
++	uint8_t i;
++
++	set_globals();
++	CU_ASSERT(raid_bdev_init() == 0);
++
++	/* a module whose array needs every member (no constraint) */
++	create_raid_bdev_create_req(&req, "raid_es", 0, true, 0, false);
++	free(req.base_bdevs.items[1]);
++	req.base_bdevs.items[1] = strdup("");
++	rpc_bdev_raid_create(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 1);
++	verify_raid_bdev_present("raid_es", false);
++	free_test_req(&req);
++
++	/* a superblock */
++	create_raid_bdev_create_req(&req, "raid_es", 0, false, 0, true);
++	req.raid_level = UT_MIRROR_LEVEL;
++	free(req.base_bdevs.items[1]);
++	req.base_bdevs.items[1] = strdup("");
++	rpc_bdev_raid_create(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 1);
++	verify_raid_bdev_present("raid_es", false);
++	free_test_req(&req);
++
++	/* every slot empty: fewer members than the minimum */
++	create_raid_bdev_create_req(&req, "raid_es", 0, false, 0, false);
++	req.raid_level = UT_MIRROR_LEVEL;
++	for (i = 0; i < req.base_bdevs.count; i++) {
++		free(req.base_bdevs.items[i]);
++		req.base_bdevs.items[i] = strdup("");
++	}
++	rpc_bdev_raid_create(NULL, NULL);
++	CU_ASSERT(g_rpc_err == 1);
++	verify_raid_bdev_present("raid_es", false);
++	free_test_req(&req);
++
++	raid_bdev_exit();
++	base_bdevs_cleanup();
++	reset_globals();
++}
++
+ static void
+ test_raid_process(void)
+ {
+@@ -2083,6 +2271,8 @@ main(int argc, char **argv)
+ 
+ 	suite = CU_add_suite("raid", set_test_opts, NULL);
+ 	CU_ADD_TEST(suite, test_create_raid);
++	CU_ADD_TEST(suite, test_create_raid_empty_slot);
++	CU_ADD_TEST(suite, test_create_raid_empty_slot_refused);
+ 	CU_ADD_TEST(suite, test_create_raid_superblock);
+ 	CU_ADD_TEST(suite, test_delete_raid);
+ 	CU_ADD_TEST(suite, test_create_raid_invalid_args);
