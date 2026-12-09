@@ -14,6 +14,28 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- A replica that came back after dropping out of a 2- or 3-replica volume
+  could take many times longer than it should to rejoin, or not rejoin
+  within 15 minutes. Two things failed the hot rejoin's quiesce window, and
+  each failure sent the replica back through a full catch-up before the next
+  try. First, the epoch scheduler and a hot rejoin could take the same epoch
+  number: the scheduler checked for a hot rejoin, a rejoin claimed the
+  volume a moment later and picked the next epoch for its final snapshot,
+  and the scheduler then cut that epoch first. The window refuses a snapshot
+  name that already exists, so it unwound. Now a hot rejoin waits for a
+  scheduler cut already in flight before it picks. Second, the window cloned
+  the replica's new head from the final snapshot as soon as that snapshot's
+  bdev appeared on the replica's node, while SPDK was still examining it and
+  held it open for writing. SPDK then made the clone degraded, with no bdev,
+  yet reported success, and the window removed the replica export's
+  namespace before it failed to add the missing head. Now the window waits
+  for SPDK's examine, and checks that the head is a bdev before it touches
+  the namespace. No data was at risk: the replica was stale for the whole
+  window. A kind drill that drops one replica of a 3-replica volume found
+  both: after a 90 s network cut, three windows in a row failed (one of
+  each, then the clone again), and the replica was still not back 15
+  minutes later.
+
 - An fsync on a flint volume was acknowledged with the data possibly still
   in the drive's volatile write cache, so a power loss could take writes an
   application had been told were durable. Nothing below a volume ever

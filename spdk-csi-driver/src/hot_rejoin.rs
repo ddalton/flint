@@ -511,6 +511,10 @@ pub async fn hot_rejoin_volume(
     // a survivor (a stranded earlier E_f, or the scheduler winning a race
     // to this seq). The strict in-window cut still refuses EEXIST — this
     // pre-pick just makes collisions rare instead of fatal.
+    // A scheduler cut that passed its hot-rejoin check just before this
+    // rejoin's claim may still be cutting: wait it out, so its epoch is on
+    // the survivor when we list (see `epoch_scheduler::cut_gate`).
+    drop(crate::epoch_scheduler::cut_gate(volume_id).lock().await);
     let mut ef_seq = record.latest_epoch_seq(volume_id) + 1;
     let src_names = list_lvol_names(rpc, &topo.src.node_name, &topo.src.lvs_name).await?;
     while src_names.contains(&epoch_name(volume_id, ef_seq)) {
@@ -1030,6 +1034,18 @@ async fn window(
         wait_bdev(rpc, dst_node, &ef_bdev, true, None, cfg)
             .await
             .map_err(|e| format!("E_f bdev on {}: {}", dst_node, e))?;
+        // The E_f bdev is registered BEFORE SPDK has examined it, and the
+        // lvol module's examine holds it open for WRITE until it is done
+        // (vbdev_lvol.c, vbdev_lvs_examine: spdk_bdev_create_bs_dev_ext
+        // opens read-write). An esnap clone taken meanwhile cannot get its
+        // read-only-many claim: SPDK keeps the clone as a DEGRADED lvol with
+        // no bdev, and bdev_lvol_clone_bdev still answers with its uuid
+        // (kind replica-drop drill, 2026-12-09: "Cannot obtain read-only-many
+        // claim while another descriptor is open for writing", then the ns
+        // swap's add failed on the missing head).
+        rpc.spdk_rpc(dst_node, &json!({ "method": "bdev_wait_for_examine" }))
+            .await
+            .map_err(|e| format!("E_f examine on {}: {}", dst_node, e))?;
         lap("export+aer E_f", &mut t);
 
         // W4: esnap-clone the head from the E_f bdev.
@@ -1047,6 +1063,20 @@ async fn window(
             .map(String::from)
             .ok_or("bdev_lvol_clone_bdev returned no uuid")?;
         head_created = true;
+        // A healthy clone's bdev is registered before the RPC answers; a
+        // degraded one (above) never gets one. One lookup decides, BEFORE
+        // W5 takes the pad's namespace away: the swap's add cannot open a
+        // head that is not a bdev.
+        match get_bdev(rpc, dst_node, &head_alias).await? {
+            Some(b) if b.get("uuid").and_then(|u| u.as_str()) == Some(head_uuid.as_str()) => {}
+            _ => {
+                return Err(format!(
+                    "esnap clone head {} on {} has no bdev (a degraded clone: the E_f bdev could not be claimed)",
+                    head_alias, dst_node
+                )
+                .into())
+            }
+        }
         lap("esnap clone head", &mut t);
 
         // W5: swap the replica export's namespace pad → head. Two AER
@@ -3369,6 +3399,18 @@ mod tests {
         /// Knob: the target's raid patch predates lease ids and answers
         /// `true` to bdev_raid_quiesce (the old protocol must still run).
         legacy_lease_bool: bool,
+        /// Knob: SPDK's lvol examine still holds a bdev open for write until
+        /// a `bdev_wait_for_examine` on its node has returned. An esnap
+        /// clone of a bdev not yet examined comes out DEGRADED, as on SPDK.
+        examine_holds_new_bdevs: bool,
+        /// (node, bdev) the node's examine has finished with.
+        examined: HashSet<(String, String)>,
+        /// Knob: every esnap clone comes out degraded, examined or not.
+        degrade_every_clone: bool,
+        /// (node, lvs/name) of degraded lvols: an lvol with no bdev. SPDK's
+        /// bdev_lvol_clone_bdev answers success for one; nvmf_subsystem_add_ns
+        /// cannot open it; bdev_lvol_delete finds it by name.
+        degraded: HashSet<(String, String)>,
     }
 
     impl World {
@@ -3545,7 +3587,14 @@ mod tests {
             let mut w = self.world.lock().unwrap();
             let node_s = node.to_string();
             let resp = match method.as_str() {
-                "bdev_wait_for_examine" | "bdev_examine" => json!({ "result": true }),
+                "bdev_wait_for_examine" | "bdev_examine" => {
+                    // Examine done: the lvol module's open-for-write is gone
+                    // from every bdev the node has now.
+                    let here: Vec<(String, String)> =
+                        w.bdevs.keys().filter(|(n, _)| *n == node_s).cloned().collect();
+                    w.examined.extend(here);
+                    json!({ "result": true })
+                }
                 "bdev_raid_quiesce" => {
                     let raid = params["name"].as_str().unwrap_or("").to_string();
                     let named = params.get("lease_id").and_then(|v| v.as_u64()).filter(|id| *id != 0);
@@ -3786,6 +3835,15 @@ mod tests {
                     let name = params["clone_name"].as_str().unwrap().to_string();
                     let uuid = w.next_uuid();
                     let alias = format!("{}/{}", lvs, name);
+                    if w.degrade_every_clone
+                        || (w.examine_holds_new_bdevs
+                            && !w.examined.contains(&(node_s.clone(), esnap.clone())))
+                    {
+                        // vbdev_lvol_esnap_dev_create: the read-only-many
+                        // claim fails, the lvol is kept degraded, no bdev.
+                        w.degraded.insert((node_s.clone(), alias));
+                        return Ok(json!({ "result": uuid }));
+                    }
                     w.bdevs.insert(
                         (node_s.clone(), alias.clone()),
                         json!({ "name": alias, "uuid": uuid, "num_blocks": 2048, "block_size": 4096,
@@ -3832,6 +3890,9 @@ mod tests {
                 }
                 "bdev_lvol_delete" => {
                     let name = params["name"].as_str().unwrap().to_string();
+                    if w.degraded.remove(&(node_s.clone(), name.clone())) {
+                        return Ok(json!({ "result": true }));
+                    }
                     // Blobstore fidelity (lib/blob/blobstore.c): a snapshot
                     // with more than one clone refuses deletion
                     // (bs_is_blob_deletable, -EBUSY), and deleting one with
@@ -3961,6 +4022,11 @@ mod tests {
                 "nvmf_subsystem_add_ns" => {
                     let nqn = params["nqn"].as_str().unwrap().to_string();
                     let bdev = params["namespace"]["bdev_name"].as_str().unwrap().to_string();
+                    if w.degraded.contains(&(node_s.clone(), bdev.clone())) {
+                        // spdk_nvmf_subsystem_add_ns_ext: the bdev cannot be
+                        // opened (-ENODEV) → the RPC's "Invalid parameters".
+                        return Err("SPDK RPC error: Code=-32602 Msg=Invalid parameters".into());
+                    }
                     let nsid = params["namespace"]["nsid"].as_u64().unwrap_or(1);
                     w.subsystems
                         .entry((node_s.clone(), nqn))
@@ -5426,6 +5492,99 @@ mod tests {
         assert_eq!(b.sync_state, SyncState::Stale);
         assert!(b.hot_rejoin.is_none());
         assert_eq!(store.events(), vec!["HotRejoinUnwound"]);
+    }
+
+    /// SPDK registers the E_f bdev on the rejoin node before its lvol
+    /// examine is done, and the examine holds it open for write: a clone
+    /// taken then comes out degraded. The window waits for the examine.
+    #[tokio::test]
+    async fn the_esnap_clone_waits_for_the_ef_examine() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().examine_holds_new_bdevs = true;
+        let store = FakeStore::new(stale_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { .. }), "got {:?}", out);
+
+        let calls = rpc.calls.lock().unwrap().clone();
+        let pos = |m: &str| calls.iter().position(|(_, x, _)| x == m).unwrap_or(usize::MAX);
+        let wait = pos("bdev_wait_for_examine");
+        assert!(wait < pos("bdev_lvol_clone_bdev"), "examine wait before the clone");
+        assert_eq!(calls[wait].0, "node-b", "the wait runs where the clone is taken");
+        assert!(rpc.world.lock().unwrap().degraded.is_empty());
+    }
+
+    /// A clone that comes out degraded anyway (the examine wait is not the
+    /// only open-for-write) answers success with no bdev. The window must
+    /// abort BEFORE the ns swap takes the pad's namespace away.
+    #[tokio::test]
+    async fn a_degraded_clone_never_swaps_the_namespace() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().degrade_every_clone = true;
+        let store = FakeStore::new(stale_b_record());
+
+        let err = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("degraded clone"), "unexpected: {}", err);
+
+        let nqn = replica_export_nqn(&sid(VOL), 1);
+        assert!(
+            rpc.calls_of("nvmf_subsystem_remove_ns")
+                .iter()
+                .all(|(n, p)| !(n == "node-b" && p["nqn"].as_str() == Some(nqn.as_str()))),
+            "the replica export's namespace was never touched"
+        );
+        assert!(rpc.calls_of("bdev_raid_add_base_bdev").is_empty());
+        assert!(!rpc.calls_of("bdev_raid_unquiesce").is_empty());
+        {
+            let w = rpc.world.lock().unwrap();
+            assert!(w.degraded.is_empty(), "the degraded head was deleted");
+            let sub = w.subsystems.get(&("node-b".into(), nqn.clone())).expect("replica export kept");
+            assert_eq!(sub.namespaces.len(), 1);
+            assert!(sub.namespaces[0].1.contains("vol_vol1_replica_1"), "pad ns kept");
+        }
+        let b = store.record();
+        assert_eq!(b.get("uuid-b").unwrap().sync_state, SyncState::Stale);
+        assert!(b.get("uuid-b").unwrap().hot_rejoin.is_none());
+    }
+
+    /// A scheduler cut that passed its hot-rejoin check just before the
+    /// rejoin's claim is still cutting when the rejoin picks E_f. The pick
+    /// waits for it and steps over its epoch, instead of taking the same
+    /// seq and meeting EEXIST in the window.
+    #[tokio::test]
+    async fn the_ef_pick_waits_out_a_scheduler_cut_in_flight() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        let store = FakeStore::new(stale_b_record());
+
+        let gate = crate::epoch_scheduler::cut_gate(VOL);
+        let cut = gate.lock().await; // the scheduler, mid-cycle
+        let (reps, c) = (replicas2(), cfg());
+        let flow = hot_rejoin_volume(&rpc, &store, VOL, &reps, "consumer", &c);
+        tokio::pin!(flow);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut flow).await.is_err(),
+            "the E_f pick waits for the cut in flight"
+        );
+        // The scheduler's epoch-3 lands on the survivor; then it lets go.
+        rpc.seed_lvol("node-a", "lvs_node-a", &epoch_name(VOL, 3), "uuid-sched3");
+        drop(cut);
+
+        let out = flow.await.unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { .. }), "got {:?}", out);
+        let cuts: Vec<String> = rpc
+            .calls_of("bdev_lvol_snapshot")
+            .iter()
+            .filter_map(|(_, p)| p["snapshot_name"].as_str().map(String::from))
+            .collect();
+        assert!(!cuts.contains(&epoch_name(VOL, 3)), "never re-cut the scheduler's seq: {:?}", cuts);
+        assert!(cuts.contains(&epoch_name(VOL, 4)), "E_f stepped over it: {:?}", cuts);
     }
 
     #[tokio::test]
