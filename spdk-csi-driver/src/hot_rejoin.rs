@@ -424,6 +424,56 @@ fn resolve<'a>(
 /// `consumer` must be the node currently holding the raid. The record flip
 /// is the commit point: after it, a localization failure leaves the marker
 /// for the reconciler and is NOT an error of this call.
+/// Can SPDK add a base to this ONLINE raid? v26.09 `raid_bdev_add_base_bdev`
+/// takes only an EMPTY slot, name and uuid both null: the shape a member the
+/// raid lost leaves (`raid_bdev_free_base_bdev_resource` nulls both outside
+/// CONFIGURING; the info JSON prints a null uuid as all zeros). With none it
+/// fails "no empty slot found in raid bdev" (-EINVAL). `bdev_raid_create`
+/// refuses an empty base name, so a raid created from the legs NodeStage
+/// could reach has a slot for each of them and no other.
+fn raid_has_empty_slot(raid: &serde_json::Value) -> bool {
+    raid.get("base_bdevs_list").and_then(|b| b.as_array()).is_some_and(|slots| {
+        slots.iter().any(|slot| {
+            slot.get("name").is_none_or(serde_json::Value::is_null)
+                && slot
+                    .get("uuid")
+                    .and_then(|u| u.as_str())
+                    .is_none_or(|u| u.bytes().all(|c| c == b'0' || c == b'-'))
+        })
+    })
+}
+
+/// After an unwound window: the consumer's pre-connect to the replica export
+/// backs no raid slot. Left attached it is an F48 zombie on the leg's head:
+/// catch-up's next tick severs it and defers that tick's rebuild. Detach it
+/// now, unless a raid on the consumer names it as a base (an add that landed
+/// despite its error): never pull a member.
+async fn release_consumer_preconnect(rpc: &dyn HotRejoinRpc, topo: &Topology<'_>) {
+    let expected = expected_remote_base_bdev(&topo.sid, topo.idx);
+    let ctrl = expected.strip_suffix("n1").unwrap_or(&expected).to_string();
+    match get_raids(rpc, topo.consumer).await {
+        Ok(raids) => {
+            let member = raids.iter().any(|r| {
+                r.get("base_bdevs_list").and_then(|b| b.as_array()).is_some_and(|slots| {
+                    slots
+                        .iter()
+                        .any(|slot| slot.get("name").and_then(|n| n.as_str()) == Some(expected.as_str()))
+                })
+            });
+            if member {
+                warn!(volume_id = topo.volume_id, controller = %ctrl,
+                    "[HOT_REJOIN] The unwound window's consumer controller backs a raid base: kept");
+            } else {
+                detach_controller(rpc, topo.consumer, &ctrl).await;
+            }
+        }
+        Err(e) => {
+            debug!(volume_id = topo.volume_id, error = %e,
+                "[HOT_REJOIN] Raid probe failed after the unwind: the consumer controller is left to catch-up's F48 sever");
+        }
+    }
+}
+
 pub async fn hot_rejoin_volume(
     rpc: &dyn HotRejoinRpc,
     store: &dyn CatchupStore,
@@ -461,6 +511,16 @@ pub async fn hot_rejoin_volume(
     if crate::membership_barrier::holds_writes(raid) {
         return Ok(HotRejoinOutcome::NotEligible(
             "the raid holds writes for a leg loss not yet recorded (membership barrier)",
+        ));
+    }
+    // No empty slot, no live add (`raid_has_empty_slot`). A raid NodeStage
+    // assembled while this leg was unreachable has none: every attempt would
+    // quiesce the live raid and cut E_f for W7 to fail with -EINVAL, and the
+    // intent would demote the standby for catch-up to redo it. The leg stays
+    // a standby; the next assembly of the raid takes it as a member.
+    if !raid_has_empty_slot(raid) {
+        return Ok(HotRejoinOutcome::NotEligible(
+            "the live raid has no empty slot (assembled without this leg): it joins at the next assembly",
         ));
     }
     let raid = &crate::membership_barrier::healthy_view(raid);
@@ -693,6 +753,7 @@ pub async fn hot_rejoin_volume(
                 return Ok(HotRejoinOutcome::Rejoined { window_ms, localized: true });
             }
             Err(e) => {
+                release_consumer_preconnect(rpc, &topo).await;
                 store
                     .record_hot_rejoin_cleared(
                         volume_id,
@@ -801,6 +862,7 @@ pub async fn hot_rejoin_volume(
             Ok(HotRejoinOutcome::Rejoined { window_ms, localized })
         }
         Err(e) => {
+            release_consumer_preconnect(rpc, &topo).await;
             store
                 .record_hot_rejoin_cleared(
                     volume_id,
@@ -3527,11 +3589,21 @@ mod tests {
             );
         }
 
+        /// `("", false)` seeds an EMPTY slot, SPDK's shape for a member the
+        /// raid lost: name null, uuid all zeros.
         fn seed_raid(&self, node: &str, name: &str, state: &str, bases: &[(&str, bool)]) {
             let mut w = self.world.lock().unwrap();
             let list: Vec<Value> = bases
                 .iter()
-                .map(|(n, c)| json!({ "name": n, "is_configured": c }))
+                .map(|(n, c)| {
+                    if n.is_empty() {
+                        json!({ "name": Value::Null,
+                                "uuid": "00000000-0000-0000-0000-000000000000",
+                                "is_configured": false })
+                    } else {
+                        json!({ "name": n, "is_configured": c })
+                    }
+                })
                 .collect();
             w.raids.entry(node.into()).or_default().push(json!({
                 "name": name, "state": state, "base_bdevs_list": list
@@ -3693,13 +3765,27 @@ mod tests {
                             _ => {}
                         }
                     }
+                    // Faithful to v26.09 raid_bdev_add_base_bdev: an ONLINE
+                    // raid takes the base only into an EMPTY slot (name and
+                    // uuid null); none is -EINVAL, the text the RPC sends.
                     if let Some(raids) = w.raids.get_mut(&node_s) {
                         for r in raids.iter_mut() {
                             if r["name"].as_str() == Some(raid.as_str()) {
-                                r["base_bdevs_list"]
-                                    .as_array_mut()
-                                    .unwrap()
-                                    .push(json!({ "name": base, "is_configured": true }));
+                                let slots = r["base_bdevs_list"].as_array_mut().unwrap();
+                                let empty = slots.iter_mut().find(|slot| {
+                                    slot["name"].is_null()
+                                        && slot["uuid"]
+                                            .as_str()
+                                            .is_none_or(|u| u.bytes().all(|c| c == b'0' || c == b'-'))
+                                });
+                                let Some(slot) = empty else {
+                                    return Err(format!(
+                                        "SPDK RPC error: Code=-22 Msg=Failed to add base bdev {} to RAID bdev {}: Invalid argument",
+                                        base, raid
+                                    )
+                                    .into());
+                                };
+                                *slot = json!({ "name": base, "is_configured": true });
                             }
                         }
                     }
@@ -4509,12 +4595,13 @@ mod tests {
         // The stale pad + its copy of epoch-1 on node-b.
         rpc.seed_lvol("node-b", "lvs_node-b", &format!("vol_{}_replica_1", VOL), "uuid-b");
         rpc.seed_lvol("node-b", "lvs_node-b", &epoch_name(VOL, 1), "uuid-ep1b");
-        // Online raid on the consumer, survivor leg configured.
+        // Online raid on the consumer, survivor leg configured; B's slot is
+        // empty (the raid lost it).
         rpc.seed_raid(
             "consumer",
             &format!("raid_{}", VOL),
             "online",
-            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false)],
         );
     }
 
@@ -4536,7 +4623,7 @@ mod tests {
             "consumer",
             &backing,
             "online",
-            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false)],
         );
     }
 
@@ -5094,7 +5181,7 @@ mod tests {
             "consumer",
             &format!("raid_{}", VOL),
             "online",
-            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false)],
         );
     }
 
@@ -5385,6 +5472,10 @@ mod tests {
         assert_eq!(b.sync_state, SyncState::Stale);
         drop(rec);
         assert_eq!(store.events(), vec!["HotRejoinUnwound"]);
+        let ctrl = expected_remote_base_bdev(&sid(VOL), 1).strip_suffix("n1").unwrap().to_string();
+        let w = rpc.world.lock().unwrap();
+        assert!(!w.controllers.contains_key(&("consumer".into(), ctrl.clone())), "consumer pre-connect detached");
+        assert!(w.controllers.contains_key(&("node-a".into(), ctrl)), "the copy source's attachment is the chase's");
     }
 
     #[tokio::test]
@@ -5615,6 +5706,140 @@ mod tests {
         let b = store.record();
         assert_eq!(b.get("uuid-b").unwrap().sync_state, SyncState::Stale);
         assert!(b.get("uuid-b").unwrap().hot_rejoin.is_none());
+        // The consumer's pre-connect backs no slot: detached, not left for
+        // catch-up's F48 sever.
+        let expected = expected_remote_base_bdev(&sid(VOL), 1);
+        let ctrl = expected.strip_suffix("n1").unwrap().to_string();
+        assert!(
+            rpc.calls_of("bdev_nvme_attach_controller")
+                .iter()
+                .any(|(n, p)| n == "consumer" && p["name"] == ctrl.as_str()),
+            "prestage attached the consumer pre-connect"
+        );
+        assert!(
+            !rpc.world.lock().unwrap().controllers.contains_key(&("consumer".into(), ctrl)),
+            "the unwind detached it"
+        );
+    }
+
+    /// 2.14 on gate166 (12-09): pg moved while its third leg was cut off, so
+    /// NodeStage built the raid from the two legs it reached. SPDK has no
+    /// slot for the third: every attempt quiesced the live raid, cut E_f,
+    /// and failed W7 with -EINVAL "no empty slot", demoting the standby
+    /// each time. Not eligible, before anything moves.
+    #[tokio::test]
+    async fn a_raid_without_an_empty_slot_is_not_eligible_before_anything_moves() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().raids.clear();
+        rpc.seed_raid(
+            "consumer",
+            &format!("raid_{}", VOL),
+            "online",
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+        );
+        let store = FakeStore::new(standby_b_record());
+        let before = store.record();
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&out, HotRejoinOutcome::NotEligible(r) if r.contains("no empty slot")),
+            "{:?}",
+            out
+        );
+        for m in [
+            "bdev_raid_quiesce",
+            "bdev_lvol_snapshot",
+            "bdev_nvme_attach_controller",
+            "nvmf_create_subsystem",
+            "bdev_raid_add_base_bdev",
+        ] {
+            assert!(rpc.calls_of(m).is_empty(), "{m} called");
+        }
+        let after = store.record();
+        assert_eq!(after.get("uuid-b").unwrap().sync_state, SyncState::Standby);
+        assert!(after.get("uuid-b").unwrap().hot_rejoin.is_none());
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "the record is untouched"
+        );
+        assert!(store.events().is_empty(), "{:?}", store.events());
+    }
+
+    /// The double is SPDK's: without the check above, the same world reaches
+    /// W7 and the add is refused for want of a slot.
+    #[tokio::test]
+    async fn the_double_refuses_an_add_without_an_empty_slot() {
+        let rpc = FakeRpc::new();
+        rpc.seed_raid("consumer", "raid_x", "online", &[("base-a", true)]);
+        let add = json!({ "method": "bdev_raid_add_base_bdev",
+                          "params": { "raid_bdev": "raid_x", "base_bdev": "base-b" } });
+        let err = rpc.spdk_rpc("consumer", &add).await.unwrap_err();
+        assert!(err.to_string().contains("Code=-22"), "{err}");
+        rpc.seed_raid("consumer", "raid_y", "online", &[("base-a", true), ("", false)]);
+        let add = json!({ "method": "bdev_raid_add_base_bdev",
+                          "params": { "raid_bdev": "raid_y", "base_bdev": "base-b" } });
+        rpc.spdk_rpc("consumer", &add).await.unwrap();
+        let w = rpc.world.lock().unwrap();
+        let y = w.raids["consumer"].iter().find(|r| r["name"] == "raid_y").unwrap();
+        assert_eq!(y["base_bdevs_list"][1]["name"], "base-b", "the empty slot is filled in place");
+        assert_eq!(y["base_bdevs_list"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_slot_is_a_null_name_and_a_null_uuid() {
+        let raid = |slots: Value| json!({ "base_bdevs_list": slots });
+        let zero = "00000000-0000-0000-0000-000000000000";
+        assert!(raid_has_empty_slot(&raid(json!([
+            { "name": "a", "uuid": "11111111-2222-3333-4444-555555555555", "is_configured": true },
+            { "name": Value::Null, "uuid": zero, "is_configured": false }
+        ]))));
+        // The double's shape for a removed member (uuid null).
+        assert!(raid_has_empty_slot(&raid(json!([{ "name": Value::Null, "uuid": Value::Null }]))));
+        // Every slot named: no room.
+        assert!(!raid_has_empty_slot(&raid(json!([
+            { "name": "a", "uuid": "11111111-2222-3333-4444-555555555555", "is_configured": true },
+            { "name": "b", "uuid": "66666666-2222-3333-4444-555555555555", "is_configured": true }
+        ]))));
+        // A named slot not configured (a member being removed, or one a
+        // CONFIGURING raid waits for) is not empty: SPDK's search skips it.
+        assert!(!raid_has_empty_slot(&raid(json!([
+            { "name": "b", "uuid": zero, "is_configured": false }
+        ]))));
+        // A nameless slot that keeps its uuid (CONFIGURING keeps it for its
+        // member) is not empty either.
+        assert!(!raid_has_empty_slot(&raid(json!([
+            { "name": Value::Null, "uuid": "66666666-2222-3333-4444-555555555555", "is_configured": false }
+        ]))));
+        assert!(!raid_has_empty_slot(&json!({})));
+    }
+
+    /// An add that landed despite its error leaves the base NAMED in the
+    /// raid: the unwind must not pull the controller from under it.
+    #[tokio::test]
+    async fn the_unwind_keeps_a_consumer_controller_a_raid_names() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().raids.clear();
+        let expected = expected_remote_base_bdev(&sid(VOL), 1);
+        rpc.seed_raid(
+            "consumer",
+            &format!("raid_{}", VOL),
+            "online",
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false), (&expected, false)],
+        );
+        rpc.fail("consumer", "bdev_raid_add_base_bdev", "Code=-110 timed out");
+        let store = FakeStore::new(stale_b_record());
+
+        hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap_err();
+        // Prestage attached it; a detach after that would have removed it.
+        let ctrl = expected.strip_suffix("n1").unwrap().to_string();
+        assert!(rpc.world.lock().unwrap().controllers.contains_key(&("consumer".into(), ctrl)));
     }
 
     #[tokio::test]
