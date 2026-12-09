@@ -36,6 +36,21 @@ covered by the stability guarantee.
   each, then the clone again), and the replica was still not back 15
   minutes later.
 
+- A hot rejoin no longer pauses a volume's writes every few minutes for an
+  add that cannot succeed. When a 3-replica volume's pod moves while one
+  replica is unreachable, the volume's new raid is built from the two
+  replicas it can reach and has no slot for the third. The returning
+  replica is correctly rebuilt and then waits as a standby until the raid
+  is next assembled. Until now, hot rejoin did not check for a free slot.
+  Every ~7 minutes it paused the live raid's I/O (about 0.4 s), snapshotted
+  every replica, and failed the add ("no empty slot found", -22). The
+  failure sent the standby back through catch-up, and the controller the
+  attempt connected was left for catch-up to cut. Now hot rejoin refuses
+  before it pauses anything when the raid has no empty slot, and an attempt
+  that fails detaches the controller it connected. No data was at risk: the
+  add failed before it changed the raid. The restart gate's 2.14 drill on
+  EC2 found it.
+
 - An fsync on a flint volume was acknowledged with the data possibly still
   in the drive's volatile write cache, so a power loss could take writes an
   application had been told were durable. Nothing below a volume ever
