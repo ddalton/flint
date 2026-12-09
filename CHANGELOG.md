@@ -80,6 +80,29 @@ covered by the stability guarantee.
   writers to complete instead of sleeping a fixed 15 s, and on failure CI
   captures the verifier's and the writers' output.
 
+### Known limitations
+
+- **A sudden power loss can damage the volumes on a drive with a volatile
+  write cache.** SPDK's blobstore, which keeps the map of every volume on
+  a disk, assumes the disk keeps writes in the order they complete. A
+  drive with a volatile cache (`write back` in
+  `/sys/block/<disk>/queue/write_cache`, as on most consumer SSDs) can
+  write its cache out in any order, so after a power loss a volume, or
+  every volume on the disk, can fail to open, two volumes can end up
+  sharing space, a deleted volume can come back with its data cleared, and
+  a thin volume can show data from a volume deleted earlier. Data an
+  application flushed is on the drive (the fsync fix above), but cannot be
+  read if its volume no longer opens. Drives that report no volatile cache
+  (many datacenter SSDs with power-loss protection, AWS i4i instance
+  storage, EBS) are not affected, and neither is a crash or restart that
+  keeps the drive powered. The README's "Drives with a volatile write
+  cache" says how to check a disk and what to do. Turning a consumer
+  drive's cache off fixes it but costs almost all of its write speed: on a
+  Crucial P310, random 4 KiB writes to a thick volume dropped from 516,000
+  to 22,500 IOPS. An SPDK patch that orders the blobstore's writes passes
+  SPDK's unit and functional suites but, as written, costs thin volumes
+  82-95% of their first-write speed on such a drive, so it is not shipped.
+
 ## [1.65.0] - 2026-12-08
 
 The CSI driver moves, and every image and chart moves with it. raid1
