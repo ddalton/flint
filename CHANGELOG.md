@@ -12,6 +12,18 @@ covered by the stability guarantee.
 
 ## [Unreleased]
 
+### Added
+
+- spdk-tgt can create a raid1 with an empty slot (series patch 0016):
+  `bdev_raid_create` takes `""` for a base bdev of a raid1 without a
+  superblock, the raid comes online with the members it names, and
+  `bdev_raid_add_base_bdev` fills the slot later. This is the groundwork
+  for a replica that is unreachable when its volume is staged: today the
+  volume's raid is built without it and has no slot for it, so the replica
+  rejoins only when the raid is next assembled. The driver does not pass
+  `""` yet, so nothing changes for a volume. SPDK v26.09 refuses `""`; any
+  request that names every base bdev behaves as before.
+
 ## [1.66.0] - 2026-12-10
 
 The CSI driver moves, and every image and chart moves with it. An fsync

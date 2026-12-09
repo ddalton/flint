@@ -59,6 +59,7 @@ to this directory or the Dockerfile.
 | 0013 | bdev: lvol and raid bdevs report a volatile write cache | fix (v26.09 hosts stop sending FLUSH) | Flint only |
 | 0014 | bdev/raid: membership barrier: hold raid1 writes that miss a lost base until the loss is confirmed | feature (catch-up: the record before the ack) | Flint only |
 | 0015 | bdev/uring, blob, nvmf: a FLUSH or a FUA write reaches the drive | fix (an fsync, a journal commit or an O_DSYNC write was acknowledged with the data in the drive's volatile write cache) | candidate, not filed |
+| 0016 | bdev/raid: bdev_raid_create takes "" for an empty raid1 slot | feature (a leg unreachable at stage can rejoin online) | candidate, not filed |
 
 The order is the order the patches were written in. Several touch
 `lib/blob/blobstore.c` and depend on the ones before them, so the numbers
@@ -95,6 +96,25 @@ with the data on both good bases. Otherwise they fail at `barrier_hold_ms`,
 or at once on `bdev_raid_fail_membership`. Not tested yet: I/O from an
 NVMe-oF initiator against a running spdk_tgt, and the driver against a
 cluster.
+
+0016 changes nothing unless `bdev_raid_create` names a base bdev `""`,
+which v26.09 refuses. With it, a raid1 without a superblock leaves that
+slot empty, as a member the online raid lost leaves its slot (name and uuid
+null, not operational), and comes online with the members named (at least
+one); `bdev_raid_add_base_bdev`, with a rebuild or `skip_rebuild`, fills it
+later. Other levels, a superblock, or fewer members than the level needs
+are refused with `-EINVAL`. The empty slot takes the smallest member's
+size, and records no barrier loss. The driver does not pass `""` yet: a
+raid1 assembled without an unreachable leg has no slot for it, so the leg
+rejoins only at the next stage (a hot rejoin is not eligible, PR #108), and
+a 2-replica volume with one leg reachable is served direct.
+
+Tested (2026-12-09) by two new `bdev_raid_ut` tests and every suite
+`spdk-patches.sh test` runs, and through the RPC by
+[`scripts/spdk-empty-slot-live.py`](../../scripts/spdk-empty-slot-live.py)
+against an spdk_tgt built from the series tree (no hugepages, no PCI): it
+passed, and against the same tree without 0016 it was refused at the first
+create. Not tested yet: an spdk-tgt image, and I/O through the raid.
 
 Until 2026-10-22 these were loose files in `spdk-csi-driver/`
 (`nvmf-hostlog.patch` ... `blob-alloc-window-order.patch`), each applied by
