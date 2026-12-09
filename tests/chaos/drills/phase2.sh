@@ -891,13 +891,23 @@ EOF
     [ -n "$SEEN_STALE" ] && [ "$s" = in_sync ] && { BACK=$(( $(epoch) - T_PART )); break; }
     sleep 5
   done
-  REBUILT=$(kubectl get events -A --field-selector "involvedObject.name=$PV" -o jsonpath='{range .items[*]}{.reason} {.message}{"\n"}{end}' 2>/dev/null |
-    grep -E "^(ReplicaCatchupStarted|ReplicaFullBuildStarted)" | grep -c "$OLD_LVOL")
+  # The catch-up's Events name the leg by its node ("Catch-up of replica on
+  # <node> started: head reverted to <epoch>"), not by its lvol; only those
+  # since the partition count (earlier drills rebuilt legs of this PV too).
+  REBUILT=$(kubectl get events -A --field-selector "involvedObject.name=$PV" -o json 2>/dev/null |
+    jq --arg since "$(rfc3339 "$T_PART")" --arg n "$RAID_HOST" '[.items[]
+      | select((.eventTime // .lastTimestamp // .metadata.creationTimestamp) >= $since)
+      | select(.reason == "ReplicaCatchupStarted" or .reason == "ReplicaFullBuildStarted")
+      | select(.message | contains("replica on " + $n + " "))] | length' 2>/dev/null)
   FAILS=""
   [ -n "$SEEN_STALE" ] && ok "the old node's leg was marked $SEEN_STALE" || { FAILS="$FAILS never-stale"; note "the old node's leg never left in_sync"; }
   [ "${REBUILT:-0}" -gt 0 ] && ok "a catch-up or full build of that leg started ($REBUILT events)" \
-                            || { FAILS="$FAILS no-rebuild"; note "no catch-up/full-build event for $OLD_LVOL"; }
-  [ -n "$BACK" ] && ok "that leg is in_sync again ${BACK}s after the partition began" || note "that leg was not in_sync again within $(( ${REJOIN_STEPS:-180} * 5 ))s"
+                            || { FAILS="$FAILS no-rebuild"; note "no catch-up/full-build Event for the replica on $RAID_HOST since the partition"; }
+  # The new raid was assembled without the old leg, so it has no slot for it:
+  # the leg waits as a warm standby for the next reassembly (an RWO pod bounce
+  # is opt-in, cutover.rs). Being back in sync is reported, not required.
+  [ -n "$BACK" ] && ok "that leg is in_sync again ${BACK}s after the partition began" \
+                 || note "that leg was not in_sync again within $(( ${REJOIN_STEPS:-180} * 5 ))s (state $(old_state); a warm standby rejoins at the next reassembly)"
   [ -z "$FAILS" ] || note "2.14 checks failed:$FAILS"
   EXPECT_RESCHEDULE=cross READY_TIMEOUT=120 \
     NOTES="consumer partition: notready, resume=${T_RESUME}s heal=${T_HEAL}s old-leg=${SEEN_STALE:-never-stale} rebuilds=${REBUILT:-0} back=${BACK:-NO}s${FAILS:+ failed:$FAILS}" verify

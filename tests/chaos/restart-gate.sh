@@ -62,12 +62,15 @@ verdict_of_last_row() {
   python3 -c 'import csv,sys; r=list(csv.reader(open(sys.argv[1]))); print(r[-1][13] if len(r) > 1 and len(r[-1]) > 13 else "NONE")' "$RESULTS" 2>/dev/null || echo NONE
 }
 drill() {  # <label> <command...>
-  local label=$1 before after v; shift
+  local label=$1 before after v rc; shift
   log "drill $label"
   before=$(wc -l < "$RESULTS" 2>/dev/null || echo 0)
-  ( cd "$HERE" && "$@" ) >> "$OUT/drills.log" 2>&1
+  ( cd "$HERE" && "$@" ) >> "$OUT/drills.log" 2>&1; rc=$?
   after=$(wc -l < "$RESULTS" 2>/dev/null || echo 0)
   if [ "$after" -gt "$before" ]; then v=$(verdict_of_last_row); else v=NO-ROW; fi
+  # A drill writes its row in verify and may still fail a check after it
+  # (2.12's rejoin, 2.14's rebuild): its exit status decides as well.
+  [ "$rc" = 0 ] || [ "$v" != PASS ] || v="EXIT-$rc"
   log "done $label -> $v | $(tail -1 "$RESULTS" | cut -c1-180)"
   [ "$v" = PASS ] || fail "drill $label verdict $v"
 }
