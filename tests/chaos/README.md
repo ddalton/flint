@@ -22,10 +22,14 @@ KUBECONFIG=~/.kube/<cluster>.yaml AWS_REGION=<region> AWS_PROFILE=rolesanywhere 
 
 It runs `kernel-deadline-test.sh` (a same-node kernel controller waits out a
 target outage; the `ctrl_loss_tmo` backstop fails it; `delete_controller`
-releases a blocked unmount), then RWO r3 2.2a, 1.9 twice, 2.7, 2.11 and RWX
-3.1, 3.2, 3.3a twice, 3.8 — every drill that restarts or kills spdk-tgt or a
-csi-node pod under a mounted volume. Needs 3 storage nodes (the control plane
-may be one) and SSM access for the kill drills.
+releases a blocked unmount), then RWO r3 2.2a, 1.9 twice, 2.7, 2.11, 2.12,
+2.13, 2.14 and RWX 3.1, 3.2, 3.3a twice, 3.8 — every drill that restarts or
+kills spdk-tgt or a csi-node pod under a mounted volume, plus a leg
+black-holed after a restart (2.12), a block-mode volume through a restart
+(2.13) and the consumer partitioned off the network (2.14). Needs 3 storage
+nodes (the control plane may be one) and SSM access for the kill drills.
+`NODE_LOSS=1` adds 2.8 last (a remote-leg node terminated and deleted, the
+leg re-placed and rebuilt): it consumes a node, so it needs a fourth.
 
 **Why it is a gate.** These drills last ran on 2026-07-21. On 2026-08-02 the
 consumer's kernel initiator got a 20 s fail-fast bound; it passed every unit

@@ -36,6 +36,15 @@
 #        Crosses the F62 shape on purpose — the raid host's tgt death
 #        destroys the composition with `staged` still set, so the periodic
 #        strike repair is the only inverse and recovery is MINUTES.
+#   2.12 RAID-host spdk-tgt restart, then a remote leg black-holed: the raid
+#        drops it inside the stall budget (the dead-target timeouts survive
+#        the restart; 1.61.3-rc1's P4)
+#   2.13 a BLOCK-mode volume (its own raw writer, not pg) through a RAID-host
+#        spdk-tgt kill: repaired in place, no pod restart, every acked write
+#        reads back (1.61.3's block repair)
+#   2.14 the consumer partitioned off the network (iptables on the node,
+#        self-healing timer): pg moves, the old raid acknowledges nothing, and
+#        the old node's leg returns only through a rebuild
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . ./lib.sh
@@ -82,6 +91,14 @@ controller_log_since() { # <t0> — controller (driver) log lines since t0
 raid_summary() { # <node> — compact raid bdev state on the node
   spdk_rpc "$1" bdev_raid_get_bdevs all 2>/dev/null \
     | jq -r '.[] | .name + " state=" + .state + " base=" + ((.base_bdevs_list // []) | map(select(.is_configured)) | length | tostring) + "/" + (.num_base_bdevs | tostring)' 2>/dev/null
+}
+
+ssm_sh() { # <instance-id> <shell command> — one command, sent as JSON so
+  # quotes, commas and semicolons arrive as written (ssm_run's shorthand
+  # `commands=...` splits on commas)
+  aws ssm send-command --region "$AWS_REGION" --instance-ids "$1" \
+    --document-name AWS-RunShellScript --parameters "$(jq -cn --arg c "$2" '{commands: [$c]}')" \
+    --query 'Command.CommandId' --output text
 }
 
 spdk_restarts() { # <node> — spdk-tgt is a native-sidecar INIT container
@@ -622,6 +639,269 @@ case "$DRILL" in
 
   EXPECT_RESCHEDULE=none READY_TIMEOUT=120 \
     NOTES="all-at-once ${N_ALL}-node csi-node kill incl raid host; degraded_direct=${DD_SEEN:-none}; acked_tail_risk=${RISK_SEEN:-none}; torn=${TORN:-NEVER}s; base_back=${BACK:-NEVER}s; rebuild=$([ -n "$TORN" ] && [ -n "$BACK" ] && echo $((BACK - TORN)) || echo NA)s; worst_ack_age=${WORST}s; raid=$(raid_summary "$RAID_HOST" | head -1)" verify
+  ;;
+
+2.12) # RAID-host spdk-tgt restart, THEN a remote leg black-holed: the
+  # restarted spdk-tgt must still carry the dead-target timeouts, so the raid
+  # drops the silent leg inside the stall budget instead of waiting on TCP.
+  #
+  # Found live on 1.61.3-rc1 (2026-10-30, "P4"): the timeouts were applied
+  # only before a target's FIRST controller attach, so after an spdk-tgt
+  # restart a black-holed leg stalled every write for 150 s or more. Every
+  # gate drill restarts things, and none cut a leg afterwards, so the gate
+  # passed. Budget: 8 s of unacked TCP + the 30 s command timeout land the
+  # failure inside 60 s (nvme_recovery.rs DeadTargetTimeouts); the drill
+  # allows CUT_STALL_MAX (90).
+  #
+  # The cut is iptables DROP on the remote leg's NVMe-oF port, on that node.
+  # A timer on the node lifts it after CUT_SELF_HEAL (900 s) even if SSM
+  # cannot reach it again.
+  pre_r2
+  [ -n "$REMOTE" ] || fail "no remote replica node found for $PV"
+  IID=$(instance_id_for_node "$RAID_HOST"); RIID=$(instance_id_for_node "$REMOTE")
+  [ -n "$IID" ] && [ -n "$RIID" ] || fail "no instance id for $RAID_HOST or $REMOTE"
+  N_BASE=$(raid_summary "$RAID_HOST" | head -1 | sed -n 's/.*base=\([0-9]*\)\/\([0-9]*\).*/\2/p')
+  [ -n "$N_BASE" ] && raid_summary "$RAID_HOST" | head -1 | grep -q "base=$N_BASE/$N_BASE" \
+    || fail "raid not whole before the drill: $(raid_summary "$RAID_HOST" | head -1)"
+  SPDK_PRE=$(spdk_restarts "$RAID_HOST")
+  ssm_run "$IID" "pkill -9 -f /usr/local/bin/spdk_tgt" >/dev/null
+  note "spdk-tgt SIGKILL on RAID host $RAID_HOST"
+  for i in $(seq 1 24); do
+    [ "$(spdk_restarts "$RAID_HOST")" != "$SPDK_PRE" ] && break; sleep 5
+  done
+  [ "$(spdk_restarts "$RAID_HOST")" != "$SPDK_PRE" ] || fail "spdk-tgt never restarted: the kill did not land"
+  ok "spdk-tgt on $RAID_HOST restarted ($SPDK_PRE -> $(spdk_restarts "$RAID_HOST"))"
+  wait_acks_fresh 300 || fail "I/O did not resume within 300 s of the restart (2.2a's failure, not this drill's)"
+  for i in $(seq 1 60); do
+    raid_summary "$RAID_HOST" | head -1 | grep -q "base=$N_BASE/$N_BASE" && break; sleep 5
+  done
+  raid_summary "$RAID_HOST" | head -1 | grep -q "base=$N_BASE/$N_BASE" \
+    || fail "raid not whole again 300 s after the restart: $(raid_summary "$RAID_HOST" | head -1)"
+  ok "I/O resumed and the raid is whole again ($(raid_summary "$RAID_HOST" | head -1))"
+
+  CUT="iptables -I INPUT -p tcp --dport 4420 -j DROP"; UNCUT="iptables -D INPUT -p tcp --dport 4420 -j DROP"
+  ssm_sh "$RIID" "$CUT && systemd-run --on-active=${CUT_SELF_HEAL:-900} --unit flint-drill-uncut $UNCUT" >/dev/null
+  T_CUT=$(epoch)
+  note "remote leg $REMOTE: NVMe-oF port black-holed (self-heal in ${CUT_SELF_HEAL:-900}s)"
+  restore_cut() { ssm_sh "$RIID" "$UNCUT; systemctl stop flint-drill-uncut.timer 2>/dev/null; true" >/dev/null; }
+  T_DROP=""; WORST=0
+  for i in $(seq 1 36); do   # 36 x 5 s = 180 s cut
+    last=$(timeout 15 kubectl exec -n "$NS" "$(load_pod)" -- sh -c 'tail -1 /acked/acked.log 2>/dev/null' | awk '{print $2}')
+    age=$(( $(epoch) - ${last:-0} )); [ "$age" -gt "$WORST" ] && WORST=$age
+    if [ -z "$T_DROP" ] && ! raid_summary "$RAID_HOST" | head -1 | grep -q "base=$N_BASE/$N_BASE"; then
+      T_DROP=$(( $(epoch) - T_CUT )); note "the raid dropped a leg ${T_DROP}s into the cut: $(raid_summary "$RAID_HOST" | head -1)"
+    fi
+    sleep 5
+  done
+  restore_cut; T_UNCUT=$(( $(epoch) - T_CUT ))
+  note "cut lifted after ${T_UNCUT}s; worst ack age during the cut ${WORST}s"
+  [ -n "$T_DROP" ] || fail "2.12 FAIL: the raid never dropped the black-holed leg in 180 s (dead-target timeouts lost after the restart?)"
+  [ "$WORST" -le "${CUT_STALL_MAX:-90}" ] \
+    || fail "2.12 FAIL: writes stalled ${WORST}s with a leg black-holed after a restart (budget ${CUT_STALL_MAX:-90}s)"
+  ok "the black-holed leg was dropped ${T_DROP}s into the cut; worst ack age ${WORST}s (budget ${CUT_STALL_MAX:-90}s)"
+  T_BACK=""
+  for i in $(seq 1 ${REJOIN_STEPS:-180}); do   # 180 x 5 s = 15 min for catch-up + hot rejoin
+    raid_summary "$RAID_HOST" | head -1 | grep -q "base=$N_BASE/$N_BASE" && { T_BACK=$(( $(epoch) - T_CUT )); break; }
+    sleep 5
+  done
+  [ -n "$T_BACK" ] && ok "the leg rejoined ${T_BACK}s after the cut began ($(raid_summary "$RAID_HOST" | head -1))" \
+                   || note "the leg had not rejoined after $(( ${REJOIN_STEPS:-180} * 5 ))s: $(raid_summary "$RAID_HOST" | head -1)"
+  EXPECT_RESCHEDULE=none READY_TIMEOUT=120 \
+    NOTES="restart then black-hole: drop=${T_DROP}s worst_ack_age=${WORST}s rejoin=${T_BACK:-NO}s; raid=$(raid_summary "$RAID_HOST" | head -1)" verify
+  [ -n "$T_BACK" ] || fail "2.12: the cut leg never rejoined (verify above ran; the volume is left degraded)"
+  ;;
+
+2.13) # A BLOCK-mode multi-replica volume through a RAID-host spdk-tgt kill:
+  # the repair must restore its data path in place, with no pod restart.
+  #
+  # Found live on 1.61.3 (2026-10-31): the repair's "is it staged here" test
+  # read only the filesystem staging layout, so pair_data_path refused EVERY
+  # block volume ("volume not staged on this node per kubelet") and a block
+  # volume stayed VolumeDataPathLost until its pod restarted. Every gate drill
+  # used postgres on a filesystem volume. This one runs its own workload: a
+  # raw-block writer, one 4 KiB O_DIRECT write at a time, block k holding seq
+  # k, a failed write retried at the same k, so the acknowledged writes are
+  # exactly 0..last; at the end every one is read back through the volume.
+  need_env
+  BNS=${BLK_NS:-$NS}; BSC=${BLK_SC:-flint-r3}; BPOD=blk-writer; BPVC=blk-writer
+  kubectl get sc "$BSC" >/dev/null 2>&1 || fail "no StorageClass $BSC (BLK_SC)"
+  kubectl apply -n "$BNS" -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: $BPVC}
+spec:
+  storageClassName: $BSC
+  accessModes: [ReadWriteOnce]
+  volumeMode: Block
+  resources: {requests: {storage: 4Gi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: $BPOD, labels: {app: flint-chaos-blk}}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  containers:
+  - name: w
+    image: ${BLK_IMAGE:-python:3.12-alpine}
+    command: [python3, -u, -c]
+    args:
+    - |
+      import mmap, os, time
+      fd = os.open("/dev/xvda", os.O_RDWR | os.O_DIRECT)
+      n = os.lseek(fd, 0, os.SEEK_END) // 4096
+      buf = mmap.mmap(-1, 4096)
+      last, k, errs, t = -1, 0, 0, 0.0
+      def state(w):
+          open("/tmp/ack.tmp", "w").write("%d %d %d %s\n" % (last, errs, time.time(), w)); os.replace("/tmp/ack.tmp", "/tmp/ack")
+      while k < n and not os.path.exists("/tmp/stop"):
+          buf.seek(0); buf.write(("blkrec %012d\n" % k).encode().ljust(4096, b"."))
+          try:
+              os.pwrite(fd, buf, k * 4096)
+          except OSError:
+              errs += 1; time.sleep(0.2); continue
+          last, k = k, k + 1
+          if time.monotonic() - t >= 0.2:
+              state("RUN"); t = time.monotonic()
+          time.sleep(0.002)
+      state("DONE")
+      bad = 0
+      for j in range(last + 1):
+          os.preadv(fd, [buf], j * 4096)
+          if bytes(buf[:20]) != ("blkrec %012d\n" % j).encode():
+              bad += 1
+      open("/tmp/verify", "w").write("verified 0..%d bad=%d\n" % (last, bad))
+      time.sleep(86400)
+    volumeDevices: [{name: data, devicePath: /dev/xvda}]
+  volumes: [{name: data, persistentVolumeClaim: {claimName: $BPVC}}]
+EOF
+  blk_cleanup() { kubectl delete -n "$BNS" pod "$BPOD" --wait=true --timeout=120s >/dev/null 2>&1
+                  kubectl delete -n "$BNS" pvc "$BPVC" --wait=false >/dev/null 2>&1; }
+  kubectl wait -n "$BNS" --for=condition=Ready pod "$BPOD" --timeout=420s >/dev/null 2>&1 \
+    || { kubectl describe -n "$BNS" pod "$BPOD" | tail -20; blk_cleanup; fail "the block writer never started"; }
+  bstate() { kubectl exec -n "$BNS" "$BPOD" -- cat /tmp/ack 2>/dev/null; }
+  backed() { bstate | awk '{print $1}'; }
+  BUID=$(kubectl get pod -n "$BNS" "$BPOD" -o jsonpath='{.metadata.uid}')
+  RAID_HOST=$(kubectl get pod -n "$BNS" "$BPOD" -o jsonpath='{.spec.nodeName}')
+  BPV=$(kubectl get pvc -n "$BNS" "$BPVC" -o jsonpath='{.spec.volumeName}')
+  for i in $(seq 1 30); do [ "$(backed)" -ge 1000 ] 2>/dev/null && break; sleep 2; done
+  [ "$(backed)" -ge 1000 ] 2>/dev/null || { blk_cleanup; fail "the block writer is not writing: $(bstate)"; }
+  T0=$(epoch)
+  note "block writer on $RAID_HOST (pv ${BPV:0:24}…), at seq $(backed); raid: $(raid_summary "$RAID_HOST" | grep "$BPV" | head -1)"
+  IID=$(instance_id_for_node "$RAID_HOST")
+  [ -n "$IID" ] || { blk_cleanup; fail "no instance id for $RAID_HOST"; }
+  SPDK_PRE=$(spdk_restarts "$RAID_HOST")
+  ssm_run "$IID" "pkill -9 -f /usr/local/bin/spdk_tgt" >/dev/null
+  note "spdk-tgt SIGKILL on RAID host $RAID_HOST"
+  for i in $(seq 1 24); do [ "$(spdk_restarts "$RAID_HOST")" != "$SPDK_PRE" ] && break; sleep 5; done
+  [ "$(spdk_restarts "$RAID_HOST")" != "$SPDK_PRE" ] || { blk_cleanup; fail "spdk-tgt never restarted: the kill did not land"; }
+  ok "spdk-tgt on $RAID_HOST restarted"
+  SEQ_KILL=$(backed); T_RESUME=""
+  for i in $(seq 1 60); do   # 300 s
+    s=$(backed); [ -n "$s" ] && [ "$s" -gt "$((SEQ_KILL + 100))" ] && { T_RESUME=$(( $(epoch) - T0 )); break; }
+    sleep 5
+  done
+  FAILS=""
+  [ -n "$T_RESUME" ] && ok "block writes resumed ${T_RESUME}s after the kill (seq $SEQ_KILL -> $(backed))" \
+                     || { FAILS="$FAILS resume"; note "block writes did NOT resume in 300 s (seq $(backed), state $(bstate))"; }
+  [ "$(kubectl get pod -n "$BNS" "$BPOD" -o jsonpath='{.metadata.uid}')" = "$BUID" ] && \
+    [ "$(kubectl get pod -n "$BNS" "$BPOD" -o jsonpath='{.status.containerStatuses[0].restartCount}')" = 0 ] \
+    && ok "the writer pod was neither replaced nor restarted" || { FAILS="$FAILS pod"; note "the writer pod was replaced or restarted"; }
+  LOST=$(kubectl get events -A --field-selector "involvedObject.name=$BPV" -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}' 2>/dev/null | grep -c VolumeDataPathLost)
+  [ "${LOST:-0}" = 0 ] && ok "no VolumeDataPathLost event" || { FAILS="$FAILS datapath"; note "$LOST VolumeDataPathLost events on $BPV"; }
+  kubectl exec -n "$BNS" "$BPOD" -- touch /tmp/stop
+  V=""; for i in $(seq 1 60); do V=$(kubectl exec -n "$BNS" "$BPOD" -- cat /tmp/verify 2>/dev/null) && [ -n "$V" ] && break; sleep 5; done
+  echo "$V" | grep -q " bad=0$" && ok "readback: $V" || { FAILS="$FAILS readback"; note "readback: ${V:-none} ($(bstate))"; }
+  note "raid state post: $(raid_summary "$RAID_HOST" | grep "$BPV" | head -1)"
+  VERDICT=PASS; [ -z "$FAILS" ] || VERDICT=FAIL
+  csv_append "$(rfc3339 "$T0"),$PHASE_LABEL,$DRILL,${T_RESUME:--1},,0,$RAID_HOST,$RAID_HOST,,,,${V:-none},,$VERDICT,\"block-mode RAID-host spdk-tgt kill; resume=${T_RESUME:-NO}s${FAILS:+ failed:$FAILS}\""
+  blk_cleanup
+  [ "$VERDICT" = PASS ] && ok "2.13 PASS" || fail "2.13 FAIL:$FAILS"
+  ;;
+
+2.14) # NETWORK PARTITION of the consumer (pg's node, the RAID host): pg
+  # moves to another node while the old one still runs it and still holds
+  # its raid. The old raid can reach neither its remote legs nor the API, so
+  # with the membership barrier it acknowledges nothing; the volume serves
+  # from the new node; and when the partition heals, the old node's own leg
+  # (which may hold writes the old raid issued but never acknowledged) comes
+  # back only through a rebuild, never as in_sync.
+  #
+  # 2.3 and the barrier drill stop kubelet, which leaves the node's network
+  # and the csi-node pod's API access up; this cuts the node off. The
+  # partition drops every packet between the node and each other node's
+  # InternalIP (the API server among them), on the node itself, so SSM (to
+  # AWS endpoints) still reaches it. A timer on the node lifts it after
+  # PART_SELF_HEAL (1200 s) even if SSM cannot.
+  pre_r2
+  CP_NODES=$(kubectl get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[*].metadata.name}')
+  for c in $CP_NODES; do
+    [ "$c" = "$RAID_HOST" ] || continue
+    # Partitioning the control plane would cut the API off: move pg first.
+    note "pg is on the control plane ($c): moving it to a worker first"
+    kubectl cordon "$c" >/dev/null; CORDONED="$c"
+    kubectl delete pod -n "$NS" $PG --wait=false
+    wait_pod_replaced "$NS" $PG "$PRE_UID" 600 || fail "pg did not move off the control plane"
+    kubectl uncordon "$c" >/dev/null; CORDONED=""
+    wait_acks_fresh 300 || fail "no acks after moving pg off the control plane"
+    pre_r2
+  done
+  IID=$(instance_id_for_node "$RAID_HOST")
+  [ -n "$IID" ] || fail "no instance id for $RAID_HOST"
+  evict_load_from "$RAID_HOST"
+  PEERS=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}' |
+    awk -v me="$RAID_HOST" '$1 != me {print $2}')
+  API=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[*].ip}')
+  IPS=$(printf '%s\n' $PEERS $API | sort -u | tr '\n' ' ')
+  [ -n "$IPS" ] || fail "no peer addresses to cut"
+  PART=""; HEAL=""
+  for ip in $IPS; do
+    PART="$PART iptables -I INPUT -s $ip -j DROP; iptables -I OUTPUT -d $ip -j DROP;"
+    HEAL="$HEAL iptables -D INPUT -s $ip -j DROP; iptables -D OUTPUT -d $ip -j DROP;"
+  done
+  ssm_sh "$IID" "printf '%s\\n' '#!/bin/sh' '$HEAL true' > /run/flint-drill-heal.sh && chmod +x /run/flint-drill-heal.sh && systemd-run --on-active=${PART_SELF_HEAL:-1200} --unit flint-drill-heal /run/flint-drill-heal.sh && $PART true" >/dev/null
+  T_PART=$(epoch)
+  heal() { ssm_sh "$IID" "/run/flint-drill-heal.sh; systemctl stop flint-drill-heal.timer 2>/dev/null; true" >/dev/null; }
+  note "$RAID_HOST partitioned from $IPS(self-heal in ${PART_SELF_HEAL:-1200}s)"
+  wait_node_notready "$RAID_HOST" 300 || { heal; fail "$RAID_HOST never went NotReady: the partition did not land"; }
+  note "$RAID_HOST NotReady $(( $(epoch) - T_PART ))s into the partition"
+  taint_oos "$RAID_HOST"; TAINTED="$RAID_HOST"
+  wait_pod_replaced "$NS" $PG "$PRE_UID" 900 || { heal; fail "pg was not replaced on another node within 900 s"; }
+  NEW_HOST=$(pg_node)
+  wait_acks_fresh 300 && T_RESUME=$(( $(epoch) - T_PART )) || T_RESUME=-1
+  [ "$T_RESUME" -ge 0 ] && ok "pg serves from $NEW_HOST, acks resumed ${T_RESUME}s into the partition" \
+                        || note "acks did NOT resume within 300 s of the replacement"
+  note "legs while partitioned: $(kubectl get pv "$PV" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}' | jq -c '[.replicas[] | {node: .node_name, state: .sync_state}]' 2>/dev/null)"
+  sleep "${PART_HOLD:-60}"
+  heal; untaint_oos "$RAID_HOST"; TAINTED=""
+  T_HEAL=$(( $(epoch) - T_PART ))
+  wait_node_ready "$RAID_HOST" 300 && ok "partition lifted at ${T_HEAL}s; $RAID_HOST Ready again" \
+                                   || note "$RAID_HOST not Ready 300 s after the heal"
+  # The old node's leg must come back through a rebuild. Watch its record
+  # entry: it must leave in_sync (stale) before it is in_sync again, with a
+  # catch-up or full build in between.
+  OLD_LVOL=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.disk\.chert\.us/replicas}' |
+    jq -r --arg n "$RAID_HOST" '.[] | select(.node_name == $n) | .lvol_uuid')
+  old_state() { kubectl get pv "$PV" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}' |
+    jq -r --arg u "$OLD_LVOL" '.replicas[] | select(.lvol_uuid == $u) | .sync_state' 2>/dev/null; }
+  SEEN_STALE=""; BACK=""
+  for i in $(seq 1 ${REJOIN_STEPS:-180}); do
+    s=$(old_state)
+    [ "$s" != in_sync ] && [ -n "$s" ] && SEEN_STALE="${SEEN_STALE:-$s}"
+    [ -n "$SEEN_STALE" ] && [ "$s" = in_sync ] && { BACK=$(( $(epoch) - T_PART )); break; }
+    sleep 5
+  done
+  REBUILT=$(kubectl get events -A --field-selector "involvedObject.name=$PV" -o jsonpath='{range .items[*]}{.reason} {.message}{"\n"}{end}' 2>/dev/null |
+    grep -E "^(ReplicaCatchupStarted|ReplicaFullBuildStarted)" | grep -c "$OLD_LVOL")
+  FAILS=""
+  [ -n "$SEEN_STALE" ] && ok "the old node's leg was marked $SEEN_STALE" || { FAILS="$FAILS never-stale"; note "the old node's leg never left in_sync"; }
+  [ "${REBUILT:-0}" -gt 0 ] && ok "a catch-up or full build of that leg started ($REBUILT events)" \
+                            || { FAILS="$FAILS no-rebuild"; note "no catch-up/full-build event for $OLD_LVOL"; }
+  [ -n "$BACK" ] && ok "that leg is in_sync again ${BACK}s after the partition began" || note "that leg was not in_sync again within $(( ${REJOIN_STEPS:-180} * 5 ))s"
+  [ -z "$FAILS" ] || note "2.14 checks failed:$FAILS"
+  EXPECT_RESCHEDULE=cross READY_TIMEOUT=120 \
+    NOTES="consumer partition: notready, resume=${T_RESUME}s heal=${T_HEAL}s old-leg=${SEEN_STALE:-never-stale} rebuilds=${REBUILT:-0} back=${BACK:-NO}s${FAILS:+ failed:$FAILS}" verify
+  [ -z "$FAILS" ] || fail "2.14 FAIL:$FAILS"
   ;;
 
 *) fail "unknown drill '$DRILL' (phase-1 regression subset: PHASE_LABEL=2 ./drills/phase1.sh <id>)" ;;

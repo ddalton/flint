@@ -21,7 +21,8 @@
 # A release that touches none of these may be waived (see scripts/release.sh).
 #
 # Needs: a 3-node cluster (EC2 spot: 3 x i4i.2xlarge, all three storage nodes,
-# control-plane taint removed, AWS_PROFILE able to send SSM commands), Flint
+# control-plane taint removed, AWS_PROFILE able to send SSM commands; a fourth
+# node for NODE_LOSS=1, below), Flint
 # installed with the candidate images and the chaos SCs (storageclasses in
 # bench/results/*/chaos/storageclasses.yaml: flint, flint-r3). About 45 min.
 #
@@ -30,8 +31,18 @@
 #      target outage, the ctrl_loss_tmo backstop fails it, delete_controller
 #      releases a blocked umount
 #   2. RWO r3: the consumer controller carries the same-node policy; 2.2a,
-#      1.9, 1.9 again (kubelet restart backoff), 2.7, 2.11 (every csi-node pod)
+#      1.9, 1.9 again (kubelet restart backoff), 2.7, 2.11 (every csi-node pod),
+#      2.12 (a leg black-holed after a raid-host restart), 2.13 (a BLOCK
+#      volume through a raid-host restart), 2.14 (the consumer partitioned
+#      off the network; its leg must come back only through a rebuild)
 #   3. RWX r1: 3.1, 3.2, 3.3a, 3.8, 3.3a again
+#   4. NODE_LOSS=1 only: 2.8, a remote-leg node terminated and deleted; the
+#      leg is re-placed and rebuilt. It consumes a node, so it runs last and
+#      needs a fourth (spare) storage node. Placement takes the first nodes
+#      with an initialized disk, so a spare kept out of stages 1-3 (tainted,
+#      its disk not initialized) is brought in by NODE_LOSS_PREP, a command
+#      run before 2.8 (it must leave the spare schedulable, with its disk
+#      initialized).
 # Writes $OUT (default ./restart-gate-<version>) and, on PASS, the gate record
 # tests/chaos/gate-records/flint-csi-driver-chart-<version>.txt that
 # scripts/release.sh requires before it pushes that chart.
@@ -83,6 +94,15 @@ controllers() {  # node ctrl traddr fio cl rd, for every flint kernel controller
     kubectl -n $NS exec "$p" -c flint-csi-driver -- sh -c 'for c in /sys/class/nvme/nvme*; do [ -f $c/subsysnqn ] && grep -q com.flint $c/subsysnqn && echo "$(basename $c) $(sed -n "s/.*traddr=\([^,]*\).*/\1/p" $c/address) fio=$(cat $c/fast_io_fail_tmo) cl=$(cat $c/ctrl_loss_tmo) rd=$(cat $c/reconnect_delay)"; done' 2>/dev/null < /dev/null | sed "s/^/$n /"
   done
 }
+in_sync_or_fail() {  # <after-label>: the r3 harness volume's legs all in_sync (5 min), or a failed check
+  local pv s i
+  pv=$(kubectl -n flint-chaos get pvc data-pg-0 -o jsonpath='{.spec.volumeName}')
+  for i in $(seq 1 30); do
+    s=$(kubectl get pv "$pv" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}' | jq -c '[.replicas[].sync_state]' 2>/dev/null)
+    [ "$s" = '["in_sync","in_sync","in_sync"]' ] && return 0; sleep 10
+  done
+  fail "legs not in_sync 5 min after $1: $s"; return 1
+}
 policy_ok() {  # same-node: fast_io_fail off, ctrl_loss 300, reconnect 2; remote: fast_io_fail 60
   local out; out=$(controllers); echo "$out" > "$OUT/policy-$1.txt"
   log "kernel controllers ($1): $(echo "$out" | tr '\n' ';')"
@@ -99,7 +119,8 @@ cat "$OUT/images.txt" | tee -a "$OUT/gate.log"
 [ "$(grep -c ' i-' "$OUT/nodes-instances.txt")" -ge 3 ] || fail "node->instance map incomplete (kill drills need SSM): nodes-instances.txt"
 
 # ---- 1
-KN=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+# A node with a csi-node pod: a spare kept out of stages 1-3 has none.
+KN=$(cd "$HERE" && bash -c '. ./lib.sh; worker_nodes' | head -1)
 "$HERE/kernel-deadline-test.sh" "$KN" > "$OUT/kernel-deadline-test.txt" 2>&1
 grep -E '^(SDL-KERNEL|connected)' "$OUT/kernel-deadline-test.txt" | while read -r l; do log "$l"; done
 grep -q '^SDL-KERNEL PASS' "$OUT/kernel-deadline-test.txt" || fail "kernel deadline test"
@@ -113,13 +134,10 @@ if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up ) >> "$OUT/drills
   rwo_drill 1.9          env PHASE_LABEL=1r3 ./drills/phase1.sh 1.9
   rwo_drill 1.9-again    env PHASE_LABEL=1r3 ./drills/phase1.sh 1.9
   rwo_drill 2.7          ./drills/phase2.sh 2.7
-  pv=$(kubectl -n flint-chaos get pvc data-pg-0 -o jsonpath='{.spec.volumeName}')
-  s=""
-  for i in $(seq 1 30); do
-    s=$(kubectl get pv "$pv" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}' | jq -c '[.replicas[].sync_state]' 2>/dev/null)
-    [ "$s" = '["in_sync","in_sync","in_sync"]' ] && break; sleep 10
-  done
-  [ "$s" = '["in_sync","in_sync","in_sync"]' ] && rwo_drill 2.11 ./drills/phase2.sh 2.11 || fail "legs not in_sync 5 min after 2.7: $s"
+  in_sync_or_fail 2.7  && rwo_drill 2.11 ./drills/phase2.sh 2.11
+  in_sync_or_fail 2.11 && rwo_drill 2.12 ./drills/phase2.sh 2.12
+  drill 2.13             ./drills/phase2.sh 2.13
+  in_sync_or_fail 2.13 && rwo_drill 2.14 ./drills/phase2.sh 2.14
 else
   fail "RWO harness up (drills.log)"
 fi
@@ -138,6 +156,21 @@ else
   fail "RWX harness up (drills.log)"
 fi
 ( cd "$HERE" && SC=flint MODE=RWX ./deploy-harness.sh down ) >> "$OUT/drills.log" 2>&1
+
+# ---- 4
+if [ "${NODE_LOSS:-0}" = 1 ]; then
+  if [ -n "${NODE_LOSS_PREP:-}" ]; then
+    log "NODE LOSS: prep: $NODE_LOSS_PREP"
+    bash -c "$NODE_LOSS_PREP" >> "$OUT/drills.log" 2>&1 || fail "NODE_LOSS_PREP (drills.log)"
+  fi
+  log "NODE LOSS: RWO harness up (flint-r3)"
+  if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up && ./baseline.sh capture ) >> "$OUT/drills.log" 2>&1; then
+    drill 2.8 ./drills/phase2.sh 2.8
+  else
+    fail "NODE LOSS: RWO harness up (drills.log)"
+  fi
+  ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh down ) >> "$OUT/drills.log" 2>&1
+fi
 
 if [ $fails = 0 ]; then
   log "RESTART-GATE PASS"
