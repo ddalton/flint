@@ -11,6 +11,7 @@ next release.
 |---|---|---|
 | `spdk` | `tests/system/kind-spdk.sh SYS_RW=1` | Chainsaw `standard`, `clean-shutdown`, `replica-rebuild` |
 | `barrier` | `tests/system/kind-spdk.sh SUITES=barrier` | the raid1 membership barrier drill (an NVMe-oF cut under a frozen sync record; a kubelet stop under the out-of-service taint), with `/sys` read-only, as it was checked |
+| `drop` | `tests/system/kind-spdk.sh SUITES=replica-drop` | the replica-drop drill: a 3-replica volume's leg cut for 8 s and for 90 s, and its spdk-tgt killed, under a QD1 writer; at each fault each replica is snapshotted, exported and read on its own, and the leg must come back in sync and in the raid (`tests/system/kind-replica-drop-drill.sh`; artifacts in `drop/art/`) |
 | `sanity` | `tests/sanity/kind-sanity.sh` | csi-sanity, passes `raw-r1 raw-r3 shim-r1 shim-r3` |
 | `pnfs` | `tests/system/kind-nfs-only.sh PNFS=1` | the pNFS suite (AUTH_SYS) |
 
