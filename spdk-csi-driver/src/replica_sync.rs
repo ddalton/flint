@@ -1734,6 +1734,34 @@ pub fn replicas_from_pv(
     Ok(Some(replicas))
 }
 
+/// The record a PV with no readable sync record stands for: every leg in
+/// sync but a restore's seeded-stale legs. `update_sync_record` writes it
+/// on the volume's first transition; [`record_or_initial`] reads it.
+fn initial_from_pv(pv: &PersistentVolume, replicas: &[ReplicaInfo]) -> VolumeSyncRecord {
+    VolumeSyncRecord::initial_seeded(replicas, &seeded_stale_from_pv(pv), &now_rfc3339())
+}
+
+/// The sync record a reader acts on: the PV's annotation, or, when it is
+/// absent or unparseable, the initial record that the volume's first
+/// transition writes ([`update_sync_record`]). A replicated volume that has
+/// never been staged has no annotation yet: CreateVolume's seed is best
+/// effort and usually runs before the provisioner has written the PV.
+/// Ok(None) for a single-replica PV; Err when its replica list is unreadable.
+pub fn record_or_initial(
+    pv: &PersistentVolume,
+) -> Result<Option<VolumeSyncRecord>, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(replicas) = replicas_from_pv(pv)? else {
+        return Ok(None);
+    };
+    let parsed = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(SYNC_STATE_ANNOTATION))
+        .and_then(|s| VolumeSyncRecord::from_annotation(s).ok());
+    Ok(Some(parsed.unwrap_or_else(|| initial_from_pv(pv, &replicas))))
+}
+
 /// Read-modify-write the volume's sync record. Loads the record from the PV
 /// annotation (synthesizing the initial record from volumeAttributes when
 /// absent or unparseable), reconciles membership, applies `mutate`, and
@@ -1772,9 +1800,7 @@ where
             );
         }
         let baseline = parsed.and_then(|p| p.ok());
-        let mut record = baseline.clone().unwrap_or_else(|| {
-            VolumeSyncRecord::initial_seeded(&replicas, &seeded_stale_from_pv(&pv), &now_rfc3339())
-        });
+        let mut record = baseline.clone().unwrap_or_else(|| initial_from_pv(&pv, &replicas));
         record.reconcile_membership(&replicas);
         mutate(&mut record);
 
@@ -2380,6 +2406,48 @@ mod tests {
             [(SEEDED_STALE_ATTRIBUTE.to_string(), " u2, u3,,".to_string())].into_iter().collect();
         pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(attrs);
         assert_eq!(seeded_stale_from_pv(&pv), vec!["u2".to_string(), "u3".to_string()]);
+    }
+
+    #[test]
+    fn a_pv_without_a_record_reads_as_its_initial_record() {
+        let replicas = vec![replica("n1", "u1"), replica("n2", "u2"), replica("n3", "u3")];
+        let mut pv = pv_with("pvc-abc", &["ReadWriteOnce"]);
+        let attrs: std::collections::BTreeMap<String, String> = [
+            (REPLICA_COUNT_ATTRIBUTE.to_string(), "3".to_string()),
+            (REPLICAS_ATTRIBUTE.to_string(), serde_json::to_string(&replicas).unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(attrs.clone());
+
+        // Never staged: no annotation. Every leg is in sync.
+        let record = record_or_initial(&pv).unwrap().expect("a replicated PV has a record");
+        assert!(replicas_not_in_sync(&record, &replicas).is_empty());
+        assert_eq!(record.replicas.len(), 3);
+
+        // A restore's placeholder legs stay stale until their full builds.
+        let mut seeded = attrs.clone();
+        seeded.insert(SEEDED_STALE_ATTRIBUTE.to_string(), "u2,u3".to_string());
+        pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(seeded);
+        let record = record_or_initial(&pv).unwrap().unwrap();
+        assert_eq!(replicas_not_in_sync(&record, &replicas).len(), 2);
+
+        // A written record wins over the synthesis.
+        pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(attrs);
+        let mut written = VolumeSyncRecord::initial(&replicas);
+        written.mark_stale("u1", "test", "2026-12-10T00:00:00Z");
+        pv.metadata.annotations = Some(
+            [(SYNC_STATE_ANNOTATION.to_string(), written.to_annotation())].into_iter().collect(),
+        );
+        let record = record_or_initial(&pv).unwrap().unwrap();
+        assert_eq!(record, written);
+        assert_eq!(replicas_not_in_sync(&record, &replicas).len(), 1);
+
+        // Single-replica: no record applies.
+        let mut single = pv_with("pvc-one", &["ReadWriteOnce"]);
+        single.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes =
+            Some([(REPLICA_COUNT_ATTRIBUTE.to_string(), "1".to_string())].into_iter().collect());
+        assert!(record_or_initial(&single).unwrap().is_none());
     }
 
     #[test]

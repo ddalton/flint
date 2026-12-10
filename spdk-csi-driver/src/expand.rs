@@ -98,8 +98,10 @@ pub async fn expand_replicated(
     // the raid grows on the serving legs only and the lagging leg returns
     // undersized (the leg-size guard then refuses it loudly, and without
     // the F56 catch-up size alignment the volume is left needing manual
-    // repair). One leg with no record to prove anything: same refusal —
-    // absence of evidence.
+    // repair). An env that supplies no record at all: same refusal —
+    // absence of evidence. (A replicated PV whose annotation is not written
+    // yet is not that case: the Kubernetes env reads it as its initial
+    // record, replica_sync::record_or_initial.)
     if replicas.len() > 1 {
         let Some(record) = record.as_ref() else {
             return Err(ExpandRefusal::Unavailable(format!(
