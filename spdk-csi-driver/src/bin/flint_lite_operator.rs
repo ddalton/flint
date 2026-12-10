@@ -54,7 +54,7 @@ struct Args {
     #[arg(
         long,
         env = "FLINT_HUB_IMAGE",
-        default_value = "dilipdalton/flint-pnfs:1.65.0"
+        default_value = "dilipdalton/flint-pnfs:1.66.0"
     )]
     hub_image: String,
 

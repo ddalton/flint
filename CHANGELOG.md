@@ -12,6 +12,66 @@ covered by the stability guarantee.
 
 ## [Unreleased]
 
+## [1.66.0] - 2026-12-10
+
+The CSI driver moves, and every image and chart moves with it. An fsync
+on a flint volume now reaches the drive of every replica (series patch
+0015). Hot rejoin no longer pauses a volume's writes for an add that
+cannot succeed, and no longer fails its quiesce window on a scheduler cut
+or on SPDK's examine. A ReadOnlyMany reader on another node no longer cuts
+the volume's NFS server off from its disk. `osv-scanner.toml` now accepts
+three advisories, all unmaintained-crate notices with no fix; the
+GHSA-qwgh-2vcv-g2f7 entry, which matched nothing, is gone. `spdk-tgt`
+moves to **1.10.0**, the first published image with patch 0015. Published
+at `1.66.0` (and `1.66`, `1`, `latest`), multi-arch (amd64 + arm64):
+`flint-driver`, `flint-pnfs`, `flint-lite-operator` (with its
+`flint-lean-operator` alias), `flint-sync`, `flint-passthrough-mounter`,
+`flint-s3-csi`, `flint-s3-worker`, `flint-s3-worker-lean`,
+`flint-forge-operator`, `flint-forge-syncer` and `flint-forge-git`; and
+`spdk-tgt:1.10.0`, amd64 as before. Charts, all at appVersion `1.66.0`:
+`flint-csi-driver-chart` 1.66.0, `flint-lite` 0.7.14,
+`flint-lite-operator` 0.6.14, `flint-nfs-client` 0.2.14, `flint-forge`
+0.8.12, `flint-lean` 0.14.18, `flint-passthrough` 0.5.18 and
+`flint-s3-csi` 0.5.16. The crates are not republished. Every image is
+built on the Chainguard bases that were current on 2026-12-10.
+
+**The restart gate passed, over two runs on one cluster**
+(`tests/chaos/restart-gate.sh`; the record is
+`tests/chaos/gate-records/flint-csi-driver-chart-1.66.0.txt`). It ran on
+EC2, i4i.2xlarge spot nodes, against a release candidate built from this
+release's source: `flint-driver:1.66.0-rc2` (main with #108; the
+published driver differs from it only by the version pins and the
+refreshed bases) with `spdk-tgt:1.10.0-rc1`, the image published as
+1.10.0. The gate now also runs three drills for faults found live after
+earlier releases had passed it (2.12, 2.13 and 2.14), and, with a fourth
+node, 2.8, which terminates the node of one of a volume's remote replicas.
+An earlier run, on rc1, ended in a spot reclaim, but its 2.14 had shown
+hot rejoin pausing a raid that had no slot for the returning replica,
+every ~7 minutes (fixed in #108; see Fixed). On rc2, every drill passed
+but 2.8, which failed one check: its driver-log scan counted the hot
+rejoin's own cleanup, which deletes its temporary exports on every node
+and logs each miss at ERROR. Every product check of that 2.8 passed. With
+the scan fixed, 2.8 ran again on the same cluster after a fresh install,
+and passed: the lost replica was re-placed and back in sync in 275 s,
+live. The record keeps both runs' result lines, the failed 2.8 included.
+Two known-bad configurations failed the drills as they must: 2.14 on the
+rc1 driver, and 2.12 with all three dead-path bounds turned off.
+
+Validated 2026-12-10, on the build box, on the release tree (main at #110
+plus this release's pins). The advisory gate is clean across 7 lockfiles,
+with the three accepted unmaintained-crate notices; every Chainguard pin
+is current; the lite chart render matches its fixture; and `crdgen`
+reproduces the three CRDs. Every shipped binary builds `--locked` for
+x86_64 and aarch64 musl, and the binaries carry the new pins and a
+marker of each fix above (#99, #101, #106 and #108), along with the
+barrier, kube 4.2.1 and rusqlite 0.43. Only `flint-nfs-server`,
+`flint-nfs-proxy` and `flint-pnfs-mds` link SQLite. The `spdk-csi-driver`
+lib suite passes 2871 with 0 failed (7 ignored), and the s3csi tests run
+as root pass 128. `spdk-tgt` 1.10.0 is not rebuilt: it is the image the
+restart gate ran (image `sha256:bb53497d…`), tagged 1.10.0, and its
+inputs (`Dockerfile.spdk` and the patch series) have not changed since it
+was built. rust-ci and system-chainsaw passed on main at #108.
+
 ### Fixed
 
 - A replica that came back after dropping out of a 2- or 3-replica volume
@@ -12751,7 +12811,8 @@ neither tag represents a supported upgrade source.
 
 No security advisories at this release.
 
-[Unreleased]: https://github.com/ddalton/flint/compare/v1.65.0...HEAD
+[Unreleased]: https://github.com/ddalton/flint/compare/v1.66.0...HEAD
+[1.66.0]: https://github.com/ddalton/flint/compare/v1.65.0...v1.66.0
 [1.65.0]: https://github.com/ddalton/flint/compare/v1.64.0...v1.65.0
 [1.64.0]: https://github.com/ddalton/flint/compare/v1.63.0...v1.64.0
 [1.63.0]: https://github.com/ddalton/flint/compare/v1.62.1...v1.63.0
