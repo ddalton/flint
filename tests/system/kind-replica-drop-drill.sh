@@ -407,14 +407,18 @@ drill_arm() {
       start_writer "$arm" "$A" "$pvc"
       info "writer staged and writing $(( $(date +%s) - t0 ))s after the cut, at seq $(acked "$A" "$arm")"
       dump_state "$arm-staged" "$pv" "$handle" "$A"
-      while read -r i n u; do
-        [ "$i" = "$iC" ] && continue
-        leg_configured "$A" "$handle" "$i" "$u" ||
-          fail "$arm: precondition: leg $i ($n) is not a configured base of A's raid (see $ART/$arm-staged.raid.json)"
-      done <<<"$legs"
-      leg_dropped "$A" "$handle" "$iC" "$uC" ||
-        fail "$arm: precondition: C (leg $iC) is configured in A's raid though it was cut off at the stage"
       slots=$(raid_of "$A" "$handle" | jq -c '[.base_bdevs_list[] | {name, is_configured}]' 2>/dev/null)
+      # No raid on A is a direct serve (a 1-of-N stage without empty
+      # slots): the verdict below names it; there are no slots to check.
+      if [ -n "$slots" ]; then
+        while read -r i n u; do
+          [ "$i" = "$iC" ] && continue
+          leg_configured "$A" "$handle" "$i" "$u" ||
+            fail "$arm: precondition: leg $i ($n) is not a configured base of A's raid (see $ART/$arm-staged.raid.json)"
+        done <<<"$legs"
+        leg_dropped "$A" "$handle" "$iC" "$uC" ||
+          fail "$arm: precondition: C (leg $iC) is configured in A's raid though it was cut off at the stage"
+      fi
       if [ "$(raid_of "$A" "$handle" | jq -r '.num_base_bdevs' 2>/dev/null)" = "$R" ] &&
          [ "$(raid_of "$A" "$handle" | jq -r '[.base_bdevs_list[] | select(.name == null and (.is_configured | not))] | length')" = 1 ]; then
         verdict ok "$arm: A's raid was staged with a slot for every leg, C's empty: $slots"
