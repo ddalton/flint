@@ -1,0 +1,112 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/v0.2.15/.schemas/json/test-chainsaw-v1alpha1.json
+#
+# A restore whose first attempt was cut off after its clone. The provisioner
+# retries CreateVolume under the same name; the retry must take the clone the
+# first attempt made, not fail "File exists" on it for good (the orphan sweep
+# never reaps an unbound PVC's lvols, so nothing else clears the name).
+#
+# Step 02 makes that clone by hand, on every node holding a copy of the
+# snapshot, so whichever copy the restore picks it meets its name taken.
+# Before 2026-12-10 the reader in step 03 never started: the claim stayed
+# Pending on "File exists".
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: snapshot-restore-retry
+spec:
+  steps:
+  - name: 00-source
+    try:
+    - apply:
+        file: 00-setup.yaml
+    - assert:
+        resource:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: rretry-writer
+          status:
+            phase: Succeeded
+  - name: 01-snapshot
+    try:
+    - apply:
+        file: 01-snapshot.yaml
+    - assert:
+        resource:
+          apiVersion: snapshot.storage.k8s.io/v1
+          kind: VolumeSnapshot
+          metadata:
+            name: rretry-snap
+          status:
+            readyToUse: true
+  - name: 02-interrupted-first-attempt
+    try:
+    - apply:
+        file: 02-restore.yaml
+    - script:
+        shell: bash
+        content: |
+          set -euo pipefail
+          NS=${NAMESPACE:-default}
+          replicas() {
+            kubectl get pv "$1" -o json | jq -r '(.metadata.annotations["disk.chert.us/replicas-override"]
+              // .spec.csi.volumeAttributes["disk.chert.us/replicas"]) | fromjson | .[]
+              | "\(.node_name) \(.lvs_name) \(.lvol_uuid)"'
+          }
+          PHASE=$(kubectl -n "$NS" get pvc rretry-restored -o jsonpath='{.status.phase}')
+          [ "$PHASE" = Pending ] || { echo "PRECONDITION: rretry-restored is $PHASE, not Pending"; exit 1; }
+          VOL=pvc-$(kubectl -n "$NS" get pvc rretry-restored -o jsonpath='{.metadata.uid}')
+          VSC=$(kubectl -n "$NS" get volumesnapshot rretry-snap -o jsonpath='{.status.boundVolumeSnapshotContentName}')
+          SNAP=$(kubectl get volumesnapshotcontent "$VSC" -o jsonpath='{.status.snapshotHandle}')
+          SRC_PV=$(kubectl -n "$NS" get pvc rretry-src -o jsonpath='{.spec.volumeName}')
+          LEGS=$(replicas "$SRC_PV")
+          [ "$(echo "$LEGS" | wc -l)" -ge 2 ] || { echo "PRECONDITION: $SRC_PV lists fewer than 2 replicas:"; echo "$LEGS"; exit 1; }
+          CLONE=vol_${VOL}_replica_0
+          UUIDS=""
+          while read -r node lvs _; do
+            pod=$(kubectl -n flint-system get pod -l app=flint-csi-node \
+              --field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}')
+            rpc() {
+              kubectl -n flint-system exec "$pod" -c spdk-tgt -- \
+                python3 /usr/local/scripts/rpc.py -s /var/tmp/spdk.sock "$@" </dev/null
+            }
+            u=$(rpc bdev_lvol_clone "$lvs/$SNAP" "$CLONE" | tr -d '"[:space:]')
+            rpc bdev_get_bdevs -b "$lvs/$CLONE" | jq -e --arg u "$u" '.[0].uuid == $u' >/dev/null || {
+              echo "PRECONDITION: $lvs/$CLONE on $node is not readable as $u"; exit 1; }
+            echo "made $lvs/$CLONE on $node: $u (what an interrupted first attempt leaves)"
+            UUIDS="$UUIDS $u"
+          done <<<"$LEGS"
+          kubectl -n "$NS" create configmap rretry-premade --from-literal=uuids="${UUIDS# }"
+  - name: 03-retry
+    try:
+    - apply:
+        file: 03-reader.yaml
+    - assert:
+        resource:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: rretry-reader
+          status:
+            phase: Succeeded
+    - script:
+        shell: bash
+        content: |
+          set -euo pipefail
+          NS=${NAMESPACE:-default}
+          PV=$(kubectl -n "$NS" get pvc rretry-restored -o jsonpath='{.spec.volumeName}')
+          LEG0=$(kubectl get pv "$PV" -o json | jq -r '(.metadata.annotations["disk.chert.us/replicas-override"]
+            // .spec.csi.volumeAttributes["disk.chert.us/replicas"]) | fromjson | .[0].lvol_uuid')
+          PREMADE=$(kubectl -n "$NS" get configmap rretry-premade -o jsonpath='{.data.uuids}')
+          case " $PREMADE " in
+            *" $LEG0 "*) echo "OK: leg 0 of $PV is the clone made beforehand ($LEG0); the data read back intact" ;;
+            *) echo "ERROR: leg 0 of $PV is $LEG0, none of the clones made beforehand ($PREMADE)"; exit 1 ;;
+          esac
+    catch:
+    - podLogs:
+        name: rretry-reader
+    - podLogs:
+        namespace: flint-system
+        selector: app=flint-csi-controller
+        container: flint-csi-controller
+        tail: 150

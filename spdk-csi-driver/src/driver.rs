@@ -953,6 +953,40 @@ impl SpdkCsiDriver {
         }
     }
 
+    /// The lvol named `lvol_name` on any lvstore of `node_name`, or `None`
+    /// when no lvstore there holds one. A restore or clone that finds its
+    /// clone name taken reads back what an earlier attempt of the same create
+    /// made. Only "no such device" counts as absent: any other failure is
+    /// returned, never read as "not there".
+    pub async fn find_lvol_by_name(
+        &self,
+        node_name: &str,
+        lvol_name: &str,
+    ) -> Result<Option<FoundLvol>, MinimalStateError> {
+        let rpc_failed = |e: Box<dyn std::error::Error + Send + Sync>| MinimalStateError::SpdkRpcError {
+            message: format!("looking up {lvol_name} on {node_name}: {e}"),
+        };
+        let stores = self
+            .call_node_agent(node_name, "/api/spdk/rpc", &json!({ "method": "bdev_lvol_get_lvstores" }))
+            .await
+            .map_err(rpc_failed)?;
+        for lvs in stores["result"].as_array().into_iter().flatten() {
+            let Some(lvs_name) = lvs["name"].as_str() else { continue };
+            let alias = format!("{lvs_name}/{lvol_name}");
+            let payload = json!({ "method": "bdev_get_bdevs", "params": { "name": alias } });
+            match self.call_node_agent(node_name, "/api/spdk/rpc", &payload).await {
+                Ok(r) => {
+                    if let Some(found) = found_lvol(&r["result"], lvs_name, lvol_name) {
+                        return Ok(Some(found));
+                    }
+                }
+                Err(e) if crate::guarded_destroy::probe_error_is_missing(&e.to_string()) => {}
+                Err(e) => return Err(rpc_failed(e)),
+            }
+        }
+        Ok(None)
+    }
+
     /// Delete logical volume (CONTROLLER calls Node Agent via HTTP)
     pub async fn delete_lvol(&self, node_name: &str, lvol_uuid: &str) -> Result<(), MinimalStateError> {
         debug!(node_name, lvol_uuid, "[CONTROLLER] Requesting lvol deletion");
@@ -4881,6 +4915,26 @@ fn bdev_with_alias<'a>(bdevs: &'a Value, alias: &str) -> Option<&'a Value> {
 /// The uuid of `bdev` -- a `bdev_get_bdevs` entry for an lvol a create found
 /// already there -- when it holds at least `size_bytes` (SPDK rounds a create
 /// up to MiB and clusters, never down). Smaller is not this request's lvol.
+/// An lvol [`SpdkCsiDriver::find_lvol_by_name`] found: its uuid, lvstore and
+/// size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundLvol {
+    pub uuid: String,
+    pub lvs_name: String,
+    pub size_bytes: u64,
+}
+
+/// The `bdev_get_bdevs` entry aliased `<lvs_name>/<lvol_name>`, read as a
+/// [`FoundLvol`]; `None` when there is none or its uuid or size is unreadable.
+fn found_lvol(bdevs: &Value, lvs_name: &str, lvol_name: &str) -> Option<FoundLvol> {
+    let bdev = bdev_with_alias(bdevs, &format!("{lvs_name}/{lvol_name}"))?;
+    Some(FoundLvol {
+        uuid: bdev["uuid"].as_str()?.to_string(),
+        lvs_name: lvs_name.to_string(),
+        size_bytes: bdev["num_blocks"].as_u64()?.checked_mul(bdev["block_size"].as_u64()?)?,
+    })
+}
+
 fn existing_lvol_fits(size_bytes: u64) -> impl Fn(&Value) -> Option<String> {
     move |bdev| {
         let bytes = bdev["num_blocks"].as_u64()?.checked_mul(bdev["block_size"].as_u64()?)?;
@@ -4948,6 +5002,28 @@ mod create_adoption_tests {
         assert_eq!(bdev_with_alias(&answer, "lvs_n/vol_pvc-1").unwrap()["uuid"], "mine");
         assert!(bdev_with_alias(&answer, "lvs_n/vol_pvc-2").is_none());
         assert!(bdev_with_alias(&json!({"code": -19}), "lvs_n/vol_pvc-1").is_none());
+    }
+
+    // A restore's retry reads back the clone an earlier attempt made: by its
+    // alias on that lvstore, never another lvol in the answer.
+    #[test]
+    fn a_found_lvol_is_the_entry_with_its_alias() {
+        let answer = json!([
+            {"uuid": "other", "aliases": ["lvs_n/vol_pvc-0_replica_0"], "num_blocks": 8, "block_size": 512},
+            {"uuid": "mine", "aliases": ["lvs_n/vol_pvc-1_replica_0"], "num_blocks": 16, "block_size": 512},
+        ]);
+        assert_eq!(
+            found_lvol(&answer, "lvs_n", "vol_pvc-1_replica_0"),
+            Some(FoundLvol { uuid: "mine".into(), lvs_name: "lvs_n".into(), size_bytes: 16 * 512 })
+        );
+        // the same name on another lvstore is not this one
+        assert_eq!(found_lvol(&answer, "lvs_m", "vol_pvc-1_replica_0"), None);
+        assert_eq!(found_lvol(&answer, "lvs_n", "vol_pvc-2_replica_0"), None);
+        // unreadable uuid or size: not found
+        let bad = json!([{"aliases": ["lvs_n/x"], "num_blocks": 8, "block_size": 512}]);
+        assert_eq!(found_lvol(&bad, "lvs_n", "x"), None);
+        let bad = json!([{"uuid": "u", "aliases": ["lvs_n/x"], "block_size": 512}]);
+        assert_eq!(found_lvol(&bad, "lvs_n", "x"), None);
     }
 }
 
