@@ -124,11 +124,58 @@ impl Verdict {
 /// restart. Everything else is transport/unknown → Defer.
 pub fn probe_error_is_missing(msg: &str) -> bool {
     msg.contains("No such device")
-        || msg.contains("Code=-19")
+        || rpc_code_is(msg, -19)
         || msg.contains("No such file or directory")
         || msg.contains("does not exist")
         || msg.contains("not found")
-        || msg.contains("Code=-2")
+        || rpc_code_is(msg, -2)
+}
+
+/// Whether an SPDK RPC error (`Code=<n> Msg=...`, spdk_native.rs) carries
+/// exactly `code`. A bare `contains("Code=-2")` also matched -22 (EINVAL)
+/// and -28 (ENOSPC), and so read them as "missing".
+fn rpc_code_is(msg: &str, code: i32) -> bool {
+    let needle = format!("Code={code}");
+    msg.match_indices(needle.as_str())
+        .any(|(i, _)| !msg[i + needle.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// SPDK methods that only read state, or only take an object down. For
+/// these, a "missing" answer is the object's absence, and every caller
+/// reads it as its own outcome: a lookup's "absent", a teardown's
+/// idempotent no-op (hot rejoin's cleanup deletes its exports on EVERY
+/// in-sync node and ignores the answer). Construction methods are not
+/// here: a missing base under bdev_raid_create is a real failure.
+const ABSENCE_ANSWERS_METHODS: &[&str] = &[
+    // lookups
+    "bdev_get_bdevs",
+    "bdev_lvol_get_lvols",
+    "bdev_lvol_get_lvstores",
+    "bdev_nvme_get_controllers",
+    "bdev_raid_get_bdevs",
+    "nvmf_get_subsystems",
+    "nvmf_subsystem_get_controllers",
+    "nvmf_subsystem_get_listeners",
+    "nvmf_subsystem_get_qpairs",
+    "ublk_get_disks",
+    // teardowns
+    "bdev_lvol_delete",
+    "bdev_nvme_detach_controller",
+    "bdev_raid_delete",
+    "bdev_raid_remove_base_bdev",
+    "nvmf_delete_subsystem",
+    "nvmf_subsystem_remove_host",
+    "nvmf_subsystem_remove_listener",
+    "nvmf_subsystem_remove_ns",
+    "ublk_stop_disk",
+];
+
+/// Whether a failed proxied RPC only found its object absent, which the
+/// node agent logs at DEBUG instead of ERROR: the caller gets the same
+/// answer either way and decides what it means. Every other failure of
+/// these methods, and every failure of any other method, stays an ERROR.
+pub fn rpc_failure_is_absence(method: &str, msg: &str) -> bool {
+    ABSENCE_ANSWERS_METHODS.contains(&method) && probe_error_is_missing(msg)
 }
 
 /// Operation-scoped object shapes exempt from the volume-class boundary
@@ -958,6 +1005,53 @@ mod tests {
 
     const OWN: &str = "nqn.2024-11.com.flint:node:self-node";
     const OTHER: &str = "nqn.2024-11.com.flint:node:other-node";
+
+    // ---- error classing: an RPC code matches whole, absence is per method ----
+
+    #[test]
+    fn missing_matches_whole_codes_only() {
+        assert!(probe_error_is_missing("SPDK RPC error: Code=-19 Msg=No such device"));
+        assert!(probe_error_is_missing("SPDK RPC error: Code=-2 Msg=No such file or directory"));
+        assert!(probe_error_is_missing("Code=-2"));
+        // -22 and -28 start with "Code=-2": they are not "missing".
+        assert!(!probe_error_is_missing("SPDK RPC error: Code=-22 Msg=Invalid argument"));
+        assert!(!probe_error_is_missing("SPDK RPC error: Code=-28 Msg=No space left on device"));
+        assert!(!probe_error_is_missing("SPDK RPC error: Code=-190 Msg=x"));
+    }
+
+    #[test]
+    fn absence_is_quiet_only_for_lookups_and_teardowns() {
+        // Answers as the node agent logged them (gate166b, 2026-12-09).
+        let hr_delete = "SPDK RPC call 'nvmf_delete_subsystem' failed: SPDK RPC error: \
+            Code=-32602 Msg=Subsystem with NQN \
+            'nqn.2024-11.com.flint:hotrejoin:pvc-f97c56cd-b8c8-4ca8-afc3-47b48194f93f' not found";
+        let lookup = "SPDK RPC call 'nvmf_get_subsystems' failed: SPDK RPC error: \
+            Code=-32602 Msg=Subsystem with NQN \
+            'nqn.2024-11.com.flint:volume:pvc-aa87d188-15b8-4a9e-86dc-a0a7c88871f0_1' not found";
+        let enodev = "SPDK RPC call 'bdev_nvme_detach_controller' failed: SPDK RPC error: \
+            Code=-19 Msg=No such device";
+        assert!(rpc_failure_is_absence("nvmf_delete_subsystem", hr_delete));
+        assert!(rpc_failure_is_absence("nvmf_get_subsystems", lookup));
+        assert!(rpc_failure_is_absence("bdev_nvme_detach_controller", enodev));
+        assert!(rpc_failure_is_absence("bdev_get_bdevs", enodev));
+        assert!(rpc_failure_is_absence("bdev_lvol_delete", "SPDK RPC error: Code=-19 Msg=No such device"));
+        // Construction with a missing base is a real failure.
+        assert!(!rpc_failure_is_absence("bdev_raid_create", enodev));
+        assert!(!rpc_failure_is_absence("bdev_nvme_attach_controller", enodev));
+        // A teardown or lookup that failed for any other reason stays loud.
+        assert!(!rpc_failure_is_absence(
+            "nvmf_delete_subsystem",
+            "SPDK RPC error: Code=-16 Msg=Device or resource busy"
+        ));
+        assert!(!rpc_failure_is_absence(
+            "bdev_get_bdevs",
+            "SPDK RPC error: Code=-22 Msg=Invalid argument"
+        ));
+        assert!(!rpc_failure_is_absence(
+            "bdev_nvme_detach_controller",
+            "Failed to connect to SPDK socket: Connection refused"
+        ));
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

@@ -1531,7 +1531,16 @@ impl NodeAgent {
                 Ok(warp::reply::with_status(warp::reply::json(&response), StatusCode::OK))
             }
             Err(e) => {
-                error!(method, error = %e, "[HTTP_API] SPDK RPC failed");
+                // A lookup or teardown that only found its object absent is
+                // the caller's answer, not this agent's failure: hot rejoin's
+                // cleanup alone deletes its exports on every in-sync node, so
+                // at ERROR these were most of a drill's error lines (67 of
+                // 79 in gate166b's final evidence) and hid the real ones.
+                if crate::guarded_destroy::rpc_failure_is_absence(method, &e.to_string()) {
+                    debug!(method, error = %e, "[HTTP_API] SPDK RPC: object absent");
+                } else {
+                    error!(method, error = %e, "[HTTP_API] SPDK RPC failed");
+                }
                 let error_response = json!({
                     "success": false,
                     "error": e.to_string()
