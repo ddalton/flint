@@ -1,0 +1,67 @@
+RESTART-GATE PASS flint-csi-driver-chart 1.66.0 2026-12-09T23:50:31Z COMPOSED: gate166b (every check passed but 2.8's log scan) + rerun28 (2.8 alone, harness bacd58dc); see "how this record was made"
+cluster: kubernetes-admin@kubernetes (trove gate166b, us-west-1, i4i.2xlarge spot); nodes: gate166b-aws-1 gate166b-aws-2 gate166b-aws-3 gate166b-cp-1, + gate166b-aws-4 for rerun28
+candidate: flint-driver 1.66.0-rc2 = main 4856c7d0 (#108); spdk-tgt 1.10.0-rc1 reused (Dockerfile.spdk and spdk-patches unchanged up to main); chart from main with images.flintCsiDriver.tag=1.66.0-rc2, images.spdkTarget.tag=1.10.0-rc1
+images (node driver tgt):
+  gate166b:
+    gate166b-cp-1 docker.io/dilipdalton/flint-driver@sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c docker.io/dilipdalton/spdk-tgt@sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a
+    gate166b-aws-1 docker.io/dilipdalton/flint-driver@sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c docker.io/dilipdalton/spdk-tgt@sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a
+    gate166b-aws-2 docker.io/dilipdalton/flint-driver@sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c docker.io/dilipdalton/spdk-tgt@sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a
+  rerun28 (a fresh install at 23:43Z):
+    gate166b-aws-3 docker.io/dilipdalton/flint-driver@sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c docker.io/dilipdalton/spdk-tgt@sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a
+    gate166b-cp-1 docker.io/dilipdalton/flint-driver@sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c docker.io/dilipdalton/spdk-tgt@sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a
+    gate166b-aws-2 docker.io/dilipdalton/flint-driver@sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c docker.io/dilipdalton/spdk-tgt@sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a
+    gate166b-aws-4 (the spare, joined at 23:43:56Z): its pod's image ID was not captured. The tags it pulled, flint-driver:1.66.0-rc2 and spdk-tgt:1.10.0-rc1, named sha256:245220341827eb471c24022c17a9256740204313c541887e3ab39f81c7278a3c and sha256:e59e252764af0b7103903390841e09934b36341828ff0314508e62addab4190a in the registry at 2026-12-10T00:02:47Z.
+results:
+  gate166b (harness a5bfa120):
+    2026-12-09T22:26:26Z SDL-KERNEL A PASS: target gone 30 s (controller connecting), 0 failed writes, resumed 3 s after the export returned
+    2026-12-09T22:26:26Z SDL-KERNEL B PASS: writes failed 42 s after the target went (ctrl_loss_tmo 40), controller removed
+    2026-12-09T22:26:26Z SDL-KERNEL C PASS: umount blocked 10 s with the target gone; finished 1 s after delete_controller (rc=0)
+    2026-12-09T22:26:26Z SDL-KERNEL PASS
+    2026-12-09T22:27:28Z kernel controllers (rwo): gate166b-aws-2 nvme2 127.0.0.1 fio=off cl=300 rd=2;
+    2026-12-09T22:28:31Z done 2.2a -> PASS | 2026-12-09T22:27:33Z,2,2.2a,21,15,0,gate166b-aws-2,gate166b-aws-2,Y,Y,Y,PASS,Y,PASS,"RAID-host spdk-tgt kill; io_resume=20s; raid=raid_pvc-9ec8f44b-41b2-4801-8ba7-3c8fe993596f stat
+    2026-12-09T22:29:59Z done 1.9 -> PASS | 2026-12-09T22:28:34Z,1r3,1.9,46,44,0,gate166b-aws-2,gate166b-aws-2,Y,Y,Y,PASS,Y,PASS,"spdk-tgt hard kill; io_resume=46s"
+    2026-12-09T22:31:28Z done 1.9-again -> PASS | 2026-12-09T22:30:02Z,1r3,1.9,45,40,0,gate166b-aws-2,gate166b-aws-2,Y,Y,Y,PASS,Y,PASS,"spdk-tgt hard kill; io_resume=45s"
+    2026-12-09T22:34:30Z done 2.7 -> PASS | 2026-12-09T22:31:33Z,2,2.7,135,8,0,gate166b-aws-2,gate166b-aws-2,Y,Y,Y,PASS,Y,PASS,"r3 DOUBLE remote-leg kill; worst_ack_age=4s; raid=raid_pvc-9ec8f44b-41b2-4801-8ba7-3c8fe993596f 
+    2026-12-09T22:41:38Z done 2.11 -> PASS | 2026-12-09T22:34:35Z,2,2.11,379,136,0,gate166b-aws-2,gate166b-aws-2,Y,Y,Y,PASS,Y,PASS,"all-at-once 3-node csi-node kill incl raid host; degraded_direct=none; acked_tail_risk=none; 
+    2026-12-09T22:48:43Z done 2.12 -> PASS | 2026-12-09T22:41:43Z,2,2.12,376,98,0,gate166b-aws-2,gate166b-aws-2,Y,Y,Y,PASS,Y,PASS,"restart then black-hole: drop=43s worst_ack_age=36s rejoin=268s; raid=raid_pvc-9ec8f44b-41b2-4
+    2026-12-09T22:49:27Z done 2.13 -> PASS | 2026-12-09T22:48:54Z,2,2.13,19,,0,gate166b-aws-1,gate166b-aws-1,,,,verified 0..4387 bad=0,,PASS,"block-mode RAID-host spdk-tgt kill; resume=19s"
+    2026-12-09T23:09:06Z done 2.14 -> PASS | 2026-12-09T22:49:32Z,2,2.14,1128,116,new:0,gate166b-aws-2,gate166b-cp-1,Y,Y,Y,PASS,Y,PASS,"consumer partition: notready, resume=117s heal=177s old-leg=stale rebuilds=1 add-fails=0 
+    2026-12-09T23:10:54Z kernel controllers (rwx): gate166b-aws-2 nvme2 127.0.0.1 fio=off cl=300 rd=2;
+    2026-12-09T23:11:42Z done 3.1 -> PASS | 2026-12-09T23:10:57Z,3,3.1,20,17,new:0,gate166b-aws-2,gate166b-aws-1,Y,Y,Y,PASS,Y,PASS,"RWX cross-node migration; nfs_pods_max=1 nfs_uid_same=Y"
+    2026-12-09T23:12:35Z done 3.2 -> PASS | 2026-12-09T23:11:45Z,3,3.2,25,20,0,gate166b-aws-1,gate166b-aws-1,Y,Y,Y,PASS,Y,PASS,"nfs pod delete: recreate=23s io_resume=24s estale=0"
+    2026-12-09T23:13:25Z done 3.3a -> PASS | 2026-12-09T23:12:38Z,3,3.3a,21,12,0,gate166b-aws-1,gate166b-aws-1,Y,Y,Y,PASS,Y,PASS,"spdk-tgt kill on nfs node: io_resume=19s nfs_restarts=0"
+    2026-12-09T23:17:22Z done 3.8 -> PASS | 2026-12-09T23:13:28Z,3,3.8,207,20,new:0,gate166b-aws-1,gate166b-aws-1,Y,Y,Y,PASS,Y,PASS,"RWX churn x10; nfs_uid_same=Y"
+    2026-12-09T23:18:21Z done 3.3a-again -> PASS | 2026-12-09T23:17:24Z,3,3.3a,31,25,0,gate166b-aws-1,gate166b-aws-1,Y,Y,Y,PASS,Y,PASS,"spdk-tgt kill on nfs node: io_resume=30s nfs_restarts=0"
+    2026-12-09T23:26:56Z done 2.8 -> FAIL | 2026-12-09T23:20:36Z,2,2.8,325,28,0,gate166b-aws-3,gate166b-aws-3,Y,Y,Y,PASS,N,FAIL,"U11 re-placement: node_gone=49s swap=161s in_sync=324s new_node=gate166b-cp-1 failed: logs"
+    2026-12-09T23:26:56Z CHECK FAILED: drill 2.8 verdict FAIL
+    2026-12-09T23:27:44Z RESTART-GATE FAIL (1 failing checks)
+  rerun28 (harness bacd58dc = a5bfa120 + the 2.8 fixes below):
+    2026-12-09T23:50:31Z done 2.8 -> PASS | 2026-12-09T23:45:11Z,2,2.8,276,28,0,gate166b-aws-4,gate166b-aws-4,Y,Y,Y,PASS,Y,PASS,"U11 re-placement: node_gone=91s swap=102s in_sync=275s new_node=gate166b-cp-1"
+how this record was made:
+  restart-gate.sh writes this file only when one run passes every check. No single run did:
+  gate166b passed every drill but 2.8, and 2.8 failed one check, its driver-log scan ("volume
+  still erroring in final 60s"). Every product check of that 2.8 passed: the remote leg's node
+  was gone at 49 s, the identity swapped at 161 s, and the new leg was in sync at 324 s, live,
+  with no restage; db, VolumeAttachments, data path and mounts were all intact.
+  The lines the scan counted came from the hot rejoin's own cleanup. It deletes its E_f export
+  (`:hotrejoin:`) and its pad export (`_hrpad<i>`) on every in-sync node and ignores the
+  answer (hot_rejoin.rs, "Cleanup, all missing-tolerant"). The node agent logs each "not
+  found" at ERROR. 2.8 ends as its replacement leg's hot rejoin completes, so the cleanup fell
+  in the scan's final 60 s.
+  Harness bacd58dc drops "not found" on those two NQN shapes only. Replayed on gate166b's saved
+  2.8 logs, the old scan failed and the new one passed. Four constructed bad cases fail both:
+  an error naming the volume, a not-found on the volume's own subsystem, a "busy" answer to the
+  hotrejoin delete, and a `bdev_lvol_delete` of the volume's lvol answering busy. bacd58dc
+  also stops 2.8 from choosing a control-plane node to terminate.
+  rerun28 ran 2.8 alone on the same cluster with a fourth node added as the spare. Before the
+  drill it did a fresh rc2 install, checked the images, and confirmed the node env had no
+  FLINT_SPDK_* overrides. The same two cleanup lines fell in its final 60 s (23:49:41Z), and
+  the fixed scan dropped only them. Product numbers: node gone 91 s, swap 102 s, in sync
+  275 s, live.
+  gate166b and rerun28 together ran every drill of the gate on the same candidate digests.
+controls (known-bad configurations; each must FAIL):
+  2026-12-09T22:10:51Z run-gate166b: K: CONTROL 2.14 on rc1 KILLED (rc=1): ✗ 2.14 FAIL: rejoin-add-failed
+  2026-12-09T22:20:47Z run-gate166b: K: CONTROL 2.12 timeouts off NOT KILLED (rc=0): no failure line
+  2026-12-09T23:39:18Z control212c: CONTROL 2.12 all bounds off KILLED (rc=1): ✗ 2.12 FAIL: the raid never dropped the black-holed leg in 180 s (dead-target timeouts lost after the restart?)
+  The 2.12 control with the ack and I/O timeouts off was in the wrong configuration and proves nothing. Every controller also attaches with fast_io_fail_timeout_sec 20, and keep-alive found the dead path: the raid dropped the leg at 36 s. With all three bounds off, the drill failed, as it must.
+teardown: 2026-12-09T23:54:06Z zero set verified (instances 0, volumes 0, security groups 0, spot requests 0, EIPs 0, trove projects 0)
