@@ -21,6 +21,18 @@
 # long   C's NVMe-oF port is cut for LONG_SECS (90).
 # kill   C's spdk_tgt is killed (SIGKILL) and comes back by itself. The kill
 #        is checked: a new spdk-tgt container must replace the old one.
+# stage  C's NVMe-oF port is cut BEFORE the writer's pod stages the volume,
+#        and lifted STAGE_CUT_SECS (30) after the writer is writing: A's raid
+#        is assembled without C. With an spdk-tgt that takes an empty raid1
+#        slot (series patch 0016) the raid has one for C, and C rejoins it
+#        live; without one, C waits for the next stage, so it is not back in
+#        REJOIN_SECS and the arm fails (the control: driver.raidEmptySlots
+#        disabled, or SPDK_BASE without 0016).
+# stage2 the stage arm on a TWO-replica volume: one leg reachable at stage,
+#        which with 0016 is a raid [A, ""], and without it a direct serve
+#        (no raid on A: the arm fails).
+# stage and stage2 need an spdk-tgt with 0016, so they are not in the
+# default ARMS until the chart pins one.
 #
 # Checks, every arm:
 #  - when A's raid drops C (watched through the fault and SETTLE_SECS after
@@ -30,6 +42,7 @@
 #    one missed it (raid1 drops a base at its first failed write);
 #  - after the fault, C comes back: in_sync in the PV's sync record and
 #    configured in A's raid, within REJOIN_SECS (900);
+#  - stage, stage2: A's raid comes up with a slot for every leg, C's empty;
 #  - then, writer stopped: EVERY leg, read on its own, holds seq 0..last
 #    (no hole, nothing foreign).
 # CONTROL, built in: the long arm must drop C, and C at the drop must lack
@@ -45,8 +58,9 @@
 # 600 for the SPDK legs; by hand:
 #   echo 600 | sudo tee /sys/module/nvme_core/parameters/io_timeout
 #
-# Env: CLUSTER (required: the kind cluster)  ARMS ("short long kill")
-#      SHORT_SECS (8)  LONG_SECS (90)  REJOIN_SECS (900)
+# Env: CLUSTER (required: the kind cluster)  ARMS ("short long kill"; also
+#      stage, stage2)
+#      SHORT_SECS (8)  LONG_SECS (90)  STAGE_CUT_SECS (30)  REJOIN_SECS (900)
 #      WRITE_IOPS (2000: the writer's cap, so it is still writing through
 #      catch-up and rejoin)  POST_SECS (20: writes after C is back, before
 #      the writer stops)  SETTLE_SECS (60: how long after the fault a
@@ -58,6 +72,7 @@ CLUSTER="${CLUSTER:?set CLUSTER to the kind cluster}"
 ARMS="${ARMS:-short long kill}"
 SHORT_SECS="${SHORT_SECS:-8}"
 LONG_SECS="${LONG_SECS:-90}"
+STAGE_CUT_SECS="${STAGE_CUT_SECS:-30}"
 REJOIN_SECS="${REJOIN_SECS:-900}"
 WRITE_IOPS="${WRITE_IOPS:-2000}"
 POST_SECS="${POST_SECS:-20}"
@@ -67,6 +82,7 @@ IMG="${DRILL_IMAGE:-python:3.12-alpine}"
 ART="${ART:-$(mktemp -d /tmp/flint-drop-drill.XXXXXX)}"
 NS=flint-drop-drill
 SC=flint-drop-r3
+SC2=flint-drop-r2
 REC=disk.chert.us/replica-sync-state
 LOGDIR=/var/flint-drill   # hostPath on each kind node
 SCAN_PORT=4431
@@ -126,9 +142,9 @@ leg_state() { record_of "$1" | jq -r --arg u "$2" '.replicas[]? | select(.lvol_u
 # new head lvol, named in the record as active_lvol_uuid; the leg's identity
 # (lvol_uuid) stays the original's.
 active_lvol() { record_of "$1" | jq -r --arg u "$2" '.replicas[]? | select(.lvol_uuid == $u) | .active_lvol_uuid // .lvol_uuid'; }
-leg_back() { # <pv> <uuid> <A> <handle> <index>
+leg_back() { # <pv> <uuid> <A> <handle> <index> <replicas>
   [ "$(leg_state "$1" "$2")" = in_sync ] && leg_configured "$3" "$4" "$5" "$2" &&
-    [ "$(raid_of "$3" "$4" | jq -r '.num_base_bdevs_operational')" = 3 ]
+    [ "$(raid_of "$3" "$4" | jq -r '.num_base_bdevs_operational')" = "$6" ]
 }
 events_of() {
   kubectl -n default get events --field-selector "involvedObject.kind=PersistentVolume,involvedObject.name=$1" \
@@ -234,6 +250,18 @@ parameters:
   thinProvision: "true"
   nfsEmptyDir: "false"
 ---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: $SC2
+provisioner: disk.csi.chert.us
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numReplicas: "2"
+  thinProvision: "true"
+  nfsEmptyDir: "false"
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -280,7 +308,7 @@ data:
 EOF
 }
 
-make_pvc() {
+make_pvc() { # <name> <storage class>
   kubectl apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -288,7 +316,7 @@ metadata:
   name: $1
   namespace: $NS
 spec:
-  storageClassName: $SC
+  storageClassName: $2
   accessModes: [ReadWriteOnce]
   volumeMode: Block
   resources:
@@ -355,12 +383,13 @@ agent_logs() { # <tag> <nodes...>
 }
 
 drill_arm() {
-  local arm=$1 pvc=drop-$1
-  step "$arm: a three-replica block volume, ${SIZE_GI} GiB, the writer capped at $WRITE_IOPS IOPS"
-  make_pvc "$pvc"
+  local arm=$1 pvc=drop-$1 R=3 sc=$SC
+  [ "$arm" = stage2 ] && R=2 sc=$SC2
+  step "$arm: a $R-replica block volume, ${SIZE_GI} GiB, the writer capped at $WRITE_IOPS IOPS"
+  make_pvc "$pvc" "$sc"
   local pv handle legs workers A="" iA uA C="" iC uC i n u
   pv=$(pv_of "$pvc"); handle=$(handle_of "$pv"); legs=$(legs_of "$pv")
-  [ "$(wc -l <<<"$legs")" = 3 ] || fail "$arm: $pv does not have three legs: $legs"
+  [ "$(wc -l <<<"$legs")" = "$R" ] || fail "$arm: $pv does not have $R legs: $legs"
   workers=$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[*].metadata.name}')
   while read -r i n u; do
     if [ -z "$A" ] && tr ' ' '\n' <<<"$workers" | grep -qx "$n"; then A=$n iA=$i uA=$u
@@ -368,17 +397,48 @@ drill_arm() {
   done <<<"$legs"
   [ -n "$A" ] && [ -n "$C" ] || fail "$arm: no worker leg for the writer, or no second leg: $legs"
   info "pv $pv: legs $(tr '\n' ';' <<<"$legs") writer on A=$A (leg $iA), fault on C=$C (leg $iC)"
-  start_writer "$arm" "$A" "$pvc"
+  local t0 dropped=no at_drop="" seq_drop="" old new back=no slots
+  case "$arm" in
+    stage|stage2)
+      # C is unreachable when A stages the volume (the writer's pod).
+      step "$arm: cut C's NVMe-oF, then stage the volume on A"
+      t0=$(date +%s)
+      cut_leg "$C"
+      start_writer "$arm" "$A" "$pvc"
+      info "writer staged and writing $(( $(date +%s) - t0 ))s after the cut, at seq $(acked "$A" "$arm")"
+      dump_state "$arm-staged" "$pv" "$handle" "$A"
+      while read -r i n u; do
+        [ "$i" = "$iC" ] && continue
+        leg_configured "$A" "$handle" "$i" "$u" ||
+          fail "$arm: precondition: leg $i ($n) is not a configured base of A's raid (see $ART/$arm-staged.raid.json)"
+      done <<<"$legs"
+      leg_dropped "$A" "$handle" "$iC" "$uC" ||
+        fail "$arm: precondition: C (leg $iC) is configured in A's raid though it was cut off at the stage"
+      slots=$(raid_of "$A" "$handle" | jq -c '[.base_bdevs_list[] | {name, is_configured}]' 2>/dev/null)
+      if [ "$(raid_of "$A" "$handle" | jq -r '.num_base_bdevs' 2>/dev/null)" = "$R" ] &&
+         [ "$(raid_of "$A" "$handle" | jq -r '[.base_bdevs_list[] | select(.name == null and (.is_configured | not))] | length')" = 1 ]; then
+        verdict ok "$arm: A's raid was staged with a slot for every leg, C's empty: $slots"
+      else
+        verdict bad "$arm: A's raid was staged without an empty slot for C (${slots:-no raid on A: served direct}): C can rejoin only at the next stage"
+      fi
+      info "$arm: writing ${STAGE_CUT_SECS}s more with C cut off"
+      sleep "$STAGE_CUT_SECS"
+      uncut_leg "$C"
+      info "cut lifted $(( $(date +%s) - t0 ))s after it began; writer at seq $(acked "$A" "$arm")"
+      ;;
+    *)
+      start_writer "$arm" "$A" "$pvc"
 
-  # Precondition: every leg is a configured base of A's raid, under the name
-  # leg_configured looks for. Otherwise "dropped" could not be read.
-  while read -r i n u; do
-    leg_configured "$A" "$handle" "$i" "$u" || { dump_state "$arm-pre" "$pv" "$handle" "$A"
-      fail "$arm: precondition: leg $i ($n) is not a configured base of A's raid (see $ART/$arm-pre.raid.json)"; }
-  done <<<"$legs"
-  info "all three legs configured in A's raid; writer at seq $(acked "$A" "$arm")"
+      # Precondition: every leg is a configured base of A's raid, under the name
+      # leg_configured looks for. Otherwise "dropped" could not be read.
+      while read -r i n u; do
+        leg_configured "$A" "$handle" "$i" "$u" || { dump_state "$arm-pre" "$pv" "$handle" "$A"
+          fail "$arm: precondition: leg $i ($n) is not a configured base of A's raid (see $ART/$arm-pre.raid.json)"; }
+      done <<<"$legs"
+      info "all $R legs configured in A's raid; writer at seq $(acked "$A" "$arm")"
+      ;;
+  esac
 
-  local t0 dropped=no at_drop="" seq_drop="" old new back=no
   # watch_drop <secs> <what>: poll A's raid every second for <secs>; at the
   # first sign C left it, note the writer's seq and read C at once (before a
   # rebuild can touch it).
@@ -394,8 +454,9 @@ drill_arm() {
       sleep 1
     done
   }
-  t0=$(date +%s)
+  case "$arm" in stage|stage2) ;; *) t0=$(date +%s) ;; esac
   case "$arm" in
+    stage|stage2) ;;  # cut and lifted above, before the stage and after it
     short|long)
       local secs=$SHORT_SECS; [ "$arm" = long ] && secs=$LONG_SECS
       step "$arm: cut C's NVMe-oF for ${secs}s"
@@ -421,9 +482,12 @@ drill_arm() {
   # A's raid notices a lost leg only when a write to it fails, which can be
   # well after the fault (the kill: A's controller resets and the write
   # times out). Until SETTLE_SECS have passed, "C never left" is not known,
-  # and "C is back" would be read before the loss was even seen.
-  watch_drop "$SETTLE_SECS" "after the fault"
-  [ $dropped = yes ] || info "C's leg did not leave A's raid within ${SETTLE_SECS}s of the fault"
+  # and "C is back" would be read before the loss was even seen. (stage:
+  # C was never in A's raid, so there is no drop to watch for.)
+  case "$arm" in stage|stage2) ;; *)
+    watch_drop "$SETTLE_SECS" "after the fault"
+    [ $dropped = yes ] || info "C's leg did not leave A's raid within ${SETTLE_SECS}s of the fault" ;;
+  esac
   dump_state "$arm-fault" "$pv" "$handle" "$A"
 
   if [ $dropped = yes ]; then
@@ -441,11 +505,11 @@ drill_arm() {
       verdict bad "$arm: C at the drop holds a write past one it missed: $at_drop"
     fi
   else
-    info "C's leg never left A's raid"
+    case "$arm" in stage|stage2) ;; *) info "C's leg never left A's raid" ;; esac
   fi
 
   step "$arm: wait for C back in sync and in A's raid (up to ${REJOIN_SECS}s)"
-  if wait_for "$REJOIN_SECS" "C back" leg_back "$pv" "$uC" "$A" "$handle" "$iC"; then
+  if wait_for "$REJOIN_SECS" "C back" leg_back "$pv" "$uC" "$A" "$handle" "$iC" "$R"; then
     back=yes
     verdict ok "$arm: C back in_sync and configured $(( $(date +%s) - t0 ))s after the fault began"
   else
@@ -527,7 +591,7 @@ fi
 apply_drill_objects
 for a in $ARMS; do
   case "$a" in
-    short|long|kill) drill_arm "$a" ;;
+    short|long|kill|stage|stage2) drill_arm "$a" ;;
     *) fail "unknown arm $a" ;;
   esac
 done

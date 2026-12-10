@@ -49,6 +49,7 @@ pub mod hot_rejoin;  // Tier-2 7b-1/7b-2: hot rejoin into a live raid (skip_rebu
 pub mod volume_claims;  // Tier-2 7b-2: per-volume single-operation claim shared by catch-up/cutover/hot-rejoin
 pub mod maint_roll;  // The csi-node roll landmine fix: drain-before-restart roller (docs/maintenance-drain-csi-node-roll.md; formal maintenance tranche)
 pub mod membership_barrier;  // The raid1 membership barrier's driver side: a write that missed a lost leg is released only once the sync record marks the leg stale (§12, the record shape; series patch 0014)
+pub mod raid_empty_slot;  // NodeStage names "" for each member it left out, so a returning leg rejoins the live raid (series patch 0016; fallback for a target without it)
 pub mod expand;  // Replicated volume expansion fan-out core (v1.21.0; extracted for the F56 sim tier)
 pub mod orchestrator_role;  // F53: which PROCESS may run the orchestrators (volume_claims is in-process, so two that do serialize nothing)
 pub mod orchestrator_lease; // the MECHANISM behind that decision: kube-Lease leader election among the granted candidates

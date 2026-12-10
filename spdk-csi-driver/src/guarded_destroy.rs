@@ -516,11 +516,15 @@ pub async fn construction_boundary_verdict_gated(
     }
     match method {
         m if m == RPC_BDEV_RAID_CREATE => {
+            // An empty name is an empty raid1 slot (series patch 0016,
+            // `raid_empty_slot`): it names no bdev, so there is nothing to
+            // probe. Asked for by name, SPDK answers "" as missing, which
+            // skipped it too, but only through that error's wording.
             let bases: Vec<String> = params
                 .get("base_bdevs")?
                 .as_array()?
                 .iter()
-                .filter_map(|b| b.as_str().map(str::to_string))
+                .filter_map(|b| b.as_str().filter(|n| !n.is_empty()).map(str::to_string))
                 .collect();
             let mut sized: Vec<(String, u64)> = Vec::new();
             for base in &bases {
@@ -1203,6 +1207,54 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(v, Verdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn construction_probes_no_bdev_for_an_empty_raid1_slot() {
+        // Series patch 0016: "" in base_bdevs is an empty slot, not a bdev. This probe answers
+        // a lookup of "" as if it listed every bdev, the first one served by ublk disk 9: a
+        // guard that probed "" would refuse a create whose named legs are clean.
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let probe = move |req: Value| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                match method {
+                    "bdev_get_bdevs" => {
+                        let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                        seen.lock().unwrap().push(name.clone());
+                        let row = |n: &str, u: &str| {
+                            json!({ "name": n, "uuid": u, "num_blocks": 262144, "block_size": 4096 })
+                        };
+                        Ok(match name.as_str() {
+                            "lvs/leg1" => json!({ "result": [row("lvs/leg1", "uuid-leg1")] }),
+                            "" => json!({ "result": [row("lvs/other", "uuid-other"),
+                                                     row("lvs/leg1", "uuid-leg1")] }),
+                            _ => json!({ "result": [] }),
+                        })
+                    }
+                    "ublk_get_disks" => {
+                        Ok(json!({ "result": [ { "id": 9, "bdev_name": "uuid-other" } ] }))
+                    }
+                    _ => Err(format!("SPDK RPC error: Code=-32601 Msg=Method not found: {method}")
+                        .into()),
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = SpdkResult> + Send>>
+        };
+        for bases in [json!(["lvs/leg1", ""]), json!(["", "lvs/leg1", ""])] {
+            let v = construction_boundary_verdict_gated(
+                &probe,
+                RPC_BDEV_RAID_CREATE,
+                &json!({ "name": "raid_v", "base_bdevs": bases }),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(v, Verdict::Allow, "{bases}");
+        }
+        assert!(asked.lock().unwrap().iter().all(|n| n == "lvs/leg1"), "{:?}", asked.lock().unwrap());
     }
 
     #[tokio::test]

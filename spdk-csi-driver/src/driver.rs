@@ -2405,7 +2405,9 @@ impl SpdkCsiDriver {
             // absent leg genuinely divergent from the next write on. That is
             // the exact outcome F36c exists to prevent, so a leg whose absence
             // would CAUSE it is corroborated as a writer whatever the record
-            // says.
+            // says. (Where spdk-tgt takes an empty raid1 slot, series 0016,
+            // that stage is a raid [leg, ""] rather than a direct serve: one
+            // leg all the same, and the absent leg as divergent.)
             //
             // Why the record cannot be trusted here specifically: `mark_stale`
             // prunes the leg from the writer set (replica_sync.rs), and its own
@@ -2868,10 +2870,11 @@ impl SpdkCsiDriver {
         // acked write.
         //
         // With the membership barrier the write must land (§12, the record
-        // shape): a raid built without a leg that failed to attach has no
-        // missing slot, so the barrier holds none of its writes, and the
-        // record would otherwise still call that leg in sync. The same goes
-        // for a single-survivor direct serve, which has no raid at all.
+        // shape): a raid built without a leg that failed to attach records no
+        // loss for it (its slot is empty, or there is none), so the barrier
+        // holds none of its writes, and the record would otherwise still call
+        // that leg in sync. The same goes for a single-survivor direct serve,
+        // which has no raid at all.
         if let Err(e) = self
             .record_assembly_sync_state(volume_id, replicas, &unavailable_replicas, &skipped)
             .await
@@ -2896,175 +2899,247 @@ impl SpdkCsiDriver {
             println!("⚠️ [DRIVER] bdev_wait_for_examine failed (continuing): {}", e);
         }
 
-        // SPDK v26.05 raid1 refuses a single-base create (EINVAL, verified
-        // live) — so a multi-replica volume down to ONE in-sync leg after a
-        // permanent node loss (2u/2.4) is served DIRECT on that leg, no
-        // raid layer, exactly like an r1 volume. The PV is annotated so the
-        // consumer-blindness monitor doesn't strike-and-repair against the
-        // missing raid; the annotation clears on the next >=2-leg assembly
-        // (replica re-placement is the follow-up that restores redundancy).
+        // A slot for every member (series patch 0016; `raid_empty_slot`). A
+        // member this stage left out (unreachable, stale, a deferred standby)
+        // leaves its slot empty, in the shape a member the online raid lost
+        // leaves it, so hot rejoin adds the leg to the live raid when it
+        // returns (`hot_rejoin::raid_has_empty_slot`); before, it waited for
+        // the next stage. An empty slot records no barrier loss: the record
+        // write above is what makes the left-out leg stale, as before. A
+        // 1-of-N stage is a raid [leg, ""] too, where the target takes it. A
+        // target without 0016 refuses "" before it creates anything, and the
+        // stage assembles as before: the legs it attached, or direct.
+        let empty_slots = crate::raid_empty_slot::empty_slots(
+            total_replicas,
+            base_bdevs.len(),
+            crate::raid_empty_slot::enabled(),
+        );
+        let single_survivor = base_bdevs.len() == 1 && total_replicas > 1;
+        let mut assembled: Option<(String, usize)> = None;
+        if !single_survivor || empty_slots > 0 {
+            self.stop_stale_own_ublk_disks(volume_id, &record_volume_id, &raid_name).await?;
+            println!(
+                "🔧 [DRIVER] Creating RAID 1 bdev: {} with {} base bdevs and {} empty slot(s)",
+                raid_name,
+                base_bdevs.len(),
+                empty_slots
+            );
+            let slots = crate::raid_empty_slot::with_empty_slots(&base_bdevs, empty_slots);
+            match self.ensure_raid1_bdev(&raid_name, slots, barrier).await {
+                Ok(name) => assembled = Some((name, empty_slots)),
+                Err(e)
+                    if empty_slots > 0
+                        && crate::raid_empty_slot::is_refusal(&e.to_string()) =>
+                {
+                    println!(
+                        "⚠️ [DRIVER] spdk-tgt on {} refuses an empty raid1 slot (no series patch \
+                         0016): assembling without one, so a leg left out joins at the next \
+                         stage, not live",
+                        current_node
+                    );
+                    if !single_survivor {
+                        let name =
+                            self.ensure_raid1_bdev(&raid_name, base_bdevs.clone(), barrier).await?;
+                        assembled = Some((name, 0));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // SPDK raid1 refuses a single-base create (EINVAL, verified live on
+        // v26.05) — so where the target takes no empty slot (above), a
+        // multi-replica volume down to ONE in-sync leg after a permanent node
+        // loss (2u/2.4) is served DIRECT on that leg, no raid layer, exactly
+        // like an r1 volume. The PV is annotated so the consumer-blindness
+        // monitor doesn't strike-and-repair against the missing raid; the
+        // annotation clears on the next assembly that makes a raid.
         // Annotation homing (C5, wave 2): the degraded-direct exemption is
         // written ONCE, on the volume's record-home PV (the user PV). The
         // monitor resolves the same home via storage_id_of_handle from
         // whichever PV object it examines — setter/reader asymmetry (the
         // F32 class; the F38 enabler; the rc3 dual-write) is structurally
         // gone because there is only one location to disagree about.
-        let raid_bdev_name = if base_bdevs.len() == 1 && total_replicas > 1 {
-            let direct = base_bdevs.into_iter().next().unwrap();
-            println!(
-                "⚠️ [DRIVER] SINGLE-SURVIVOR DIRECT SERVE: {} on {} (no raid layer; \
-                 redundancy lost until a replacement replica is provisioned)",
-                direct, current_node
-            );
-            self.set_pv_annotation(&record_volume_id, "chert.us/degraded-direct", Some(current_node))
-                .await;
-            crate::replica_sync::emit_pv_event(
-                &self.kube_client,
-                current_node,
-                &record_volume_id,
-                "Warning",
-                "DegradedDirectServe",
-                &format!(
-                    "Serving the single surviving replica DIRECT on {} (1 of {} legs, no raid \
-                     layer); redundancy restores via replica re-placement + catch-up",
-                    current_node, total_replicas
-                ),
-            )
-            .await;
-            direct
-        } else {
-            // ── F43 #7 pre-assembly converger (review finding 2026-07-26) ─
-            // A stale direct-serve ublk disk of THIS volume's previous
-            // stage attempt over a base leg would 409 the create at the
-            // construction boundary with NO healer (the rehydrate reaper
-            // skips multi-replica PVs). Stop our own stale disks first —
-            // the guarded stop's F37 kernel-opener probe refuses a disk
-            // with live openers, so a genuinely-consumed leg keeps its
-            // veto and the stage fails loudly instead of corrupting.
-            if crate::guarded_destroy::construction_guard_enabled() {
-                match catchup::CatchupRpc::spdk_rpc(
-                    self,
-                    current_node,
-                    &serde_json::json!({ "method": "ublk_get_disks" }),
+        let raid_bdev_name = match assembled {
+            None => {
+                let direct = base_bdevs[0].clone();
+                println!(
+                    "⚠️ [DRIVER] SINGLE-SURVIVOR DIRECT SERVE: {} on {} (no raid layer; \
+                     redundancy lost until a replacement replica is provisioned)",
+                    direct, current_node
+                );
+                self.set_pv_annotation(
+                    &record_volume_id,
+                    "chert.us/degraded-direct",
+                    Some(current_node),
                 )
-                .await
-                {
-                    Ok(resp) => {
-                        let disks: Vec<serde_json::Value> = resp
-                            .get("result")
-                            .and_then(|r| r.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        // Identity-domain audit B1 (2026-07-27): ublk ids
-                        // are minted from the INNER storage id and the
-                        // `chert.us/ublk-id` annotation lives on the
-                        // BACKING PV — deriving both from the staged
-                        // (wrapper) id made this attribution empty on RWX
-                        // server nodes, defeating the converger it feeds.
-                        // Cover both domains (identical for RWO), same
-                        // philosophy as per_replica_controller_prefixes.
-                        let mut expected_ids = vec![
-                            self.generate_ublk_id(crate::identity::storage_id_of_handle(volume_id)),
-                            self.generate_ublk_id(volume_id),
-                        ];
-                        expected_ids.dedup();
-                        for pv in [
-                            crate::identity::pv_name_of_handle(volume_id),
-                            record_volume_id.to_string(),
-                        ] {
-                            if let Some(anno) = self
-                                .get_pv_annotations(&pv)
-                                .await
-                                .unwrap_or_default()
-                                .get("chert.us/ublk-id")
-                                .and_then(|v| v.parse::<u32>().ok())
-                            {
-                                if !expected_ids.contains(&anno) {
-                                    expected_ids.push(anno);
-                                }
-                            }
-                        }
-                        for (id, bdev) in crate::guarded_destroy::stale_own_ublk_disks(
-                            &disks,
-                            &expected_ids,
-                            &raid_name,
-                        ) {
-                            println!(
-                                "🧹 [DRIVER] Stopping this volume's STALE ublk disk {} over {} \
-                                 before assembly (guarded; a live consumer refuses the stop)",
-                                id, bdev
-                            );
-                            // NOT delete_ublk_block_device — that helper
-                            // swallows failures as best-effort cleanup, and
-                            // a REFUSED stop (live openers, the F37 veto)
-                            // must fail this stage loudly.
-                            self.call_node_agent(
-                                current_node,
-                                "/api/ublk/delete",
-                                &serde_json::json!({
-                                    "method": crate::guarded_destroy::RPC_UBLK_STOP_DISK,
-                                    "params": { "ublk_id": id }
-                                }),
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "stale ublk disk {} over {} could not be stopped before \
-                                     assembly: {} — failing the stage rather than constructing \
-                                     a second writer (F43 doc §6.4)",
-                                    id, bdev, e
-                                )
-                            })?;
-                        }
-                    }
-                    Err(e) if e.to_string().contains("Method not found") => {} // no ublk support
-                    Err(e) => {
-                        println!(
-                            "⚠️ [DRIVER] ublk pre-assembly probe failed (boundary guard remains \
-                             the backstop): {}",
-                            e
-                        );
-                    }
-                }
-            }
-
-            // Create RAID 1 bdev with available replicas
-            println!("🔧 [DRIVER] Creating RAID 1 bdev: {} with {} base bdevs",
-                     raid_name, base_bdevs.len());
-
-            let name = self.ensure_raid1_bdev(&raid_name, base_bdevs, barrier).await?;
-
-            if unavailable_count > 0 {
-                println!("⚠️ [DRIVER] RAID 1 bdev created in DEGRADED mode: {}", name);
+                .await;
                 crate::replica_sync::emit_pv_event(
                     &self.kube_client,
                     current_node,
                     &record_volume_id,
                     "Warning",
-                    "DegradedAssembly",
+                    "DegradedDirectServe",
                     &format!(
-                        "RAID1 assembled DEGRADED on {}: {} of {} legs ({} unavailable); \
-                         missing legs heal via catch-up or re-placement",
-                        current_node, available_count, total_replicas, unavailable_count
+                        "Serving the single surviving replica DIRECT on {} (1 of {} legs, no raid \
+                         layer); redundancy restores via replica re-placement + catch-up",
+                        current_node, total_replicas
                     ),
                 )
                 .await;
-            } else {
-                println!("✅ [DRIVER] RAID 1 bdev created: {}", name);
+                direct
             }
-            self.set_pv_annotation(&record_volume_id, "chert.us/degraded-direct", None)
-                .await;
-            // Mid-upgrade hygiene: clear any rc3-era copy on the backing PV
-            // so the monitor's transition fallback can't keep exempting a
-            // volume that regained its raid.
-            if let Some(storage_id) = crate::identity::parse_backing_handle(volume_id) {
-                let legacy = crate::identity::backing_pv_name(storage_id);
-                self.set_pv_annotation(&legacy, "chert.us/degraded-direct", None).await;
+            Some((name, left_empty)) => {
+                if unavailable_count > 0 {
+                    println!("⚠️ [DRIVER] RAID 1 bdev created in DEGRADED mode: {}", name);
+                    crate::replica_sync::emit_pv_event(
+                        &self.kube_client,
+                        current_node,
+                        &record_volume_id,
+                        "Warning",
+                        "DegradedAssembly",
+                        &format!(
+                            "RAID1 assembled DEGRADED on {}: {} of {} legs ({} unavailable); \
+                             missing legs heal via catch-up or re-placement{}",
+                            current_node,
+                            available_count,
+                            total_replicas,
+                            unavailable_count,
+                            if left_empty > 0 {
+                                format!(
+                                    ", and rejoin the live raid ({} empty slot(s))",
+                                    left_empty
+                                )
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    )
+                    .await;
+                } else {
+                    println!("✅ [DRIVER] RAID 1 bdev created: {}", name);
+                }
+                self.set_pv_annotation(&record_volume_id, "chert.us/degraded-direct", None)
+                    .await;
+                // Mid-upgrade hygiene: clear any rc3-era copy on the backing PV
+                // so the monitor's transition fallback can't keep exempting a
+                // volume that regained its raid.
+                if let Some(storage_id) = crate::identity::parse_backing_handle(volume_id) {
+                    let legacy = crate::identity::backing_pv_name(storage_id);
+                    self.set_pv_annotation(&legacy, "chert.us/degraded-direct", None).await;
+                }
+                name
             }
-            name
         };
 
         Ok(raid_bdev_name)
+    }
+
+    /// F43 #7 companion, before a raid create: stop this volume's own stale
+    /// ublk disks over its legs (see the comment inside).
+    async fn stop_stale_own_ublk_disks(
+        &self,
+        volume_id: &str,
+        record_volume_id: &str,
+        raid_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::catchup;
+        let current_node = &self.node_id;
+        // ── F43 #7 pre-assembly converger (review finding 2026-07-26) ─
+        // A stale direct-serve ublk disk of THIS volume's previous
+        // stage attempt over a base leg would 409 the create at the
+        // construction boundary with NO healer (the rehydrate reaper
+        // skips multi-replica PVs). Stop our own stale disks first —
+        // the guarded stop's F37 kernel-opener probe refuses a disk
+        // with live openers, so a genuinely-consumed leg keeps its
+        // veto and the stage fails loudly instead of corrupting.
+        if crate::guarded_destroy::construction_guard_enabled() {
+            match catchup::CatchupRpc::spdk_rpc(
+                self,
+                current_node,
+                &serde_json::json!({ "method": "ublk_get_disks" }),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let disks: Vec<serde_json::Value> = resp
+                        .get("result")
+                        .and_then(|r| r.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    // Identity-domain audit B1 (2026-07-27): ublk ids
+                    // are minted from the INNER storage id and the
+                    // `chert.us/ublk-id` annotation lives on the
+                    // BACKING PV — deriving both from the staged
+                    // (wrapper) id made this attribution empty on RWX
+                    // server nodes, defeating the converger it feeds.
+                    // Cover both domains (identical for RWO), same
+                    // philosophy as per_replica_controller_prefixes.
+                    let mut expected_ids = vec![
+                        self.generate_ublk_id(crate::identity::storage_id_of_handle(volume_id)),
+                        self.generate_ublk_id(volume_id),
+                    ];
+                    expected_ids.dedup();
+                    for pv in [
+                        crate::identity::pv_name_of_handle(volume_id),
+                        record_volume_id.to_string(),
+                    ] {
+                        if let Some(anno) = self
+                            .get_pv_annotations(&pv)
+                            .await
+                            .unwrap_or_default()
+                            .get("chert.us/ublk-id")
+                            .and_then(|v| v.parse::<u32>().ok())
+                        {
+                            if !expected_ids.contains(&anno) {
+                                expected_ids.push(anno);
+                            }
+                        }
+                    }
+                    for (id, bdev) in crate::guarded_destroy::stale_own_ublk_disks(
+                        &disks,
+                        &expected_ids,
+                        &raid_name,
+                    ) {
+                        println!(
+                            "🧹 [DRIVER] Stopping this volume's STALE ublk disk {} over {} \
+                             before assembly (guarded; a live consumer refuses the stop)",
+                            id, bdev
+                        );
+                        // NOT delete_ublk_block_device — that helper
+                        // swallows failures as best-effort cleanup, and
+                        // a REFUSED stop (live openers, the F37 veto)
+                        // must fail this stage loudly.
+                        self.call_node_agent(
+                            current_node,
+                            "/api/ublk/delete",
+                            &serde_json::json!({
+                                "method": crate::guarded_destroy::RPC_UBLK_STOP_DISK,
+                                "params": { "ublk_id": id }
+                            }),
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "stale ublk disk {} over {} could not be stopped before \
+                                 assembly: {} — failing the stage rather than constructing \
+                                 a second writer (F43 doc §6.4)",
+                                id, bdev, e
+                            )
+                        })?;
+                    }
+                }
+                Err(e) if e.to_string().contains("Method not found") => {} // no ublk support
+                Err(e) => {
+                    println!(
+                        "⚠️ [DRIVER] ublk pre-assembly probe failed (boundary guard remains \
+                         the backstop): {}",
+                        e
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Delete every flint-owned NVMe-oF subsystem on this node that exports
