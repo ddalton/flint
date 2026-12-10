@@ -61,6 +61,15 @@ covered by the stability guarantee.
   until a pod mounted it. A volume without a record now reads as its
   initial record (every replica in sync), as everywhere else in the driver.
 
+- A replica that hot-rejoined a volume's raid from a copy on the consuming
+  node lost its connection to the raid again straight after the rejoin. This
+  is the case when the consumer holds the volume's only in-sync replica, as
+  for a 2-replica volume served where its healthy replica lives. The rejoin's
+  cleanup took the copy source's access off the rejoined replica, and here
+  the copy source was the consumer itself. Writes then waited on the
+  rejoined replica until it dropped out of the raid, and the volume was
+  degraded again. The cleanup now leaves the consumer's access in place.
+
 ## [1.66.0] - 2026-12-10
 
 The CSI driver moves, and every image and chart moves with it. An fsync

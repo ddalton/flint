@@ -741,18 +741,28 @@ pub async fn hot_rejoin_volume(
                 }
                 // Post-window transport hygiene, best-effort: the copy
                 // source's controller and its export re-admission are dead
-                // weight now.
-                let expected = expected_remote_base_bdev(&topo.sid, topo.idx);
-                let ctrl = expected.strip_suffix("n1").unwrap_or(&expected).to_string();
-                detach_controller(rpc, &topo.src.node_name, &ctrl).await;
-                let _ = rpc
-                    .spdk_rpc(
-                        &topo.identity.node_name,
-                        &json!({ "method": "nvmf_subsystem_remove_host",
-                                 "params": { "nqn": replica_export_nqn(&topo.sid, topo.idx),
-                                              "host": flint_host_nqn(&topo.src.node_name) } }),
-                    )
-                    .await;
+                // weight now. Unless the source IS the consumer (a volume
+                // whose only in-sync leg is the consumer's own): then the
+                // copy controller is the consumer's pre-connect, the base
+                // the add just made a member, and the source's host is the
+                // consumer's. Removing that host fences the consumer off
+                // the leg it admitted, and its controller reconnect-loops
+                // with writes held until the leg faults out (nightly
+                // 2026-12-10: the leg's export refused the consumer 300 ms
+                // after the commit; the writer stalled).
+                if topo.src.node_name != topo.consumer {
+                    let expected = expected_remote_base_bdev(&topo.sid, topo.idx);
+                    let ctrl = expected.strip_suffix("n1").unwrap_or(&expected).to_string();
+                    detach_controller(rpc, &topo.src.node_name, &ctrl).await;
+                    let _ = rpc
+                        .spdk_rpc(
+                            &topo.identity.node_name,
+                            &json!({ "method": "nvmf_subsystem_remove_host",
+                                     "params": { "nqn": replica_export_nqn(&topo.sid, topo.idx),
+                                                  "host": flint_host_nqn(&topo.src.node_name) } }),
+                        )
+                        .await;
+                }
                 return Ok(HotRejoinOutcome::Rejoined { window_ms, localized: true });
             }
             Err(e) => {
@@ -5411,6 +5421,17 @@ mod tests {
             leg["driver_specific"]["lvol"]["base_snapshot"].as_str(),
             Some(epoch_name(VOL, 3).as_str())
         );
+
+        // The copy source (node-a, not the consumer) is released after the
+        // window: its controller detached, its host off the leg's export;
+        // the consumer's controller kept. (The fake export does not model
+        // the consumer's admission: only raw add_host calls move its host
+        // list, here the source's re-admission.)
+        let ctrl = adds[0].1["base_bdev"].as_str().unwrap().strip_suffix("n1").unwrap().to_string();
+        assert!(!w.controllers.contains_key(&("node-a".to_string(), ctrl.clone())));
+        assert!(w.controllers.contains_key(&("consumer".to_string(), ctrl)));
+        let export = &w.subsystems[&("node-b".to_string(), replica_export_nqn(&sid(VOL), 1))];
+        assert!(!export.hosts.contains(&flint_host_nqn("node-a")), "{:?}", export.hosts);
         drop(w);
 
         // Record: in_sync at E_f, marker cleared — no localization phase.
@@ -5420,6 +5441,55 @@ mod tests {
         assert!(b.hot_rejoin.is_none());
         assert_eq!(b.last_epoch.as_deref(), Some(epoch_name(VOL, 3).as_str()));
         drop(rec);
+        assert_eq!(store.events(), vec!["HotRejoinSucceeded"]);
+    }
+
+    /// The consumer holds the only in-sync leg (a 2-replica volume served
+    /// where its survivor lives), so the window's copy source is the
+    /// consumer and the copy controller is the consumer's pre-connect: the
+    /// member the add makes. The post-window release must leave that
+    /// controller and the consumer's host on the leg's export (nightly
+    /// 2026-12-10: the export refused the consumer 300 ms after the commit
+    /// and the writer stalled).
+    #[tokio::test]
+    async fn inline_window_with_the_consumer_as_source_keeps_the_new_member_path() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        // Served on node-a instead: the survivor leg is a local base there.
+        rpc.world.lock().unwrap().raids.remove("consumer");
+        rpc.seed_raid("node-a", &format!("raid_{}", VOL), "online", &[("uuid-a", true), ("", false)]);
+        seed_allocated(
+            &rpc,
+            &[(&epoch_name(VOL, 1), 100), (&epoch_name(VOL, 2), 7), (&src_head_name(), 3)],
+        );
+        let store = FakeStore::new(standby_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "node-a", &cfg_inline())
+            .await
+            .unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { localized: true, .. }), "{:?}", out);
+
+        // The add made the consumer's pre-connect a member of its raid...
+        let expected = expected_remote_base_bdev(&sid(VOL), 1);
+        let adds = rpc.calls_of("bdev_raid_add_base_bdev");
+        assert_eq!(adds.len(), 1);
+        assert_eq!(adds[0].0, "node-a");
+        assert_eq!(adds[0].1["base_bdev"], json!(expected));
+
+        // ...and nothing took that member's path away afterwards.
+        let ctrl = expected.strip_suffix("n1").unwrap().to_string();
+        let w = rpc.world.lock().unwrap();
+        assert!(
+            w.controllers.contains_key(&("node-a".to_string(), ctrl)),
+            "the new member's controller is kept"
+        );
+        let export = &w.subsystems[&("node-b".to_string(), replica_export_nqn(&sid(VOL), 1))];
+        assert!(
+            export.hosts.contains(&flint_host_nqn("node-a")),
+            "the consumer stays admitted on the leg's export: {:?}",
+            export.hosts
+        );
+        drop(w);
         assert_eq!(store.events(), vec!["HotRejoinSucceeded"]);
     }
 
