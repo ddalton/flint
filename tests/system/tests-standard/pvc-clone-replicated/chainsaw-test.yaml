@@ -74,6 +74,28 @@ spec:
           n=$(kubectl get pv "$pv" -o jsonpath='{.spec.csi.volumeAttributes.disk\.chert\.us/replica-count}')
           echo "clone PV $pv replica-count=$n"
           [ "$n" = "2" ]
+    - script:
+        shell: bash
+        timeout: 630s
+        content: |
+          # The second replica is an empty placeholder. The catch-up builds it
+          # from the clone while no pod uses the clone, and the first stage
+          # then admits it. Staged before the build ends, the raid is
+          # assembled without it and has no empty slot to take it back (an
+          # spdk-tgt without series patch 0016), so it rejoins only at the next
+          # stage, and step 04 waited in vain (nightly 2026-12-10 20:44Z:
+          # in_sync,standby for 600 s). Wait for the build before the reader.
+          pv=$(kubectl get pvc rclone-pvc -n $NAMESPACE -o jsonpath='{.spec.volumeName}')
+          for i in $(seq 1 120); do
+            rec=$(kubectl get pv "$pv" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}')
+            states=$(echo "$rec" | jq -r '[.replicas[].sync_state] | sort | join(",")' 2>/dev/null)
+            case "$states" in
+              in_sync,standby|in_sync,in_sync) echo "clone replicas before first use: $states"; exit 0 ;;
+            esac
+            sleep 5
+          done
+          echo "the clone's second replica was not built after 600 s: ${states:-no record}"
+          exit 1
   - name: 04-verify
     try:
     - apply:
@@ -91,12 +113,11 @@ spec:
         shell: bash
         timeout: 630s
         content: |
-          # The clone's second replica starts as an empty placeholder and is
-          # built from the clone while it is staged: wait for both in_sync.
+          # The stage admitted the built second replica: both in_sync.
           pv=$(kubectl get pvc rclone-pvc -n $NAMESPACE -o jsonpath='{.spec.volumeName}')
           for i in $(seq 1 120); do
             rec=$(kubectl get pv "$pv" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}')
-            states=$(echo "$rec" | jq -r '[.replicas[].sync_state] | join(",")' 2>/dev/null)
+            states=$(echo "$rec" | jq -r '[.replicas[].sync_state] | sort | join(",")' 2>/dev/null)
             [ "$states" = "in_sync,in_sync" ] && { echo "clone replicas: $states"; exit 0; }
             sleep 5
           done
@@ -109,5 +130,5 @@ spec:
     - podLogs:
         namespace: flint-system
         selector: app=flint-csi-controller
-        container: flint-csi-driver
+        container: flint-csi-controller
         tail: 150
