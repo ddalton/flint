@@ -3099,7 +3099,7 @@ impl SpdkCsiDriver {
                     for (id, bdev) in crate::guarded_destroy::stale_own_ublk_disks(
                         &disks,
                         &expected_ids,
-                        &raid_name,
+                        raid_name,
                     ) {
                         println!(
                             "🧹 [DRIVER] Stopping this volume's STALE ublk disk {} over {} \
