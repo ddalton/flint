@@ -47,6 +47,20 @@ covered by the stability guarantee.
   other failure of those calls, and every failure of any other call, is
   still an ERROR.
 
+### Fixed
+
+- A PVC clone of a replicated volume (`numReplicas` > 1) is created instead
+  of refused with FAILED_PRECONDITION. The driver snapshots the source on
+  each in-sync replica, restores the clone from that snapshot with the
+  class's replica count, and then deletes the snapshot, as a user would
+  through a VolumeSnapshot. The copy the clone was made from stays until the
+  clone is deleted, as after a restore.
+- A replicated volume can be expanded before it is first used. The expand
+  waited for the volume's replica sync record, which is written when the
+  volume is first staged, so a resize of a new, unused PVC stayed pending
+  until a pod mounted it. A volume without a record now reads as its
+  initial record (every replica in sync), as everywhere else in the driver.
+
 ## [1.66.0] - 2026-12-10
 
 The CSI driver moves, and every image and chart moves with it. An fsync

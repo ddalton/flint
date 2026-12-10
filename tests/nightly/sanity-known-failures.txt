@@ -9,12 +9,9 @@
 #   NOT_FOUND).
 # shim-r1, shim-r3: CreateSnapshot with an existing name and another source
 #   answers OK (snapshot names embed the source volume).
-# shim-r3: cloning a replicated volume is FAILED_PRECONDITION until the clone
-#   path supports replicated sources; ControllerExpand of a never-staged
-#   replicated volume is UNAVAILABLE (no sync record yet), which both expand
-#   specs hit.
 #
-# Generated from the nightly run 20261208T1614Z (main ea9c1bb5).
+# Generated from the nightly run 20261208T1614Z (main ea9c1bb5); the shim-r3
+# clone and expand specs removed 2026-12-10 (fixed).
 raw-r1	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source snapshot
 raw-r1	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source volume
 raw-r1	[It] Controller Service [Controller Server] CreateVolume should fail when requesting to create a volume with already existing name and different capacity
@@ -66,7 +63,4 @@ raw-r3	[It] Node Service NodeUnpublishVolume should remove target path
 raw-r3	[It] Node Service should be idempotent
 raw-r3	[It] Node Service should work
 shim-r1	[It] CreateSnapshot [Controller Server] should fail when requesting to create a snapshot with already existing name and different source volume ID
-shim-r3	[It] Controller Service [Controller Server] CreateVolume should create volume from an existing source volume
 shim-r3	[It] CreateSnapshot [Controller Server] should fail when requesting to create a snapshot with already existing name and different source volume ID
-shim-r3	[It] ExpandVolume [Controller Server] should work
-shim-r3	[It] Node Service NodeExpandVolume should work if node-expand is called after node-publish

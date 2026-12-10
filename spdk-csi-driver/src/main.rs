@@ -695,14 +695,12 @@ impl spdk_csi_driver::expand::ExpandEnv for KubeExpandEnv<'_> {
             .and_then(|s| s.capacity.as_ref())
             .and_then(|c| c.get("storage"))
             .and_then(|q| SpdkCsiDriver::parse_quantity(&q.0).ok());
-        let record = record_pv
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(spdk_csi_driver::replica_sync::SYNC_STATE_ANNOTATION))
-            .and_then(|s| {
-                spdk_csi_driver::replica_sync::VolumeSyncRecord::from_annotation(s).ok()
-            });
+        // A replicated volume that was never staged has no annotation yet;
+        // it reads as the initial record its first transition writes, as
+        // for every other reader. Refusing it left an expand before first
+        // use retrying until a pod staged the volume (csi-sanity r3).
+        let record = spdk_csi_driver::replica_sync::record_or_initial(&record_pv)
+            .map_err(|e| format!("replica list unreadable: {e}"))?;
         Ok((current_bytes, record))
     }
 
@@ -1147,11 +1145,93 @@ impl MinimalControllerService {
     }
 
     /// Create volume from existing volume (PVC clone)
+    /// PVC clone of a replicated volume (csi-sanity r3; it was refused with
+    /// FAILED_PRECONDITION, which named this flow as the way round): a
+    /// snapshot of the source cut on every in-sync replica (the
+    /// user-snapshot path, under the source's claim), a restore from it at
+    /// the class's replica count, then the snapshot's delete. The copy the
+    /// restore cloned from has two children (the source's head and the
+    /// clone), so SPDK keeps it while the clone lives: the delete tombstones
+    /// it in the source's record and catch-up removes it once it is free, as
+    /// after a user's restore. Every other copy goes at once.
+    async fn clone_replicated_volume(
+        &self,
+        volume_id: &str,
+        source_volume_id: &str,
+        size_bytes: u64,
+        replica_count: u32,
+        auto_rebuild: Option<&str>,
+    ) -> Result<tonic::Response<spdk_csi_driver::csi::CreateVolumeResponse>, tonic::Status> {
+        use spdk_csi_driver::snapshot::SnapshotController;
+        let snapshots = SnapshotController::new(self.driver.clone());
+        // Named for the NEW volume, so a provisioner retry converges on the
+        // same copies (the cut adopts an existing copy by name).
+        let cut = snapshots
+            .create_snapshot(tonic::Request::new(spdk_csi_driver::csi::CreateSnapshotRequest {
+                source_volume_id: source_volume_id.to_string(),
+                name: spdk_csi_driver::identity::clone_snapshot_request_name(volume_id),
+                ..Default::default()
+            }))
+            .await?;
+        let snapshot_id = cut
+            .get_ref()
+            .snapshot
+            .as_ref()
+            .map(|s| s.snapshot_id.clone())
+            .ok_or_else(|| tonic::Status::internal("snapshot cut for the clone returned no id"))?;
+        println!(
+            "📸 [PVC_CLONE] {} from replicated {}: snapshot {} cut, restoring with {} replica(s)",
+            volume_id, source_volume_id, snapshot_id, replica_count
+        );
+
+        let mut resp = self
+            .create_volume_from_snapshot(
+                volume_id,
+                &snapshot_id,
+                size_bytes,
+                replica_count,
+                auto_rebuild,
+            )
+            .await?;
+
+        if let Err(e) = snapshots
+            .delete_snapshot(tonic::Request::new(spdk_csi_driver::csi::DeleteSnapshotRequest {
+                snapshot_id: snapshot_id.clone(),
+                ..Default::default()
+            }))
+            .await
+        {
+            // The clone exists; its source snapshot outliving it is a leak
+            // to report, not a reason to fail the clone.
+            println!(
+                "⚠️ [PVC_CLONE] snapshot {} of {} not deleted after the clone (non-fatal): {}",
+                snapshot_id, source_volume_id, e
+            );
+        }
+
+        if let Some(vol) = resp.get_mut().volume.as_mut() {
+            vol.content_source = Some(spdk_csi_driver::csi::VolumeContentSource {
+                r#type: Some(spdk_csi_driver::csi::volume_content_source::Type::Volume(
+                    spdk_csi_driver::csi::volume_content_source::VolumeSource {
+                        volume_id: source_volume_id.to_string(),
+                    },
+                )),
+            });
+            vol.volume_context.insert(
+                "disk.chert.us/source-volume".to_string(),
+                source_volume_id.to_string(),
+            );
+        }
+        Ok(resp)
+    }
+
     async fn create_volume_from_volume(
         &self,
         volume_id: &str,
         source_volume_id: &str,
         size_bytes: u64,
+        replica_count: u32,
+        auto_rebuild: Option<&str>,
     ) -> Result<tonic::Response<spdk_csi_driver::csi::CreateVolumeResponse>, tonic::Status> {
         eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         eprintln!("🔄 [PVC_CLONE] ⚠️  ENTRY POINT - Creating volume as PVC clone");
@@ -1195,15 +1275,18 @@ impl MinimalControllerService {
         }
 
         // A replicated source carries a replica list, not the single-replica
-        // node/lvol attributes this path clones from. That used to surface
-        // as INTERNAL "missing node metadata", which the provisioner retries
-        // forever (csi-sanity r3, 2026-10-28); say so, finally, as for pNFS.
+        // node/lvol attributes this path clones from: it clones through a
+        // snapshot and a restore instead.
         if spdk_csi_driver::replica_sync::raw_replicas_json(&source_pv).is_some() {
-            return Err(tonic::Status::failed_precondition(format!(
-                "PVC clone source {source_volume_id} is a replicated volume (numReplicas > 1); \
-                 cloning one is not supported yet. Snapshot it and restore from the snapshot, \
-                 which does support replicated volumes"
-            )));
+            return self
+                .clone_replicated_volume(
+                    volume_id,
+                    source_volume_id,
+                    size_bytes,
+                    replica_count,
+                    auto_rebuild,
+                )
+                .await;
         }
 
         let source_node = volume_attributes.get("disk.chert.us/node-name")
@@ -1929,7 +2012,7 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
                         }
                         Type::Volume(volume_source) => {
                             println!("🔄 [CONTROLLER] Creating volume from PVC (clone): {}", volume_source.volume_id);
-                            let mut resp = self.create_volume_from_volume(&volume_id, &volume_source.volume_id, size_bytes).await?;
+                            let mut resp = self.create_volume_from_volume(&volume_id, &volume_source.volume_id, size_bytes, replica_count, auto_rebuild.as_deref()).await?;
                             if let Some(vol) = resp.get_mut().volume.as_mut() {
                                 vol.volume_context.insert(
                                     spdk_csi_driver::identity::ROLE_CONTEXT_KEY.to_string(),
