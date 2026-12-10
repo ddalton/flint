@@ -102,3 +102,12 @@ spec:
           done
           echo "clone replicas not in sync after 600 s: ${states:-no record}"
           exit 1
+    catch:
+    # What the clone held, and how the controller cut and restored it.
+    - podLogs:
+        name: rclone-verifier
+    - podLogs:
+        namespace: flint-system
+        selector: app=flint-csi-controller
+        container: flint-csi-driver
+        tail: 150
