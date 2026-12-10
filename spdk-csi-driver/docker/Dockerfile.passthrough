@@ -31,7 +31,7 @@
 # bin/mount-s3 is byte-identical to the .deb's for 1.24.0 on both arches,
 # and its sha256 is pinned below, so a version bump that forgets the
 # checksums fails the BUILD.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc
 
 # The download runs on the BUILD platform: it only fetches and unpacks,
 # so an amd64 image built on an arm64 host emulates nothing here.
