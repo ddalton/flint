@@ -769,7 +769,23 @@ impl spdk_csi_driver::expand::ExpandEnv for KubeExpandEnv<'_> {
     }
 }
 
+/// A clone [`MinimalControllerService::clone_or_adopt`] made or adopted.
+/// `size_bytes` is `None` when the node agent did not report one.
+struct ClonedLvol {
+    uuid: String,
+    lvs_name: String,
+    size_bytes: Option<u64>,
+}
+
+/// The parameters a create from a source is joined on: the source, size,
+/// replica count and autoRebuild.
+type SourceFlightParams = (String, u64, u32, Option<String>);
+
+/// A create from a source's outcome, as its flight keeps it for every caller.
+type SourceFlightResult = Result<spdk_csi_driver::csi::CreateVolumeResponse, tonic::Status>;
+
 /// Minimal Controller Service Implementation
+#[derive(Clone)]
 struct MinimalControllerService {
     driver: Arc<SpdkCsiDriver>,
     /// pNFS MDS shard set. `Some` only when
@@ -781,6 +797,10 @@ struct MinimalControllerService {
     /// `delete_volume`). Keeps SPDK behaviour byte-identical when
     /// pNFS is not configured.
     pnfs_csi: Option<Arc<spdk_csi_driver::pnfs_csi::PnfsShards>>,
+    /// One detached create per volume name for a volume made from a snapshot
+    /// or another volume ([`Self::create_from_source_once`]).
+    source_flights:
+        spdk_csi_driver::single_flight::SingleFlight<SourceFlightParams, SourceFlightResult>,
 }
 
 impl MinimalControllerService {
@@ -788,7 +808,133 @@ impl MinimalControllerService {
         driver: Arc<SpdkCsiDriver>,
         pnfs_csi: Option<Arc<spdk_csi_driver::pnfs_csi::PnfsShards>>,
     ) -> Self {
-        Self { driver, pnfs_csi }
+        Self { driver, pnfs_csi, source_flights: Default::default() }
+    }
+
+    /// Clone `snapshot_ref` on `node_name` as `clone_name`. An lvol of that
+    /// name already there is this create's own, made by an earlier attempt
+    /// that was cut off (the controller restarted mid-create): it is adopted.
+    /// Retrying the clone would fail "File exists" on every attempt, and the
+    /// orphan sweep never reaps an unbound PVC's lvols, so the claim would
+    /// stay Pending for good.
+    async fn clone_or_adopt(
+        &self,
+        node_name: &str,
+        snapshot_ref: &str,
+        clone_name: &str,
+    ) -> Result<ClonedLvol, tonic::Status> {
+        let payload = serde_json::json!({
+            "snapshot_uuid": snapshot_ref,
+            "clone_name": clone_name
+        });
+        match self.driver.call_node_agent(node_name, "/api/snapshots/clone", &payload).await {
+            Ok(response) => {
+                let uuid = response["clone_uuid"]
+                    .as_str()
+                    .ok_or_else(|| tonic::Status::internal("No clone UUID in response"))?
+                    .to_string();
+                // The node agent reads the lvstore from the snapshot's info.
+                let lvs_name = response["lvs_name"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        tonic::Status::internal(format!(
+                            "No lvs_name in clone response. Clone UUID: {}. This should not \
+                             happen - the snapshot service should populate lvs_name",
+                            uuid
+                        ))
+                    })?
+                    .to_string();
+                let size_bytes = response["size_bytes"].as_i64().map(|b| b.max(0) as u64);
+                Ok(ClonedLvol { uuid, lvs_name, size_bytes })
+            }
+            Err(e) if e.to_string().contains("File exists") => {
+                match self.driver.find_lvol_by_name(node_name, clone_name).await {
+                    Ok(Some(found)) => {
+                        println!(
+                            "♻️  [CONTROLLER] {} on {} was made by an earlier attempt of this \
+                             create: adopting it ({})",
+                            clone_name, node_name, found.uuid
+                        );
+                        Ok(ClonedLvol {
+                            uuid: found.uuid,
+                            lvs_name: found.lvs_name,
+                            size_bytes: Some(found.size_bytes),
+                        })
+                    }
+                    Ok(None) => Err(tonic::Status::unavailable(format!(
+                        "cloning to {} on {} found the name taken, and no lvstore there holds \
+                         it now; retry",
+                        clone_name, node_name
+                    ))),
+                    Err(e) => Err(tonic::Status::unavailable(format!(
+                        "{} exists on {} but could not be read back: {}",
+                        clone_name, node_name, e
+                    ))),
+                }
+            }
+            Err(e) => Err(tonic::Status::internal(format!("Failed to clone snapshot: {}", e))),
+        }
+    }
+
+    /// Create a volume from a snapshot or another volume as one detached
+    /// flight per volume name, as a plain create runs (`create_volume_once`).
+    /// The provisioner's deadline then cancels the RPC, not the create, and
+    /// its retry joins the flight. Before 2026-12-10 the deadline dropped the
+    /// create between steps, and the retry met the half-made volume.
+    async fn create_from_source_once(
+        &self,
+        volume_id: &str,
+        source: spdk_csi_driver::csi::volume_content_source::Type,
+        size_bytes: u64,
+        replica_count: u32,
+        auto_rebuild: Option<String>,
+    ) -> Result<tonic::Response<spdk_csi_driver::csi::CreateVolumeResponse>, tonic::Status> {
+        use spdk_csi_driver::csi::volume_content_source::Type;
+        use spdk_csi_driver::single_flight::Joined;
+        let source_key = match &source {
+            Type::Snapshot(s) => format!("snapshot {}", s.snapshot_id),
+            Type::Volume(v) => format!("volume {}", v.volume_id),
+        };
+        let params = (source_key, size_bytes, replica_count, auto_rebuild.clone());
+        let svc = self.clone();
+        let vid = volume_id.to_string();
+        let work = move || async move {
+            let resp = match source {
+                Type::Snapshot(s) => {
+                    svc.create_volume_from_snapshot(
+                        &vid,
+                        &s.snapshot_id,
+                        size_bytes,
+                        replica_count,
+                        auto_rebuild.as_deref(),
+                    )
+                    .await
+                }
+                Type::Volume(v) => {
+                    svc.create_volume_from_volume(
+                        &vid,
+                        &v.volume_id,
+                        size_bytes,
+                        replica_count,
+                        auto_rebuild.as_deref(),
+                    )
+                    .await
+                }
+            };
+            resp.map(tonic::Response::into_inner)
+        };
+        match self.source_flights.run(volume_id, params, work).await {
+            Joined::Done(result) => result.map(tonic::Response::new),
+            Joined::ParamsDiffer => Err(tonic::Status::already_exists(format!(
+                "a create of {} from a different source, size, replica count or autoRebuild \
+                 is already running",
+                volume_id
+            ))),
+            Joined::Lost => Err(tonic::Status::internal(format!(
+                "the create task for {} ended without a result",
+                volume_id
+            ))),
+        }
     }
 
     /// Create volume from snapshot by cloning the snapshot
@@ -930,31 +1076,13 @@ impl MinimalControllerService {
             spdk_csi_driver::identity::lvol_name(volume_id)
         };
 
-        let payload = serde_json::json!({
-            "snapshot_uuid": snapshot_ref,
-            "clone_name": clone_name
-        });
-        
-        let response = self.driver
-            .call_node_agent(&node_name, "/api/snapshots/clone", &payload)
-            .await
-            .map_err(|e| tonic::Status::internal(format!("Failed to clone snapshot: {}", e)))?;
-        
-        let clone_uuid = response["clone_uuid"].as_str()
-            .ok_or_else(|| tonic::Status::internal("No clone UUID in response"))?
-            .to_string();
-        
-        let actual_size = response["size_bytes"].as_i64().unwrap_or(size_bytes as i64);
-        
-        // Get lvs_name from the response (node agent provides this from snapshot info)
-        let lvs_name = response["lvs_name"].as_str()
-            .ok_or_else(|| tonic::Status::internal(format!(
-                "No lvs_name in clone response. Clone UUID: {}. This should not happen - the snapshot service should populate lvs_name",
-                clone_uuid
-            )))?
-            .to_string();
-        
-        println!("✅ [CONTROLLER] Volume {} created from snapshot (clone UUID: {}, lvs: {})", 
+        let cloned = self
+            .clone_or_adopt(&node_name, &snapshot_ref, &clone_name)
+            .await?;
+        let (clone_uuid, lvs_name) = (cloned.uuid, cloned.lvs_name);
+        let actual_size = cloned.size_bytes.map_or(size_bytes as i64, |b| b as i64);
+
+        println!("✅ [CONTROLLER] Volume {} created from snapshot (clone UUID: {}, lvs: {})",
                  volume_id, clone_uuid, lvs_name);
         
         // Step 3: the leg list. Leg 0 is the clone; a class with numReplicas
@@ -1316,37 +1444,59 @@ impl MinimalControllerService {
             "snapshot_name": snapshot_name
         });
         
-        let snapshot_response = self.driver
+        // The snapshot is named for the NEW volume: one already there was cut
+        // by an earlier attempt of this create, and is adopted (see
+        // `clone_or_adopt`).
+        let snapshot_uuid = match self
+            .driver
             .call_node_agent(&source_node, "/api/snapshots/create", &snapshot_payload)
             .await
-            .map_err(|e| tonic::Status::internal(format!("Failed to create temporary snapshot for PVC clone: {}", e)))?;
-        
-        let snapshot_uuid = snapshot_response["snapshot_uuid"].as_str()
-            .ok_or_else(|| tonic::Status::internal("No snapshot UUID in response"))?
-            .to_string();
+        {
+            Ok(snapshot_response) => snapshot_response["snapshot_uuid"]
+                .as_str()
+                .ok_or_else(|| tonic::Status::internal("No snapshot UUID in response"))?
+                .to_string(),
+            Err(e) if e.to_string().contains("File exists") => {
+                match self.driver.find_lvol_by_name(&source_node, &snapshot_name).await {
+                    Ok(Some(found)) => {
+                        println!(
+                            "♻️  [CONTROLLER] Temporary snapshot {} was cut by an earlier attempt \
+                             of this clone: adopting it ({})",
+                            snapshot_name, found.uuid
+                        );
+                        found.uuid
+                    }
+                    Ok(None) => {
+                        return Err(tonic::Status::unavailable(format!(
+                            "temporary snapshot {} on {} found the name taken, and no lvstore \
+                             there holds it now; retry",
+                            snapshot_name, source_node
+                        )))
+                    }
+                    Err(e) => {
+                        return Err(tonic::Status::unavailable(format!(
+                            "temporary snapshot {} exists on {} but could not be read back: {}",
+                            snapshot_name, source_node, e
+                        )))
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(tonic::Status::internal(format!(
+                    "Failed to create temporary snapshot for PVC clone: {}",
+                    e
+                )))
+            }
+        };
 
         println!("✅ [CONTROLLER] Temporary snapshot created: {}", snapshot_uuid);
 
         // Step 3: Clone the snapshot to create the new volume
         let clone_name = spdk_csi_driver::identity::lvol_name(volume_id);
-        
-        let clone_payload = serde_json::json!({
-            "snapshot_uuid": snapshot_uuid,
-            "clone_name": clone_name
-        });
-        
-        let clone_response = self.driver
-            .call_node_agent(&source_node, "/api/snapshots/clone", &clone_payload)
-            .await
-            .map_err(|e| tonic::Status::internal(format!("Failed to clone volume: {}", e)))?;
-        
-        let clone_uuid = clone_response["clone_uuid"].as_str()
-            .ok_or_else(|| tonic::Status::internal("No clone UUID in response"))?
-            .to_string();
-        
-        let lvs_name = clone_response["lvs_name"].as_str()
-            .ok_or_else(|| tonic::Status::internal("No lvs_name in clone response"))?
-            .to_string();
+        let cloned = self
+            .clone_or_adopt(&source_node, &snapshot_uuid, &clone_name)
+            .await?;
+        let (clone_uuid, lvs_name) = (cloned.uuid, cloned.lvs_name);
 
         println!("✅ [CONTROLLER] Volume {} cloned from {} (clone UUID: {})", volume_id, source_volume_id, clone_uuid);
 
@@ -1998,31 +2148,32 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
                     let auto_rebuild = req.parameters.get("autoRebuild").cloned();
 
                     match source_type {
-                        Type::Snapshot(snapshot) => {
-                            println!("🔄 [CONTROLLER] Creating volume from snapshot: {} ({} replica(s))", snapshot.snapshot_id, replica_count);
-                            let mut resp = self.create_volume_from_snapshot(&volume_id, &snapshot.snapshot_id, size_bytes, replica_count, auto_rebuild.as_deref()).await?;
-                            if let Some(vol) = resp.get_mut().volume.as_mut() {
-                                vol.volume_context.insert(
-                                    spdk_csi_driver::identity::ROLE_CONTEXT_KEY.to_string(),
-                                    role_value.clone(),
-                                );
-                                spdk_csi_driver::nfs_krb5::mark_new_volume(&mut vol.volume_context);
-                            }
-                            return Ok(resp);
-                        }
-                        Type::Volume(volume_source) => {
-                            println!("🔄 [CONTROLLER] Creating volume from PVC (clone): {}", volume_source.volume_id);
-                            let mut resp = self.create_volume_from_volume(&volume_id, &volume_source.volume_id, size_bytes, replica_count, auto_rebuild.as_deref()).await?;
-                            if let Some(vol) = resp.get_mut().volume.as_mut() {
-                                vol.volume_context.insert(
-                                    spdk_csi_driver::identity::ROLE_CONTEXT_KEY.to_string(),
-                                    role_value.clone(),
-                                );
-                                spdk_csi_driver::nfs_krb5::mark_new_volume(&mut vol.volume_context);
-                            }
-                            return Ok(resp);
-                        }
+                        Type::Snapshot(snapshot) => println!(
+                            "🔄 [CONTROLLER] Creating volume from snapshot: {} ({} replica(s))",
+                            snapshot.snapshot_id, replica_count
+                        ),
+                        Type::Volume(volume_source) => println!(
+                            "🔄 [CONTROLLER] Creating volume from PVC (clone): {}",
+                            volume_source.volume_id
+                        ),
                     }
+                    let mut resp = self
+                        .create_from_source_once(
+                            &volume_id,
+                            source_type.clone(),
+                            size_bytes,
+                            replica_count,
+                            auto_rebuild,
+                        )
+                        .await?;
+                    if let Some(vol) = resp.get_mut().volume.as_mut() {
+                        vol.volume_context.insert(
+                            spdk_csi_driver::identity::ROLE_CONTEXT_KEY.to_string(),
+                            role_value.clone(),
+                        );
+                        spdk_csi_driver::nfs_krb5::mark_new_volume(&mut vol.volume_context);
+                    }
+                    return Ok(resp);
                 }
             }
         }

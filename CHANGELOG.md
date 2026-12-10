@@ -60,6 +60,16 @@ covered by the stability guarantee.
   volume is first staged, so a resize of a new, unused PVC stayed pending
   until a pod mounted it. A volume without a record now reads as its
   initial record (every replica in sync), as everywhere else in the driver.
+- A restore from a snapshot, or a PVC clone, that was interrupted part way
+  is finished by the provisioner's retry instead of failing for good. The
+  retry found the clone the interrupted attempt had made and failed "File
+  exists" on every attempt, and the claim stayed Pending: the orphan sweep
+  never reaps lvols of a claim that is still waiting for its volume. A
+  restore or clone now takes over the clone (and the temporary snapshot a
+  single-replica PVC clone cuts) that an earlier attempt made under the same
+  name. It also runs to the end when the provisioner gives up waiting on it,
+  as a plain create already does, and the provisioner's retry is answered
+  from that run.
 
 - A replica that hot-rejoined a volume's raid from a copy on the consuming
   node lost its connection to the raid again straight after the rejoin. This
