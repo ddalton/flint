@@ -39,6 +39,13 @@ covered by the stability guarantee.
   as degraded (`disk.chert.us/replica-health`, `VolumeDegraded` events),
   as for a raid that lost a replica while serving; before, a raid built
   without a replica read as healthy.
+- The node agent logs an SPDK lookup or teardown that finds its object
+  already gone at DEBUG instead of ERROR. These answers are routine: a hot
+  rejoin's cleanup deletes its exports on every in-sync node, and probes
+  look up exports that may not exist. They made up most of the driver's
+  ERROR lines (67 of 79 in a restart-gate run) and hid the real ones. Any
+  other failure of those calls, and every failure of any other call, is
+  still an ERROR.
 
 ## [1.66.0] - 2026-12-10
 

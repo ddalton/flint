@@ -196,7 +196,9 @@ LOOKUP_MISS="nvmf_get_subsystems.*Subsystem with NQN '[^']*' not found"
 # at ERROR. 2.8 ends as its replacement leg's hot rejoin completes, so that cleanup fell
 # in its final 60 s (gate166b, 2026-12-09: the only failing check of the gate). Only
 # "not found" on those two NQN shapes is dropped: any other answer, and a miss on any
-# other subsystem, still counts.
+# other subsystem, still counts. Since 2026-12-10 the node agent logs such absences at
+# DEBUG (guarded_destroy::rpc_failure_is_absence); both exemptions stay for controls
+# run on older releases.
 OPSCOPED_MISS="nvmf_delete_subsystem.*Subsystem with NQN '[^']*(:hotrejoin:[^']*|_hrpad[0-9]+)' not found"
 VOLID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}' 2>/dev/null || echo "$PV")
 CUTOFF=$(( $(epoch) - 60 ))
