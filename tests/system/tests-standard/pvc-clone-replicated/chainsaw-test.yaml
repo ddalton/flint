@@ -1,0 +1,104 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/v0.2.15/.schemas/json/test-chainsaw-v1alpha1.json
+# A 2-replica volume grown before its first use, then cloned while in use.
+# Both used to fail: the expand waited for the replica sync record, which
+# the first stage writes, and a replicated clone source was refused with
+# FAILED_PRECONDITION (csi-sanity r3; fixed 2026-12-10).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: pvc-clone-replicated
+spec:
+  steps:
+  - name: 00-setup
+    try:
+    - apply:
+        file: 00-setup.yaml
+    - assert:
+        resource:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: rsrc-pvc
+          status:
+            phase: Bound
+  - name: 01-expand-before-first-use
+    try:
+    - apply:
+        file: 01-expand.yaml
+    - script:
+        shell: bash
+        timeout: 240s
+        content: |
+          # No pod has used the volume: ControllerExpand must grow both
+          # replicas now, not wait for a first stage.
+          pv=$(kubectl get pvc rsrc-pvc -n $NAMESPACE -o jsonpath='{.spec.volumeName}')
+          for i in $(seq 1 110); do
+            cap=$(kubectl get pv "$pv" -o jsonpath='{.spec.capacity.storage}')
+            [ "$cap" = "2Gi" ] || [ "$cap" = "2147483648" ] && { echo "PV $pv capacity $cap"; exit 0; }
+            sleep 2
+          done
+          echo "PV $pv capacity still ${cap} after 220 s"
+          kubectl describe pvc rsrc-pvc -n $NAMESPACE | tail -15
+          exit 1
+  - name: 02-write
+    try:
+    - apply:
+        file: 02-writer.yaml
+    - assert:
+        resource:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: rsrc-writer
+          status:
+            (conditions[?type == 'Ready']):
+            - status: "True"
+  - name: 03-clone
+    try:
+    - apply:
+        file: 03-clone.yaml
+    - assert:
+        resource:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: rclone-pvc
+          status:
+            phase: Bound
+    - script:
+        shell: bash
+        timeout: 30s
+        content: |
+          # The clone has the class's replica count, not one replica.
+          pv=$(kubectl get pvc rclone-pvc -n $NAMESPACE -o jsonpath='{.spec.volumeName}')
+          n=$(kubectl get pv "$pv" -o jsonpath='{.spec.csi.volumeAttributes.disk\.chert\.us/replica-count}')
+          echo "clone PV $pv replica-count=$n"
+          [ "$n" = "2" ]
+  - name: 04-verify
+    try:
+    - apply:
+        file: 04-verify.yaml
+    - assert:
+        resource:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: rclone-verifier
+          status:
+            (conditions[?type == 'Ready']):
+            - status: "True"
+    - script:
+        shell: bash
+        timeout: 630s
+        content: |
+          # The clone's second replica starts as an empty placeholder and is
+          # built from the clone while it is staged: wait for both in_sync.
+          pv=$(kubectl get pvc rclone-pvc -n $NAMESPACE -o jsonpath='{.spec.volumeName}')
+          for i in $(seq 1 120); do
+            rec=$(kubectl get pv "$pv" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}')
+            states=$(echo "$rec" | jq -r '[.replicas[].sync_state] | join(",")' 2>/dev/null)
+            [ "$states" = "in_sync,in_sync" ] && { echo "clone replicas: $states"; exit 0; }
+            sleep 5
+          done
+          echo "clone replicas not in sync after 600 s: ${states:-no record}"
+          exit 1

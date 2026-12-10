@@ -1,0 +1,37 @@
+# Writes a payload and its md5, then holds the source staged while it is
+# cloned (a clone of a volume in use). Ready once the md5 is written.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rsrc-writer
+spec:
+  restartPolicy: Never
+  containers:
+    - name: writer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -e
+          df -k /data
+          kb=$(df -k /data | awk 'NR==2 {print $2}')
+          # The filesystem must have the expanded size (2Gi less ext4's
+          # overhead), not the 1Gi the volume was created with.
+          [ "$kb" -gt 1600000 ] || { echo "filesystem is ${kb} KiB: not expanded"; exit 1; }
+          dd if=/dev/urandom of=/data/payload bs=1M count=64
+          cd /data && md5sum payload > payload.md5
+          sync
+          cat /data/payload.md5
+          sleep 3600
+      readinessProbe:
+        exec:
+          command: ["test", "-s", "/data/payload.md5"]
+        periodSeconds: 2
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rsrc-pvc

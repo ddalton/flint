@@ -1,0 +1,31 @@
+# Checks the payload through the clone, then holds the clone staged so its
+# placeholder replica can be built from it. Ready once the md5 matched.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rclone-verifier
+spec:
+  restartPolicy: Never
+  containers:
+    - name: verifier
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -e
+          cd /data
+          md5sum -c payload.md5
+          touch /tmp/verified
+          sleep 3600
+      readinessProbe:
+        exec:
+          command: ["test", "-f", "/tmp/verified"]
+        periodSeconds: 2
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rclone-pvc
