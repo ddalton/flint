@@ -104,10 +104,13 @@ null, not operational), and comes online with the members named (at least
 one); `bdev_raid_add_base_bdev`, with a rebuild or `skip_rebuild`, fills it
 later. Other levels, a superblock, or fewer members than the level needs
 are refused with `-EINVAL`. The empty slot takes the smallest member's
-size, and records no barrier loss. The driver does not pass `""` yet: a
-raid1 assembled without an unreachable leg has no slot for it, so the leg
-rejoins only at the next stage (a hot rejoin is not eligible, PR #108), and
-a 2-replica volume with one leg reachable is served direct.
+size, and records no barrier loss. NodeStage names `""` for each member it
+leaves out (`spdk-csi-driver/src/raid_empty_slot.rs`), so a hot rejoin adds
+the leg to the live raid when it returns, and a 2-replica volume with one
+leg reachable is a raid `[leg, ""]` rather than served direct. Against an
+spdk-tgt without 0016 the create is refused before anything is made, and
+the stage assembles as before: the leg rejoins only at the next stage (a
+hot rejoin is not eligible, PR #108), and one leg is served direct.
 
 Tested (2026-12-09) by two new `bdev_raid_ut` tests and every suite
 `spdk-patches.sh test` runs, and through the RPC by

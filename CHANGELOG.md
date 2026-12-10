@@ -20,9 +20,25 @@ covered by the stability guarantee.
   `bdev_raid_add_base_bdev` fills the slot later. This is the groundwork
   for a replica that is unreachable when its volume is staged: today the
   volume's raid is built without it and has no slot for it, so the replica
-  rejoins only when the raid is next assembled. The driver does not pass
-  `""` yet, so nothing changes for a volume. SPDK v26.09 refuses `""`; any
-  request that names every base bdev behaves as before.
+  rejoins only when the raid is next assembled. The driver now passes it
+  (below). SPDK v26.09 refuses `""`; any request that names every base bdev
+  behaves as before.
+
+### Changed
+
+- A replica that is unreachable when its volume is staged rejoins the
+  volume's raid while it serves, once it returns and catches up, instead of
+  waiting until the volume is next staged. NodeStage now creates the raid
+  with an empty slot for each replica it leaves out, which needs an
+  spdk-tgt with series patch 0016. A 2-replica volume staged with one
+  replica reachable is now a raid with one empty slot, not served direct
+  without a raid (`chert.us/degraded-direct`), so it gets its redundancy
+  back the same way. With an spdk-tgt that refuses empty slots the stage
+  assembles as before. The chart value `driver.raidEmptySlots: disabled`
+  turns the empty slots off. While a slot is empty, the volume reads
+  as degraded (`disk.chert.us/replica-health`, `VolumeDegraded` events),
+  as for a raid that lost a replica while serving; before, a raid built
+  without a replica read as healthy.
 
 ## [1.66.0] - 2026-12-10
 

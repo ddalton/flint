@@ -453,6 +453,10 @@ spec:
             # creates consumer raids without it
             - name: FLINT_MEMBERSHIP_BARRIER
               value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
+            # empty raid1 slots at NodeStage (series patch 0016): "disabled"
+            # creates raids from the legs reached only, as before
+            - name: FLINT_RAID_EMPTY_SLOTS
+              value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
           securityContext:
             privileged: true
             capabilities:
@@ -621,6 +625,10 @@ spec:
             # creates consumer raids without it
             - name: FLINT_MEMBERSHIP_BARRIER
               value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
+            # empty raid1 slots at NodeStage (series patch 0016): "disabled"
+            # creates raids from the legs reached only, as before
+            - name: FLINT_RAID_EMPTY_SLOTS
+              value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
           securityContext:
             runAsUser: 65532
             runAsGroup: 0
@@ -667,6 +675,10 @@ spec:
             # creates consumer raids without it
             - name: FLINT_MEMBERSHIP_BARRIER
               value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
+            # empty raid1 slots at NodeStage (series patch 0016): "disabled"
+            # creates raids from the legs reached only, as before
+            - name: FLINT_RAID_EMPTY_SLOTS
+              value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
           securityContext:
             privileged: true
             capabilities:

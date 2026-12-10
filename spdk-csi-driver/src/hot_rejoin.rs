@@ -428,9 +428,11 @@ fn resolve<'a>(
 /// takes only an EMPTY slot, name and uuid both null: the shape a member the
 /// raid lost leaves (`raid_bdev_free_base_bdev_resource` nulls both outside
 /// CONFIGURING; the info JSON prints a null uuid as all zeros). With none it
-/// fails "no empty slot found in raid bdev" (-EINVAL). `bdev_raid_create`
-/// refuses an empty base name, so a raid created from the legs NodeStage
-/// could reach has a slot for each of them and no other.
+/// fails "no empty slot found in raid bdev" (-EINVAL). NodeStage names ""
+/// for each member it leaves out, which an spdk-tgt with series patch 0016
+/// creates as an empty slot of this shape (`raid_empty_slot`); one without
+/// 0016 refuses "", and a raid that stage created from the legs it could
+/// reach has a slot for each of them and no other.
 fn raid_has_empty_slot(raid: &serde_json::Value) -> bool {
     raid.get("base_bdevs_list").and_then(|b| b.as_array()).is_some_and(|slots| {
         slots.iter().any(|slot| {
@@ -514,10 +516,11 @@ pub async fn hot_rejoin_volume(
         ));
     }
     // No empty slot, no live add (`raid_has_empty_slot`). A raid NodeStage
-    // assembled while this leg was unreachable has none: every attempt would
-    // quiesce the live raid and cut E_f for W7 to fail with -EINVAL, and the
-    // intent would demote the standby for catch-up to redo it. The leg stays
-    // a standby; the next assembly of the raid takes it as a member.
+    // assembled while this leg was unreachable has one where the target
+    // takes empty slots (series 0016); where it does not, it has none, and
+    // every attempt would quiesce the live raid and cut E_f for W7 to fail
+    // with -EINVAL, and the intent would demote the standby for catch-up to
+    // redo it. The leg stays a standby; the next assembly takes it.
     if !raid_has_empty_slot(raid) {
         return Ok(HotRejoinOutcome::NotEligible(
             "the live raid has no empty slot (assembled without this leg): it joins at the next assembly",

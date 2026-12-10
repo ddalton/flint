@@ -107,6 +107,15 @@ driver:
   # acknowledged writes. On wherever the node's spdk-tgt has it (series patch
   # 0014); "disabled" creates raids without it (FLINT_MEMBERSHIP_BARRIER).
   membershipBarrier: "enabled"
+
+  # Empty raid1 slots at NodeStage: a replica that could not be attached when
+  # the volume was staged gets an empty slot in the raid, so it rejoins the
+  # raid while it serves once it is back and caught up, instead of at the
+  # next stage; a 2-replica volume with one replica reachable is a raid with
+  # one empty slot instead of served direct. On wherever the node's spdk-tgt
+  # takes empty slots (series patch 0016; otherwise the stage assembles as
+  # before); "disabled" assembles as before (FLINT_RAID_EMPTY_SLOTS).
+  raidEmptySlots: "enabled"
   
   # CSI Sanity testing support
   # Exposes controller gRPC socket via TCP for csi-sanity test suite

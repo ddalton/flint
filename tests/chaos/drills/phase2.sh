@@ -93,6 +93,19 @@ raid_summary() { # <node> — compact raid bdev state on the node
     | jq -r '.[] | .name + " state=" + .state + " base=" + ((.base_bdevs_list // []) | map(select(.is_configured)) | length | tostring) + "/" + (.num_base_bdevs | tostring)' 2>/dev/null
 }
 
+raid_ident() { # <node> — "<uuid> <state> <configured>" of the raid raid_summary lists first
+  spdk_rpc "$1" bdev_raid_get_bdevs all 2>/dev/null \
+    | jq -r '.[0] // empty | (.uuid // "?") + " " + .state + " " + ((.base_bdevs_list // []) | map(select(.is_configured)) | length | tostring)' 2>/dev/null
+}
+
+short_latch() { # <reading> <pre-kill uuid> <members> — prints the reading when it is a
+  # raid CREATED AFTER the kill (another uuid), online, holding fewer legs than the volume has
+  set -- $1 "$2" "$3"   # uuid state configured pre members
+  [ $# -eq 5 ] || return 0
+  [ "$1" != "$4" ] && [ "$2" = online ] && [ "$3" -lt "$5" ] && echo "$1 online $3/$5"
+  return 0
+}
+
 ssm_sh() { # <instance-id> <shell command> — one command, sent as JSON so
   # quotes, commas and semicolons arrive as written (ssm_run's shorthand
   # `commands=...` splits on commas)
@@ -578,6 +591,12 @@ case "$DRILL" in
   note "killing csi-node on ALL $N_ALL replica nodes INCLUDING raid host $RAID_HOST"
 
   dd_ann()   { kubectl get pv "$PV" -o jsonpath='{.metadata.annotations.chert\.us/degraded-direct}'   2>/dev/null; }
+  # The raid before the kill, by uuid (bdev_raid_create without one makes a new uuid): only a
+  # raid assembled AFTER the kill speaks for how the stage assembled (short_latch).
+  PRE_UUID=$(raid_ident "$RAID_HOST" | awk '{print $1}')
+  [ -n "$PRE_UUID" ] && [ "$PRE_UUID" != "?" ] \
+    || fail "2.11: no raid uuid on $RAID_HOST before the kill ($(raid_summary "$RAID_HOST" | head -1)) — the stage oracle would be blind"
+  note "raid before the kill: $PRE_UUID"
   risk_ann() { kubectl get pv "$PV" -o jsonpath='{.metadata.annotations.chert\.us/acked-tail-risk}'  2>/dev/null; }
 
   for n in $ALL; do note "spdk-tgt restarts pre on $n: $(spdk_restarts "$n")"; done
@@ -591,9 +610,16 @@ case "$DRILL" in
   # a single post-hoc check would find it absent precisely BECAUSE the volume
   # recovered through a degraded serve.  That is the checkpoint-phase luck that
   # hid F55 in every earlier 3.6e run.  Same for the raid base count.
-  DD_SEEN=""; RISK_SEEN=""; WORST=0; BACK=""; TORN=""
+  DD_SEEN=""; RISK_SEEN=""; SHORT_SEEN=""; WORST=0; BACK=""; TORN=""
   for i in $(seq 1 60); do   # 60 x 5s = 5 min, sized for the strike ladder
     D=$(dd_ann); [ -n "$D" ] && [ -z "$DD_SEEN" ] && { DD_SEEN="$D"; note "degraded-direct OBSERVED at t+$((i*5))s: $D"; }
+    # The stage that rebuilt the composition left a leg out. degraded-direct covers this
+    # only where a 1-leg stage serves direct: where spdk-tgt takes an empty raid1 slot
+    # (series 0016) that stage is a raid [leg, ""], and a 2-of-3 stage was always a raid.
+    # Either one marks the left-out leg stale, and hot rejoin can then fill the slot back to
+    # N/N inside this window: the base-count oracle below would pass it.
+    S=$(short_latch "$(raid_ident "$RAID_HOST" 2>/dev/null)" "$PRE_UUID" "$EXPECT_BASE")
+    [ -n "$S" ] && [ -z "$SHORT_SEEN" ] && { SHORT_SEEN="t+$((i*5))s $S"; note "composition rebuilt WITHOUT a leg OBSERVED at $SHORT_SEEN"; }
     R=$(risk_ann); [ -n "$R" ] && [ -z "$RISK_SEEN" ] && { RISK_SEEN="$R"; note "acked-tail-risk OBSERVED at t+$((i*5))s: $R"; }
     last=$(timeout 15 kubectl exec -n "$NS" "$(load_pod)" -- sh -c 'tail -1 /acked/acked.log 2>/dev/null' | awk '{print $2}')
     age=$(( $(epoch) - ${last:-0} )); [ "$age" -gt "$WORST" ] && WORST=$age
@@ -628,6 +654,8 @@ case "$DRILL" in
   # serve and never has to surface an acked tail.
   [ -z "$DD_SEEN" ]   && ok "no degraded-direct at any sample (never fell to single-survivor direct serve)" \
                       || fail "2.11 FAIL: degraded-direct raised — all-at-once DID lose redundancy: $DD_SEEN"
+  [ -z "$SHORT_SEEN" ] && ok "no raid assembled after the kill held fewer than $EXPECT_BASE legs at any sample" \
+                       || fail "2.11 FAIL: the composition was rebuilt without a leg (that leg went stale) — all-at-once DID lose redundancy: $SHORT_SEEN"
   [ -z "$RISK_SEEN" ] && ok "no acked-tail-risk at any sample" \
                       || fail "2.11 FAIL: acked-tail-risk raised — acked writes were at risk: $RISK_SEEN"
   # Three outcomes, not two.  A run that never saw the composition go down has
@@ -646,7 +674,7 @@ case "$DRILL" in
   note "raid state post: $(raid_summary "$RAID_HOST" | head -2)"
 
   EXPECT_RESCHEDULE=none READY_TIMEOUT=120 \
-    NOTES="all-at-once ${N_ALL}-node csi-node kill incl raid host; degraded_direct=${DD_SEEN:-none}; acked_tail_risk=${RISK_SEEN:-none}; torn=${TORN:-NEVER}s; base_back=${BACK:-NEVER}s; rebuild=$([ -n "$TORN" ] && [ -n "$BACK" ] && echo $((BACK - TORN)) || echo NA)s; worst_ack_age=${WORST}s; raid=$(raid_summary "$RAID_HOST" | head -1)" verify
+    NOTES="all-at-once ${N_ALL}-node csi-node kill incl raid host; degraded_direct=${DD_SEEN:-none}; short_rebuild=${SHORT_SEEN:-none}; acked_tail_risk=${RISK_SEEN:-none}; torn=${TORN:-NEVER}s; base_back=${BACK:-NEVER}s; rebuild=$([ -n "$TORN" ] && [ -n "$BACK" ] && echo $((BACK - TORN)) || echo NA)s; worst_ack_age=${WORST}s; raid=$(raid_summary "$RAID_HOST" | head -1)" verify
   ;;
 
 2.12) # RAID-host spdk-tgt restart, THEN a remote leg black-holed: the
