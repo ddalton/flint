@@ -1,5 +1,7 @@
 # Writes a payload and its md5, then holds the source staged while it is
-# cloned (a clone of a volume in use). Ready once the md5 is written.
+# cloned (a clone of a volume in use). Ready only once both are synced to
+# the volume: the md5 file exists before `sync` returns, and a clone cut in
+# between copies what the device holds, not the page cache.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -23,10 +25,11 @@ spec:
           cd /data && md5sum payload > payload.md5
           sync
           cat /data/payload.md5
+          touch /tmp/synced
           sleep 3600
       readinessProbe:
         exec:
-          command: ["test", "-s", "/data/payload.md5"]
+          command: ["test", "-f", "/tmp/synced"]
         periodSeconds: 2
       volumeMounts:
         - name: data
