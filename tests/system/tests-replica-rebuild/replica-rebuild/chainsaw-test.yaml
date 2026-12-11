@@ -129,14 +129,14 @@ spec:
 
           # FREEZE the target's spdk_tgt (SIGSTOP), wait for the consumer to
           # drop the leg, and only then KILL it. A plain restart (`kill 1`)
-          # is a race: the sidecar is back in ~2 s, and the node agent's
-          # 60 s monitor pass (reconcile_replica_targets) re-exports the
-          # replica leg 0-60 s later, wherever that pass's phase falls.
-          # When it lands inside the leg's I/O-fail bound
-          # (fast_io_fail_timeout_sec, 20 s), no I/O ever fails, the raid
-          # never drops the leg, and the replica correctly stays in_sync:
-          # about one restart in three, which the nightly saw as "never
-          # marked stale".
+          # does not make the replica stale: the sidecar is back in ~2 s and
+          # the node agent re-exports a restarted target's replica legs as
+          # soon as its disks are back, inside the leg's I/O-fail bound
+          # (fast_io_fail_timeout_sec, 20 s). No I/O fails, the raid keeps
+          # the leg, and the replica correctly stays in_sync. (Before that
+          # wake the 60 s monitor pass re-exported them, so a restart made
+          # the replica stale only when the pass came 20 s or more after it:
+          # the other third were the nightly's "never marked stale".)
           # A frozen target cannot re-export: the consumer's command
           # watchdog (30 s) resets the controller, the reconnect cannot
           # complete, and after the fail bound the raid drops the leg —
