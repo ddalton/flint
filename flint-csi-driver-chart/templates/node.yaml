@@ -223,6 +223,17 @@ spec:
             - name: VIRTUAL_DISK_LVS_NAME
               value: {{ .Values.spdkTarget.kindMode.virtualDisk.lvsName | quote }}
             {{- end }}
+            {{- if and .Values.spdkTarget.kindMode.enabled .Values.spdkTarget.kindMode.coreByNode }}
+            # This node's reactor core, by NODE_NAME (spdk-csi-start-kind.sh).
+            - name: SPDK_KIND_CORE_BY_NODE
+              value: {{ .Values.spdkTarget.kindMode.coreByNode | quote }}
+            {{- if or (gt (int .Values.spdkTarget.kindMode.virtualDisk.sizeMB) 0) (not .Values.spdkTarget.kindMode.virtualDisk.device) }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            {{- end }}
           securityContext:
             privileged: true
             capabilities:
@@ -542,6 +553,17 @@ spec:
               value: {{ .Values.spdkTarget.kindMode.virtualDisk.path | quote }}
             - name: VIRTUAL_DISK_LVS_NAME
               value: {{ .Values.spdkTarget.kindMode.virtualDisk.lvsName | quote }}
+            {{- end }}
+            {{- if and .Values.spdkTarget.kindMode.enabled .Values.spdkTarget.kindMode.coreByNode }}
+            # This node's reactor core, by NODE_NAME (spdk-csi-start-kind.sh).
+            - name: SPDK_KIND_CORE_BY_NODE
+              value: {{ .Values.spdkTarget.kindMode.coreByNode | quote }}
+            {{- if or (gt (int .Values.spdkTarget.kindMode.virtualDisk.sizeMB) 0) (not .Values.spdkTarget.kindMode.virtualDisk.device) }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
             {{- end }}
           securityContext:
             privileged: true
