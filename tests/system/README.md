@@ -99,11 +99,13 @@ loads `nfs_layout_nfsv41_files`. With `KRB5=1` it sets
 `pnfs.kerberos.enabled` and leaves `nfs.kerberos.enabled` off, so the
 node keys come from the pNFS side of the chart.
 
-The replica-rebuild test kills a replica leg's spdk-tgt under active writes
+The replica-rebuild suite runs two tests under active writes, each with
+zero acked-write loss. `replica-rebuild` freezes a replica leg's spdk_tgt
 and asserts the incremental heal pipeline (stale → catch-up → hot rejoin →
-in_sync) with zero acked-write loss — see
-`tests-replica-rebuild/replica-rebuild/README.md` for requirements and
-isolation rules.
+in_sync). `replica-restart` restarts it and asserts the opposite: the leg
+stays in the raid and the replica in_sync. See each test's README
+(`tests-replica-rebuild/<test>/README.md`) for requirements and isolation
+rules.
 
 ### SPDK on kind (`kind-spdk.sh`), and its single-host limits
 

@@ -1,0 +1,265 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/v0.2.15/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: replica-restart
+spec:
+  steps:
+  - name: 00-fresh-node-pods
+    try:
+    - script:
+        shell: bash
+        content: |
+          #!/bin/bash
+          set -e
+          FS=flint-system
+          # kubelet restarts a container at once only the first time in its
+          # pod; after that it backs off (10 s, 20 s, 40 s, ...) until the
+          # container has run 10 minutes. A held restart would miss the
+          # consumer's 20 s I/O-fail bound whatever the agent does, and an
+          # earlier test in this suite restarts spdk-tgt. New node pods
+          # start every spdk-tgt with no backoff.
+          #
+          # Refuse on a cluster with flint volumes: new node pods restart
+          # every target and data path on them. A volume an earlier test
+          # just deleted takes a moment to go: wait up to 180 s first.
+          flint_pvs() {
+            kubectl get pv -o json | jq -r \
+              '[.items[] | select(.spec.csi.driver == "disk.csi.chert.us") | .metadata.name] | join(" ")'
+          }
+          for _ in $(seq 1 90); do
+            PVS=$(flint_pvs)
+            [ -z "$PVS" ] && break
+            sleep 2
+          done
+          if [ -n "$PVS" ]; then
+            echo "ERROR: flint volumes exist ($PVS): this test restarts every node pod and must run alone"
+            exit 1
+          fi
+          kubectl -n $FS delete pod -l app=flint-csi-node --wait=true
+          # The DaemonSet is OnDelete (no `rollout status`): wait for its
+          # new pods, every one Ready.
+          WANT=$(kubectl -n $FS get ds flint-csi-node -o jsonpath='{.status.desiredNumberScheduled}')
+          READY=0
+          for _ in $(seq 1 150); do
+            READY=$(kubectl -n $FS get pods -l app=flint-csi-node -o json | jq '[.items[]
+              | select(.metadata.deletionTimestamp == null)
+              | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length')
+            [ "$READY" = "$WANT" ] && break
+            sleep 2
+          done
+          if [ "$READY" != "$WANT" ]; then
+            echo "ERROR: $READY of $WANT new flint-csi-node pods Ready after 300 s"
+            exit 1
+          fi
+          # The node agents' startup passes.
+          sleep 20
+          echo "OK: fresh node pods: $(kubectl -n $FS get pods -l app=flint-csi-node -o name | tr '\n' ' ')"
+  - name: 01-storageclass-pvc
+    try:
+    - apply:
+        file: 01-storageclass-pvc.yaml
+    - assert:
+        file: 01-assert.yaml
+  - name: 02-writer
+    try:
+    - apply:
+        file: 02-writer.yaml
+    - assert:
+        file: 02-assert.yaml
+  - name: 03-restart-replica-leg
+    try:
+    - script:
+        shell: bash
+        content: |
+          #!/bin/bash
+          set -e
+          FS=flint-system
+          PV=$(kubectl -n $NAMESPACE get pvc restart-pvc -o jsonpath='{.spec.volumeName}')
+          CONSUMER=$(kubectl -n $NAMESPACE get pod restart-writer -o jsonpath='{.spec.nodeName}')
+          echo "PV=$PV consumer=$CONSUMER"
+
+          sync_state() {
+            kubectl get pv $PV -o json \
+              | jq -r '.metadata.annotations["disk.chert.us/replica-sync-state"]'
+          }
+          health() {
+            kubectl get pv $PV -o json \
+              | jq -r '.metadata.annotations["disk.chert.us/replica-health"] // "none"'
+          }
+
+          # Give the writer a moment to seed.
+          sleep 5
+
+          # A NON-consumer replica: its leg reaches the consumer's raid over
+          # nvme-tcp, through the export a target restart takes away.
+          TARGET=$(sync_state | jq -r --arg c "$CONSUMER" \
+            '.replicas[] | select(.node_name != $c) | .node_name' | head -n1)
+          if [ -z "$TARGET" ] || [ "$TARGET" = "null" ]; then
+            echo "ERROR: no non-consumer replica found — the test needs >= 2 workers with flint storage"
+            sync_state | jq .
+            exit 1
+          fi
+          NODEPOD=$(kubectl -n $FS get pods -l app=flint-csi-node \
+            --field-selector spec.nodeName=$TARGET -o name | head -n1)
+          CONSPOD=$(kubectl -n $FS get pods -l app=flint-csi-node \
+            --field-selector spec.nodeName=$CONSUMER -o name | head -n1)
+          if [ -z "$NODEPOD" ] || [ -z "$CONSPOD" ]; then
+            echo "ERROR: no flint-csi-node pod on $TARGET ('$NODEPOD') or $CONSUMER ('$CONSPOD')"
+            exit 1
+          fi
+          echo "target replica node: $TARGET ($NODEPOD), consumer pod $CONSPOD"
+
+          rpc() { local p=$1; shift; kubectl -n $FS exec $p -c spdk-tgt -- \
+            python3 /usr/local/scripts/rpc.py -s /var/tmp/spdk.sock "$@" 2>/dev/null; }
+          # The consumer's raid for this volume, as "<discovered>/<total>".
+          raid_members() {
+            rpc $CONSPOD bdev_raid_get_bdevs all | jq -r --arg pv "$PV" \
+              '[.[] | select(.name | contains($pv))][0] // empty
+               | "\(.num_base_bdevs_discovered)/\(.num_base_bdevs)"'
+          }
+          tgt_restarts() {
+            kubectl -n $FS get $NODEPOD -o json | jq -r \
+              '[.status.initContainerStatuses[]?, .status.containerStatuses[]?]
+               | map(select(.name == "spdk-tgt"))[0].restartCount'
+          }
+          target_state() {
+            sync_state | jq -r --arg t "$TARGET" \
+              '.replicas[] | select(.node_name == $t) | .sync_state' 2>/dev/null \
+              || echo read-error
+          }
+
+          # Preconditions: a full raid and an in-sync replica. Without them
+          # "the restart kept the leg" would prove nothing.
+          M=$(raid_members || true)
+          ST=$(target_state)
+          echo "before: raid=$M $TARGET=$ST health=$(health)"
+          if [ "$M" != "2/2" ] || [ "$ST" != "in_sync" ]; then
+            echo "ERROR: want raid 2/2 with $TARGET in_sync before the restart, have raid='$M' $TARGET=$ST"
+            exit 1
+          fi
+
+          R0=$(tgt_restarts)
+          if [ "$R0" != "0" ]; then
+            echo "ERROR: spdk-tgt on $TARGET has restarted $R0 times in this pod, so kubelet would hold the next restart (backoff); step 00 should have left fresh pods"
+            exit 1
+          fi
+          # Restart right after the target agent's 60 s monitor pass, so
+          # that pass cannot re-export the leg in time on its own: only the
+          # restart wake can, which is what this test is for. Restarts that
+          # fall late in the cycle would pass without the wake.
+          echo "=== waiting for the node agent's monitor pass on $TARGET ==="
+          if ! grep -m1 -q 'Reconciliation complete' < <(timeout 90 \
+              kubectl -n $FS logs -f $NODEPOD -c flint-csi-driver --since=1s 2>/dev/null); then
+            echo "ERROR: no '[RECONCILE] Reconciliation complete' from the node agent on $TARGET in 90 s: cannot time the restart against its monitor pass"
+            exit 1
+          fi
+          echo "=== restarting spdk-tgt on $TARGET ($NODEPOD; restartCount $R0), just after its monitor pass ==="
+          kubectl -n $FS exec $NODEPOD -c spdk-tgt -- kill 1
+          KILL_S=$(date +%s)
+
+          # Watch for 120 s: the consumer drops a leg it cannot reach for the
+          # I/O-fail bound (fast_io_fail_timeout_sec, 20 s), and its monitor
+          # marks the replica stale on its next pass, at most 60 s later.
+          # The leg must stay in the raid, and the replica in_sync,
+          # throughout.
+          RESTARTED=no OBSERVED=0 UNREAD=0
+          while [ $(( $(date +%s) - KILL_S )) -lt 120 ]; do
+            T=$(( $(date +%s) - KILL_S ))
+            if [ $RESTARTED = no ] && [ "$(tgt_restarts)" -gt "$R0" ] 2>/dev/null; then
+              RESTARTED=yes
+              echo "  t+${T}s spdk-tgt on $TARGET restarted"
+            fi
+            M=$(raid_members || true)
+            ST=$(target_state)
+            H=$(health || true)
+            echo "  t+${T}s raid=${M:-unread} $TARGET=$ST health=${H:-unread}"
+            case "$M" in
+              2/2) OBSERVED=$((OBSERVED + 1)) ;;
+              '') UNREAD=$((UNREAD + 1)) ;;
+              *) echo "ERROR: the consumer's raid dropped the leg (raid $M) ${T}s after the restart: the restarted target's replica export did not come back inside the I/O-fail bound"
+                 exit 1 ;;
+            esac
+            if [ "$ST" = "stale" ] || [ "$ST" = "standby" ]; then
+              echo "ERROR: the replica on $TARGET left in_sync ($ST) ${T}s after the restart"
+              exit 1
+            fi
+            if [ -n "$H" ] && [ "$H" != "none" ]; then
+              echo "ERROR: the volume reads as degraded (replica-health: $H) ${T}s after the restart"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [ $RESTARTED = no ]; then
+            echo "ERROR: spdk-tgt on $TARGET never restarted (restartCount stayed $R0): the kill did nothing, so the watch proved nothing"
+            exit 1
+          fi
+          if [ $OBSERVED -lt 20 ] || [ $UNREAD -gt 5 ]; then
+            echo "ERROR: the consumer's raid was read 2/2 only $OBSERVED times ($UNREAD unread) in 120 s: too few to count"
+            exit 1
+          fi
+          SUBS=$(rpc $NODEPOD nvmf_get_subsystems | jq -r --arg pv "$PV" \
+            '[.[] | select(.nqn | contains($pv))] | length')
+          if [ "${SUBS:-0}" -lt 1 ]; then
+            echo "ERROR: the restarted target on $TARGET serves no subsystem for $PV"
+            exit 1
+          fi
+          echo "OK: spdk-tgt on $TARGET restarted; the raid kept the leg (2/2 in $OBSERVED reads over 120 s), the replica stayed in_sync, and the target re-exported it"
+  - name: 04-verify-data
+    try:
+    - script:
+        shell: bash
+        content: |
+          #!/bin/bash
+          set -e
+          echo "=== verifying the workload was undisturbed and data is intact ==="
+
+          RESTARTS=$(kubectl -n $NAMESPACE get pod restart-writer \
+            -o jsonpath='{.status.containerStatuses[0].restartCount}')
+          if [ "$RESTARTS" != "0" ]; then
+            echo "ERROR: writer restarted $RESTARTS times"
+            exit 1
+          fi
+          echo "OK: writer container never restarted"
+
+          echo "--- bulk checksum ---"
+          kubectl -n $NAMESPACE exec restart-writer -- md5sum -c /data/checksum
+
+          echo "--- ledger contiguity (no acked-write loss) ---"
+          GAPS=$(kubectl -n $NAMESPACE exec restart-writer -- \
+            awk 'NR>1 && $1 != prev+1 {print "GAP", prev, "->", $1} {prev=$1}' /data/ledger)
+          if [ -n "$GAPS" ]; then
+            echo "ERROR: ledger has gaps:"
+            echo "$GAPS"
+            exit 1
+          fi
+          SEQ1=$(kubectl -n $NAMESPACE exec restart-writer -- tail -n 1 /data/ledger | cut -d' ' -f1)
+          echo "OK: ledger contiguous through seq $SEQ1"
+
+          echo "--- writer still making progress ---"
+          sleep 3
+          SEQ2=$(kubectl -n $NAMESPACE exec restart-writer -- tail -n 1 /data/ledger | cut -d' ' -f1)
+          if [ "$SEQ2" -le "$SEQ1" ]; then
+            echo "ERROR: writer stopped appending (seq stuck at $SEQ1)"
+            exit 1
+          fi
+          echo "OK: writer advancing ($SEQ1 -> $SEQ2)"
+          echo "PASS: a replica's spdk-tgt restart kept the leg in the raid"
+  - name: 05-cleanup
+    try:
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: Pod
+          name: restart-writer
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          name: restart-pvc
+    - delete:
+        ref:
+          apiVersion: storage.k8s.io/v1
+          kind: StorageClass
+          name: flint-restart-2r
