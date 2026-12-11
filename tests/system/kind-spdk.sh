@@ -24,8 +24,17 @@
 # (`losetup -f --show <file>`); CONFIRM_WIPE is then the backing file's
 # path, and the loop device is the caller's to detach. On a host shared
 # with other work, NODE_MEMORY caps each kind node's container and
-# NODE_CPU_SHARES weights its CPU (`docker update`). Not a cpuset: spdk_tgt
-# takes SPDK's default reactor mask, CPU 0, and fails outside it.
+# NODE_CPU_SHARES weights its CPU (`docker update`). Not a cpuset: each
+# node's spdk_tgt is pinned to a core of its own (below), and fails
+# outside it.
+#
+# One core per SPDK target (SPDK_CORES=own, the default): node i's reactor
+# polls core i+1 (wrapping over the host's cores, never core 0). With
+# SPDK's default mask every node's target busy-polled core 0 and the three
+# time-shared it, so a remote replica leg waited on two of them in turn:
+# 2026-12-11 on the box, a 2-replica volume's fsync took 66-69 ms (RWO)
+# and 210 ms (RWX), 3.1 and 8.8 ms with a core each. SPDK_CORES=shared
+# keeps the default mask.
 #
 # Env: DISK (required, e.g. /dev/nvme1n1)  CONFIRM_WIPE (required: the
 #      disk's serial, from `lsblk -dno SERIAL $DISK`; a loop device's
@@ -39,6 +48,7 @@
 #      KIND_NODE_IMAGE (kindest/node:v1.34.0)  REPORT_DIR (unset)
 #      NODE_MEMORY (unset, e.g. 8g)  NODE_CPU_SHARES (unset, e.g. 205)
 #      SYS_RW (0; 1 = each node's /sys read-write, see the node loop)
+#      SPDK_CORES (own; shared = every target on SPDK's default core 0)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -212,7 +222,18 @@ for n in $(kind get nodes --name "$CLUSTER"); do
   docker exec "$n" test -b "/dev/$VG/$n" || fail "$n does not see /dev/$VG/$n"
 done
 
-step "helm install flint-csi (SPDK kindMode on /dev/$VG/<node>, image tag $TAG)"
+# node:core for each node's SPDK reactor; cores 1..(nproc-1), wrapping.
+CORE_MAP=""
+if [ "${SPDK_CORES:-own}" = own ]; then
+  NCPU=$(nproc)
+  [ "$NCPU" -ge 2 ] || fail "SPDK_CORES=own needs at least 2 CPUs (have $NCPU); set SPDK_CORES=shared"
+  i=0
+  for n in $NODE_NAMES; do
+    CORE_MAP="${CORE_MAP:+$CORE_MAP;}$n:$((1 + i % (NCPU - 1)))"
+    i=$((i + 1))
+  done
+fi
+step "helm install flint-csi (SPDK kindMode on /dev/$VG/<node>, image tag $TAG, reactor cores: ${CORE_MAP:-shared, default core 0})"
 helm upgrade --install flint-csi "$ROOT/flint-csi-driver-chart" \
   --namespace flint-system --create-namespace \
   --set images.registry="localhost:${REG_PORT}" \
@@ -221,6 +242,7 @@ helm upgrade --install flint-csi "$ROOT/flint-csi-driver-chart" \
   --set spdkTarget.kindMode.image.tag="$TAG" \
   --set spdkTarget.kindMode.virtualDisk.device="/dev/$VG/%NODE%" \
   --set spdkTarget.kindMode.interruptMode=false \
+  --set-string "spdkTarget.kindMode.coreByNode=$CORE_MAP" \
   --set spdkTarget.hugepages.enabled=false \
   --set dashboard.enabled=false \
   --set storageClass.parameters.nfsEmptyDir=false \
@@ -229,10 +251,16 @@ helm upgrade --install flint-csi "$ROOT/flint-csi-driver-chart" \
 kubectl -n flint-system wait --for=condition=Ready pod -l app=flint-csi-node --timeout=300s
 kubectl -n flint-system wait --for=condition=Ready pod -l app=flint-csi-controller --timeout=180s
 
-step "every SPDK target opened its volume"
+step "every SPDK target opened its volume${CORE_MAP:+ and polls its own core}"
 for p in $(kubectl -n flint-system get pods -l app=flint-csi-node -o name); do
   kubectl -n flint-system logs "$p" -c spdk-tgt | grep -E "Disk ready: .*device-backed" ||
     fail "$p: no device-backed disk in its spdk-tgt log"
+  if [ -n "$CORE_MAP" ]; then
+    node=$(kubectl -n flint-system get "$p" -o jsonpath='{.spec.nodeName}')
+    want=$(echo "$CORE_MAP" | tr ';' '\n' | awk -F: -v n="$node" '$1 == n {print $2}')
+    kubectl -n flint-system logs "$p" -c spdk-tgt | grep -E "Reactor started on core $want\b" ||
+      fail "$p ($node): its reactor is not on core $want"
+  fi
 done
 
 step "pods run the images under test"

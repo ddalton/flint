@@ -23,6 +23,14 @@ covered by the stability guarantee.
   rejoins only when the raid is next assembled. The driver now passes it
   (below). SPDK v26.09 refuses `""`; any request that names every base bdev
   behaves as before.
+- Chart, kind mode only: `spdkTarget.kindMode.coreByNode` (`node:core;…`)
+  gives each kind node's SPDK target a core of its own, and
+  `tests/system/kind-spdk.sh` sets it (`SPDK_CORES=shared` keeps the old
+  behavior). Without it every node's target polled core 0 of the one host
+  and they shared it: on the test box a 2-replica volume's fsync took
+  66-69 ms (ReadWriteOnce) and 210 ms (ReadWriteMany), against 3.1 and
+  8.8 ms with a core each. Production clusters run one target per host and
+  are not affected.
 
 ### Changed
 

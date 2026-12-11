@@ -1199,6 +1199,12 @@ spdkTarget:
     # replica leg, no cross-node RWO reader. Set false (polling, as in
     # production) for multi-node tests; tests/system/kind-spdk.sh does.
     interruptMode: true
+    # A core for each node's reactor: "node:core;node:core" (kind-spdk.sh
+    # sets it from the cluster's nodes). Empty: every node's spdk_tgt takes
+    # SPDK's default mask 0x1, so with polling all of them spin core 0 of
+    # the one host and time-share it; a remote replica leg then waits on two
+    # of them in turn. A node not listed keeps the default.
+    coreByNode: ""
     # SPDK DPDK EAL memory allocation in MB (passed as -s flag)
     # Must be large enough for: iobuf pools (~170MB) + virtual disk + subsystem overhead
     spdkMemoryMB: 2048
