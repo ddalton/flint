@@ -1,0 +1,116 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/v0.2.15/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rwx-replicated
+spec:
+  steps:
+  - name: 00-setup
+    try:
+    - apply:
+        file: 00-setup.yaml
+    - assert:
+        file: 00-assert.yaml
+  - name: 01-shared
+    try:
+    - apply:
+        file: 01-pods.yaml
+    # Each pod writes 64 MiB and 500 files, then reads and checks the
+    # other's, from another node. A pod that fails says which check.
+    - script:
+        shell: bash
+        timeout: 1500s
+          # (a 2-replica RWX volume is slow on kind: see the README)
+        content: |
+          #!/bin/bash
+          for _ in $(seq 1 720); do
+            for p in rwx2-a rwx2-b; do
+              if [ "$(kubectl -n $NAMESPACE get pod $p -o jsonpath='{.status.phase}')" = "Failed" ]; then
+                echo "ERROR: $p failed:"; kubectl -n $NAMESPACE logs $p; exit 1
+              fi
+            done
+            n=$(kubectl -n $NAMESPACE get pods rwx2-a rwx2-b \
+              -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -c Succeeded)
+            [ "$n" = 2 ] && break
+            sleep 2
+          done
+          for p in rwx2-a rwx2-b; do kubectl -n $NAMESPACE logs $p; done
+    - assert:
+        file: 01-assert.yaml
+    # The claim is NFS-served from one of its two replica nodes.
+    - script:
+        shell: bash
+        content: |
+          #!/bin/bash
+          PV=$(kubectl -n $NAMESPACE get pvc rwx2-pvc -o jsonpath='{.spec.volumeName}')
+          attrs=$(kubectl get pv $PV -o json | jq -c '.spec.csi.volumeAttributes')
+          enabled=$(echo "$attrs" | jq -r '.["nfs.chert.us/enabled"] // ""')
+          nodes=$(echo "$attrs" | jq -r '.["nfs.chert.us/replica-nodes"] // ""')
+          server=$(kubectl -n flint-system get pod flint-nfs-$PV -o jsonpath='{.spec.nodeName}')
+          echo "PV=$PV nfs enabled=$enabled replica nodes=$nodes server on=$server"
+          [ "$enabled" = true ] || { echo "ERROR: nfs.chert.us/enabled is not true"; exit 1; }
+          [ "$(echo "$nodes" | tr ',' '\n' | grep -c .)" = 2 ] || { echo "ERROR: want 2 replica nodes"; exit 1; }
+          echo ",$nodes," | grep -q ",$server," || { echo "ERROR: the NFS server is not on a replica node"; exit 1; }
+    catch:
+    - script:
+        shell: bash
+        content: |
+          PV=$(kubectl -n $NAMESPACE get pvc rwx2-pvc -o jsonpath='{.spec.volumeName}')
+          echo "== $PV attributes: $(kubectl get pv $PV -o jsonpath='{.spec.csi.volumeAttributes}')"
+          echo "== sync state: $(kubectl get pv $PV -o json | jq -r '.metadata.annotations["disk.chert.us/replica-sync-state"]')"
+          kubectl -n flint-system get pod flint-nfs-$PV -o wide
+          kubectl -n flint-system describe pod flint-nfs-$PV | sed -n '/^Events:/,$p' | tail -12
+          echo "== NFS server log"; kubectl -n flint-system logs flint-nfs-$PV --all-containers --tail=40
+          kubectl get volumeattachments -o json | jq -r --arg pv "$PV" \
+            '.items[] | select(.spec.source.persistentVolumeName == $pv or .spec.source.persistentVolumeName == ("flint-nfs-pv-" + $pv))
+             | "VA \(.spec.source.persistentVolumeName) on \(.spec.nodeName) attached=\(.status.attached) \(.status.attachError.message // "")"'
+          CTL=$(kubectl -n flint-system get pod -l app=flint-csi-controller -o name | head -1)
+          echo "== controller"; kubectl -n flint-system logs $CTL -c flint-csi-controller | grep "$PV" | tail -40
+    - podLogs:
+        name: rwx2-a
+    - podLogs:
+        name: rwx2-b
+  - name: 02-in-sync
+    try:
+    # Both legs took the writes: the volume's two replicas are in sync.
+    - script:
+        shell: bash
+        timeout: 180s
+        content: |
+          #!/bin/bash
+          PV=$(kubectl -n $NAMESPACE get pvc rwx2-pvc -o jsonpath='{.spec.volumeName}')
+          st=""
+          for _ in $(seq 1 60); do
+            st=$(kubectl get pv $PV -o json | jq -c '.metadata.annotations["disk.chert.us/replica-sync-state"] | fromjson? | [.replicas[] | {node_name, sync_state}]')
+            if [ "$(echo "$st" | jq -r '[.[] | select(.sync_state == "in_sync")] | length' 2>/dev/null)" = 2 ]; then
+              echo "OK: both replicas in sync: $st"; exit 0
+            fi
+            sleep 2
+          done
+          echo "ERROR: want 2 replicas in_sync, have: $st"
+          exit 1
+  - name: 03-delete
+    try:
+    # Deleting the claim deletes the volume and its NFS server's backing PV.
+    - script:
+        shell: bash
+        timeout: 480s
+        content: |
+          #!/bin/bash
+          PV=$(kubectl -n $NAMESPACE get pvc rwx2-pvc -o jsonpath='{.spec.volumeName}')
+          kubectl -n $NAMESPACE delete pod rwx2-a rwx2-b --wait=true --timeout=180s
+          kubectl -n $NAMESPACE delete pvc rwx2-pvc --wait=false
+          left=""
+          for _ in $(seq 1 150); do
+            left=""
+            for pv in $PV flint-nfs-pv-$PV; do kubectl get pv $pv >/dev/null 2>&1 && left="$left $pv"; done
+            if [ -z "$left" ]; then echo "OK: $PV and its backing PV are deleted"; exit 0; fi
+            sleep 2
+          done
+          echo "ERROR: PV(s) still there 300 s after the claim was deleted:$left"
+          for pv in $left; do
+            kubectl get pv $pv -o jsonpath='{.metadata.name}{" "}{.status.phase}{" "}{.metadata.finalizers}{"\n"}'
+            kubectl get events -A --field-selector involvedObject.name=$pv \
+              -o jsonpath='{range .items[*]}{.reason}{": "}{.message}{"\n"}{end}' | tail -3 | cut -c1-400
+          done
+          exit 1

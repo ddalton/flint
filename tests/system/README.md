@@ -39,7 +39,7 @@ tests/system/
 │   │   ├── 01-pvc.yaml  01-assert.yaml  02-writer-pod.yaml  02-assert.yaml
 │   │   └── 04-reader-pod.yaml  04-assert.yaml
 │   ├── ephemeral-inline/  multi-replica/  pvc-clone/  pvc-clone-replicated/
-│   ├── rox-cross-node-reader/  rox-multi-pod/  rwx-restore-clone/
+│   ├── rox-cross-node-reader/  rox-multi-pod/  rwx-replicated/  rwx-restore-clone/
 │   └── rwx-single-replica/  snapshot-restore/  snapshot-restore-retry/  volume-expansion/
 ├── tests-nfs-only/                 # no-SPDK suite (StorageClass `flint-nfs`)
 │   └── ephemeral-inline/  rwo-pvc-migration/  rwx-single-replica/  volume-expansion/
