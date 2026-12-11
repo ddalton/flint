@@ -38,8 +38,9 @@ tests/system/
 │   │   ├── chainsaw-test.yaml      # the steps, in order
 │   │   ├── 01-pvc.yaml  01-assert.yaml  02-writer-pod.yaml  02-assert.yaml
 │   │   └── 04-reader-pod.yaml  04-assert.yaml
-│   ├── ephemeral-inline/  multi-replica/  pvc-clone/  rox-multi-pod/
-│   └── rwx-single-replica/  snapshot-restore/  volume-expansion/
+│   ├── ephemeral-inline/  multi-replica/  pvc-clone/  pvc-clone-replicated/
+│   ├── rox-cross-node-reader/  rox-multi-pod/  rwx-restore-clone/
+│   └── rwx-single-replica/  snapshot-restore/  snapshot-restore-retry/  volume-expansion/
 ├── tests-nfs-only/                 # no-SPDK suite (StorageClass `flint-nfs`)
 │   └── ephemeral-inline/  rwo-pvc-migration/  rwx-single-replica/  volume-expansion/
 ├── tests-nfs-krb5/rwx-krb5/        # Kerberos RWX (KRB5=1)

@@ -1,0 +1,32 @@
+# Two ReadWriteMany claims with a data source: one restored from the
+# snapshot, one cloned from the source claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rwxr-restored
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: flint
+  dataSource:
+    name: rwxr-snap
+    kind: VolumeSnapshot
+    apiGroup: snapshot.storage.k8s.io
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rwxr-cloned
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: flint
+  dataSource:
+    name: rwxr-source
+    kind: PersistentVolumeClaim
+  resources:
+    requests:
+      storage: 1Gi
