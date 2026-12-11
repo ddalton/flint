@@ -7,10 +7,20 @@ full redundancy **without touching the workload**.
 ## What it exercises
 
 1. A 2-replica volume serves a continuously fsync-ing writer.
-2. The spdk-tgt on a **non-consumer** replica node is killed (`kill 1` in the
-   node DS sidecar) — the raid degrades to 1/2 but keeps serving.
+2. The spdk_tgt on a **non-consumer** replica node is frozen (`SIGSTOP` in
+   the node DS sidecar). The consumer's command watchdog (30 s) resets the
+   leg's controller, the reconnect cannot complete, and after the I/O-fail
+   bound (20 s) the raid degrades to 1/2 but keeps serving.
 3. The consumer-side health monitor marks the replica `stale`
-   (`ReplicaStale`, ~60s tick).
+   (`ReplicaStale`, ~50 s after the freeze). Only then is the frozen
+   spdk_tgt `SIGKILL`ed, so its container restarts with its data. It is
+   never resumed, because a resumed target would still execute the
+   commands queued in its sockets, which the consumer has already counted
+   as failed. A plain restart (`kill 1`) does not reliably make a replica
+   stale: the node agent's 60 s monitor pass re-exports the replica leg
+   0-60 s after the restart, and when that lands inside the I/O-fail
+   bound no I/O fails and the replica correctly stays `in_sync` (about
+   one restart in three).
 4. Catch-up rebuilds it incrementally from epoch snapshots
    (`ReplicaCatchupStarted`, or `ReplicaFullBuildStarted` when the volume is
    younger than the T_back safety margin — both are valid here), chases to
@@ -25,11 +35,14 @@ full redundancy **without touching the workload**.
 - ≥ 2 workers with initialized flint storage (the 2 replicas must land on
   different nodes so a non-consumer leg exists).
 - `jq` on the test runner.
+- spdk_tgt running as a **child** of the sidecar's PID 1 (kindMode, or the
+  ublk backend): a signal sent from inside the container cannot stop a
+  PID 1. Step 03 checks this and fails with a clear message.
 - spdk-tgt image with the raid `skip_rebuild` patch set (any release ≥ 1.4.0).
 
 ## Cluster impact — run isolated
 
-- Killing spdk-tgt degrades **every** volume with a leg or consumer on the
+- Freezing spdk-tgt degrades **every** volume with a leg or consumer on the
   target node. This suite runs with `parallel: 1` in its own suite file
   (`chainsaw-replica-rebuild.yaml`) and must not run against a cluster
   carrying unrelated live volumes — same isolation contract as

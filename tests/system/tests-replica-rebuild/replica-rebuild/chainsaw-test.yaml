@@ -127,8 +127,45 @@ spec:
             exit 1
           fi
 
-          echo "=== killing spdk-tgt on $TARGET ($NODEPOD) ==="
-          kubectl -n flint-system exec $NODEPOD -c spdk-tgt -- kill 1
+          # FREEZE the target's spdk_tgt (SIGSTOP), wait for the consumer to
+          # drop the leg, and only then KILL it. A plain restart (`kill 1`)
+          # is a race: the sidecar is back in ~2 s, and the node agent's
+          # 60 s monitor pass (reconcile_replica_targets) re-exports the
+          # replica leg 0-60 s later, wherever that pass's phase falls.
+          # When it lands inside the leg's I/O-fail bound
+          # (fast_io_fail_timeout_sec, 20 s), no I/O ever fails, the raid
+          # never drops the leg, and the replica correctly stays in_sync:
+          # about one restart in three, which the nightly saw as "never
+          # marked stale".
+          # A frozen target cannot re-export: the consumer's command
+          # watchdog (30 s) resets the controller, the reconnect cannot
+          # complete, and after the fail bound the raid drops the leg —
+          # stale in ~50 s plus the monitor's next pass.
+          # SIGKILL, never SIGCONT: a resumed target would still execute
+          # commands queued in its sockets that the consumer already
+          # counted as failed.
+          tgt() { kubectl -n flint-system exec $NODEPOD -c spdk-tgt -- "$@"; }
+          SPID=$(tgt pgrep -f '(^|/)spdk_tgt( |$)' | tr '\n' ' ' | xargs)
+          case "$SPID" in
+            ''|*' '*) echo "ERROR: want exactly one spdk_tgt in $NODEPOD, found '$SPID'"; exit 1 ;;
+            1) echo "ERROR: spdk_tgt is PID 1 in $NODEPOD: a signal from inside the container cannot stop it; this test needs a chart whose spdk-tgt runs it as a child (kindMode, ublk)"; exit 1 ;;
+          esac
+          # Every exit from here on, failures included, kills the frozen
+          # process: a target left stopped would hang the cleanup's
+          # PVC delete and every later test.
+          trap 'echo "=== killing the frozen spdk_tgt (pid $SPID) on $TARGET ==="; tgt kill -KILL $SPID || true' EXIT
+          echo "=== freezing spdk_tgt (pid $SPID) on $TARGET ($NODEPOD) ==="
+          tgt kill -STOP $SPID
+          # The group stop reaches every thread asynchronously: poll briefly.
+          for _ in 1 2 3 4 5; do
+            STATE=$(tgt grep '^State:' /proc/$SPID/status | awk '{print $2}')
+            [ "$STATE" = "T" ] && break
+            sleep 1
+          done
+          if [ "$STATE" != "T" ]; then
+            echo "ERROR: spdk_tgt (pid $SPID) did not stop: State=$STATE"
+            exit 1
+          fi
 
           echo "=== waiting for the replica on $TARGET to be marked stale ==="
           DEADLINE=$(( $(date +%s) + 150 ))
@@ -143,7 +180,7 @@ spec:
             fi
             sleep 5
           done
-          echo "ERROR: replica on $TARGET was never marked stale (detection is a ~60s monitor tick)"
+          echo "ERROR: replica on $TARGET was never marked stale with its spdk_tgt frozen for 150 s (expected ~50 s: 30 s command watchdog + 20 s I/O-fail bound)"
           exit 1
   - name: 04-wait-rebuild
     try:
