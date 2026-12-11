@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rwxr-source
+status:
+  phase: Bound
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwxr-writer
+status:
+  phase: Succeeded
