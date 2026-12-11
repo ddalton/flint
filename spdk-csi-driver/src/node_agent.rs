@@ -3568,7 +3568,20 @@ impl NodeAgent {
     /// (drills 1.9b/1.15). The durable truth outlives the pod: an attached
     /// VolumeAttachment plus the PV's volumeAttributes say exactly which
     /// exports this node must serve. Convergent and idempotent; runs at
-    /// startup and from the 60s monitor loop. Multi-replica exports are
+    /// startup and from the 60s monitor loop.
+    ///
+    /// The VA says which node CONSUMES a volume, not that the volume is
+    /// staged there now: it stays attached through NodeUnstage, until the
+    /// attach/detach controller runs ControllerUnpublish after the unstage
+    /// returns. A pass that rebuilt the consumer side on the VA alone
+    /// raced the unstage it overlapped and rebuilt the chain the unstage
+    /// had just torn down — for a remote volume an SPDK initiator still
+    /// connected to the storage node's export, whose live controller made
+    /// guarded_destroy refuse the volume's delete for good (the PV stayed
+    /// Released; kind 2026-12-11, the volume rwo-pvc-migration hands from
+    /// one node to another). Consumer-side rebuilds therefore pass
+    /// [`Self::consumer_rebuild_gate`]: the volume's lock, free now, and a
+    /// live stage of it here. Multi-replica exports are
     /// owned by reconcile_replica_targets; RWX PVs by the NFS liveness
     /// reconciler (their block export belongs to the synthetic backing PV,
     /// which this pass handles like any other single-replica PV).
@@ -3752,6 +3765,9 @@ impl NodeAgent {
                     // ublks_max), so match live disks by BACKING BDEV; the
                     // PV annotation is the id's persistent record.
                     desired_ublk.insert(lvol_uuid.clone());
+                    let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                        continue;
+                    };
                     if let Some((id, bdev)) = ublk_disks
                         .as_ref()
                         .and_then(|l| l.iter().find(|(_, b)| b.as_str() == lvol_uuid.as_str()))
@@ -3795,6 +3811,9 @@ impl NodeAgent {
                     continue;
                 }
                 // Loopback export consumed by the local kernel initiator.
+                let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                    continue;
+                };
                 if Self::export_satisfied(sub, None, &local_ip, fencing.then_some(&own_host)) {
                     // Healthy — just make sure the loss-detector owns it
                     // (covers agent-only restarts where seed already ran,
@@ -3899,6 +3918,9 @@ impl NodeAgent {
                     let controller_name = crate::identity::initiator_controller_name(&nqn);
                     let expected_bdev = format!("{}n1", controller_name);
                     desired_ublk.insert(expected_bdev.clone());
+                    let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                        continue;
+                    };
                     let served = ublk_disks
                         .as_ref()
                         .and_then(|l| l.iter().find(|(_, b)| b.as_str() == expected_bdev))
@@ -3944,6 +3966,9 @@ impl NodeAgent {
                 if Self::export_satisfied(sub, None, &local_ip, fencing.then_some(&own_host)) {
                     continue;
                 }
+                let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                    continue;
+                };
                 match self.rehydrate_remote_consumer_chain(&nqn, storage_node).await {
                     Ok(()) => {
                         warn!(nqn = %nqn, storage_node = %storage_node,
@@ -5596,6 +5621,76 @@ impl NodeAgent {
             pv_name,
             volume_handle,
         )
+    }
+
+    /// The rehydration pass's gate for rebuilding `volume_handle`'s
+    /// CONSUMER side on this node (its loopback export, its remote
+    /// initiator chain, its ublk disk, and the registry entries that make
+    /// the fast detectors rebuild them): the volume's lock, taken without
+    /// waiting and held across the rebuild, and a live stage of the volume
+    /// here ([`Self::stage_is_live`]). `None` = leave the volume this tick.
+    ///
+    /// The lock keeps the pass out of a NodeStage or NodeUnstage in
+    /// flight. The live stage covers the time after an unstage returns and
+    /// before its VolumeAttachment goes: the stage's mount is gone from the
+    /// moment NodeUnstage unmounts it, while kubelet's `vol_data.json`
+    /// record ([`Self::is_staged_here`]) is still on disk until kubelet
+    /// removes it after the unstage returns. What the pass exists for
+    /// still passes: after a csi-node pod restart the kernel keeps the
+    /// stage's mount (its session reconnect-looping toward the export this
+    /// pass rebuilds), and nothing holds the lock.
+    fn consumer_rebuild_gate(
+        volume_id: &str,
+        volume_handle: &str,
+    ) -> Option<crate::node_volume_locks::VolumeGuard> {
+        let Some(guard) = crate::node_volume_locks::try_acquire(
+            &crate::identity::StorageId::of_handle(volume_handle),
+        ) else {
+            info!(volume_id, "[REHYDRATE] a stage or unstage holds the volume — leaving its consumer side to it this tick");
+            return None;
+        };
+        if !Self::stage_is_live(volume_id, volume_handle) {
+            info!(volume_id,
+                  "[REHYDRATE] the VolumeAttachment names this node but no stage of the volume is mounted here — \
+                   not rebuilding its consumer side");
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Whether `volume_handle` has a LIVE stage on this node: a path
+    /// kubelet records for its stage ([`Self::staged_paths_under`]: a
+    /// filesystem volume's `globalmount`, a raw block volume's staged
+    /// device file) is a mount in this process's mount table. Read from
+    /// `/proc/self/mountinfo`, which never touches the mounted filesystem,
+    /// so a dead device cannot hang the pass. A table that cannot be read
+    /// counts as no live stage, loudly: the rebuild waits for a tick that
+    /// can see.
+    fn stage_is_live(volume_id: &str, volume_handle: &str) -> bool {
+        let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(volume_id, error = %e, "[REHYDRATE] mount table unreadable — treating the volume as not staged here");
+                return false;
+            }
+        };
+        Self::stage_is_live_under(
+            std::path::Path::new("/var/lib/kubelet/plugins/kubernetes.io/csi"),
+            &mountinfo,
+            volume_handle,
+        )
+    }
+
+    /// [`Self::stage_is_live`] under kubelet's CSI plugin dir `csi_dir`,
+    /// against the mount table text `mountinfo`.
+    fn stage_is_live_under(csi_dir: &std::path::Path, mountinfo: &str, volume_handle: &str) -> bool {
+        let staged = Self::staged_paths_under(csi_dir, volume_handle);
+        staged
+            .globalmounts
+            .iter()
+            .chain(&staged.block_devices)
+            .filter_map(|p| p.to_str())
+            .any(|p| crate::mount_util::mount_at_in(mountinfo, p).is_some())
     }
 
     /// [`Self::is_staged_here`] under kubelet's CSI plugin dir `csi_dir`.
@@ -7649,5 +7744,60 @@ mod staged_here_tests {
         vol_data(&dir.path().join("volumeDevices/pv-a/data/vol_data.json"), "handle-a");
         assert_eq!(NodeAgent::staged_paths_under(dir.path(), "handle-a"), StagedPaths::default());
         assert_eq!(NodeAgent::staged_paths_under(dir.path(), "handle-z"), StagedPaths::default());
+    }
+
+    // The rehydration pass rebuilds a volume's consumer side only while
+    // its stage is LIVE: a path from `staged_paths_under` is a mount.
+
+    /// One `/proc/self/mountinfo` line mounting a filesystem at `at`.
+    fn mounted(at: &Path) -> String {
+        format!("812 29 259:7 / {} rw,relatime shared:401 - ext4 /dev/nvme3n1 rw\n", at.display())
+    }
+
+    /// The leaked volume of 2026-12-11: NodeUnstage has unmounted the
+    /// globalmount while kubelet's record of the stage is still on disk
+    /// (kubelet removes it after the unstage returns), and the
+    /// VolumeAttachment is still attached. Staged by the record, not live.
+    #[test]
+    fn a_stage_whose_globalmount_is_unmounted_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        vol_data(&dir.path().join("disk.csi.chert.us/0f3c9a/vol_data.json"), "handle-a");
+        let gm = dir.path().join("disk.csi.chert.us/0f3c9a/globalmount");
+        assert!(NodeAgent::is_staged_under(dir.path(), "pv-a", "handle-a"), "kubelet's record is there");
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), "", "handle-a"), "nothing is mounted");
+        assert!(NodeAgent::stage_is_live_under(dir.path(), &mounted(&gm), "handle-a"), "mounted, it is live");
+    }
+
+    /// Another volume's mounted stage does not make this one live.
+    #[test]
+    fn a_neighbours_mounted_stage_is_not_this_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        vol_data(&dir.path().join("disk.csi.chert.us/0f3c9a/vol_data.json"), "handle-a");
+        vol_data(&dir.path().join("disk.csi.chert.us/7be210/vol_data.json"), "handle-b");
+        let table = mounted(&dir.path().join("disk.csi.chert.us/7be210/globalmount"));
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), &table, "handle-a"));
+        assert!(NodeAgent::stage_is_live_under(dir.path(), &table, "handle-b"));
+    }
+
+    /// A raw block volume's stage is live while NodeStage's bind of the
+    /// device onto the staged device file is in place.
+    #[test]
+    fn a_block_stage_is_live_while_its_device_is_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("volumeDevices/staging/pv-a")).unwrap();
+        vol_data(&dir.path().join("volumeDevices/pv-a/data/vol_data.json"), "handle-a");
+        let dev = dir.path().join("volumeDevices/staging/pv-a/flint-block-device");
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), "", "handle-a"), "no bind");
+        assert!(NodeAgent::stage_is_live_under(dir.path(), &mounted(&dev), "handle-a"), "bound");
+    }
+
+    /// A mount at a volume's old globalmount path is not a stage once
+    /// kubelet's record of it is gone: the record names the volume.
+    #[test]
+    fn a_mount_without_kubelets_record_is_not_a_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let gm = dir.path().join("disk.csi.chert.us/0f3c9a/globalmount");
+        std::fs::create_dir_all(&gm).unwrap();
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), &mounted(&gm), "handle-a"));
     }
 }
