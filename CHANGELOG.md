@@ -49,6 +49,27 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- A volume whose pod moved to another node could not be deleted: its PV
+  stayed `Released`, and every DeleteVolume failed with `guarded_destroy:
+  lvol is namespaced by subsystem … with live controller(s)`. The node
+  agent's export rehydration pass (every 60 s) rebuilds the consumer side
+  of each volume a VolumeAttachment names this node for, and a
+  VolumeAttachment stays attached through NodeUnstage and for seconds
+  after it, until the volume is detached. A pass in that time, for a volume
+  stored on another node, rebuilt what the unstage had torn down: an SPDK
+  initiator connected to the storage node's export, and a loopback export
+  for a kernel that had disconnected. Nothing removed them,
+  and the initiator's live controller kept the lvol from being deleted. The
+  pass now rebuilds a volume's consumer side (its loopback export, its
+  remote initiator chain, its ublk disk, and the detector entries that
+  rebuild them) only when it can take the volume's lock without waiting, so
+  never beside a NodeStage or NodeUnstage, and while a stage of the volume
+  is mounted on the node. After a csi-node pod restart, the case the pass
+  is for, the stage's mount is still there and it rebuilds as before. Found
+  on kind, where the replica-restart test refused to start because the
+  standard suite had left rwo-pvc-migration's volume behind. Without this
+  change the suite left it in 3 of 6 runs; with it, in none of 5.
+
 - A replica on a node whose spdk-tgt restarts keeps its place in the
   volume's raid instead of dropping out and being rebuilt. The node agent
   brought a restarted target's disks and local exports back within seconds,
