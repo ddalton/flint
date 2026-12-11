@@ -296,10 +296,23 @@ impl NodeAgent {
         // (ext4 remounted read-only; an NFS server lost its backing disk).
         // A restarted target re-creates its RPC socket, so a 1 s stat of
         // that file is a free restart signal: `tgt_restarted` wakes the
-        // discovery loop at once, and `baseline_back` then wakes the export
-        // loss-detector instead of leaving it to its 10 s tick.
+        // discovery loop at once, and once the target's disks are back
+        // `baseline_back` wakes the export loss-detector instead of leaving
+        // it to its 10 s tick, and `replicas_back` wakes the monitor's
+        // replica-export reconcile instead of leaving it to its 60 s tick.
+        //
+        // The second matters to the volumes this node holds a REPLICA of.
+        // Their consumers wait for the leg's export for the I/O-fail bound
+        // (fast_io_fail_timeout_sec, 20 s) and then drop it from the raid:
+        // the replica goes stale and is rebuilt by catch-up. Left to the
+        // 60 s tick, the export came back inside that bound only when the
+        // restart fell late in the tick's cycle, about one restart in
+        // three (kind probe, 2026-12-10: tick 5-14 s after the kill →
+        // re-exported, leg kept; 20 s or more → leg already dropped, the
+        // tick skips a stale replica, catch-up rebuilds it).
         let tgt_restarted = Arc::new(tokio::sync::Notify::new());
         let baseline_back = Arc::new(tokio::sync::Notify::new());
+        let replicas_back = Arc::new(tokio::sync::Notify::new());
         let watch_path = self.spdk_socket_path.trim_start_matches("unix://").to_string();
         let watch_wake = tgt_restarted.clone();
         let restart_watch_task = tokio::spawn(async move {
@@ -320,6 +333,7 @@ impl NodeAgent {
         let disk_service = self.disk_service.clone();
         let discovery_wake = tgt_restarted.clone();
         let discovery_done = baseline_back.clone();
+        let discovery_replicas_back = replicas_back.clone();
         let discovery_task = tokio::spawn(async move {
             let mut discovery_interval = interval(Duration::from_secs(30));
             // Storage-baseline reconcile (phase-6 yield): a lone spdk-tgt
@@ -329,7 +343,7 @@ impl NodeAgent {
             // container didn't restart. Detect the collapse (disks were
             // seen, now none) and re-run full discovery with
             // auto-recovery, which re-attaches initialized disks and
-            // reloads the lvstore; the 60s reconcile then re-exports.
+            // reloads the lvstore, then wake both re-export paths.
             let mut last_disk_count: Option<usize> = None;
             loop {
                 let woken = tokio::select! {
@@ -367,6 +381,7 @@ impl NodeAgent {
                                     );
                                     last_disk_count = Some(recovered.len());
                                     discovery_done.notify_one();
+                                    discovery_replicas_back.notify_one();
                                 }
                                 Err(e) => {
                                     error!(error = %e, "[DISK_DISCOVERY] Baseline recovery failed");
@@ -375,6 +390,17 @@ impl NodeAgent {
                             break;
                         }
                         last_disk_count = Some(disks.len());
+                        // A restarted target that came back WITH its disks
+                        // (kind mode's entrypoint re-creates its own; a
+                        // restart can also outrun the collapse check):
+                        // nothing collapsed, but its exports are gone all
+                        // the same. Wake both re-export paths now.
+                        if woken && !disks.is_empty() {
+                            info!(disk_count = disks.len(),
+                                  "[TGT_RESTART] restarted target has its disks — waking the re-export paths");
+                            discovery_done.notify_one();
+                            discovery_replicas_back.notify_one();
+                        }
                         debug!(disk_count = disks.len(), "[DISK_DISCOVERY] Found disks on node");
                         for disk in &disks {
                             debug!(
@@ -404,6 +430,7 @@ impl NodeAgent {
         // monitor surfaces degraded raids to the PV (annotation + event) —
         // previously a dead raid leg was invisible to the control plane.
         let monitor_agent = Arc::new(self.clone());
+        let monitor_replicas_back = replicas_back.clone();
         let monitor_task = tokio::spawn(async move {
             let mut monitor_interval = interval(Duration::from_secs(60));
             // Contract R5: each sub-pass runs under its own budget so one
@@ -465,7 +492,25 @@ impl NodeAgent {
             // First tick fires immediately; startup already reconciled.
             monitor_interval.tick().await;
             loop {
-                monitor_interval.tick().await;
+                let woken = tokio::select! {
+                    _ = monitor_interval.tick() => false,
+                    _ = monitor_replicas_back.notified() => true,
+                };
+                if woken {
+                    // A restarted spdk-tgt has its disks back: re-export the
+                    // replica legs it serves now, while their consumers are
+                    // still holding I/O for them, instead of at the next
+                    // tick. Only this pass: the rest of the chain keeps its
+                    // cadence. It runs in this loop, never beside the tick's
+                    // own run of it, so its phantom-raid hygiene never races
+                    // itself. Examine first: the restarted target loads its
+                    // lvstore asynchronously, and a leg whose lvol is not
+                    // registered yet is skipped ("Local lvol not found").
+                    info!("[TGT_RESTART] re-exporting this node's replica legs now, not at the next monitor tick");
+                    bounded_local_pass!("wait_for_examine", monitor_agent.wait_for_examine());
+                    bounded_pass!("reconcile_replica_targets", monitor_agent.reconcile_replica_targets());
+                    continue;
+                }
                 bounded_pass!("reconcile_replica_targets", monitor_agent.reconcile_replica_targets());
                 bounded_local_pass!("check_store_health", monitor_agent.check_store_health(&mut store_strikes));
                 bounded_pass!("rehydrate_exports", monitor_agent.rehydrate_exports_from_ground_truth());
@@ -4154,6 +4199,15 @@ impl NodeAgent {
             }
         }
         Ok(())
+    }
+
+    /// Returns once this node's spdk-tgt has finished examining its bdevs,
+    /// so an lvstore it is loading has registered its lvols.
+    async fn wait_for_examine(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.disk_service
+            .call_spdk_rpc(&serde_json::json!({ "method": "bdev_wait_for_examine" }))
+            .await
+            .map(|_| ())
     }
 
     async fn reconcile_replica_targets(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

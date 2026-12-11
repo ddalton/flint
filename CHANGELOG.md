@@ -49,6 +49,14 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- A replica on a node whose spdk-tgt restarts keeps its place in the
+  volume's raid instead of dropping out and being rebuilt. The node agent
+  brought a restarted target's disks and local exports back within seconds,
+  but re-exported the replicas it serves to other nodes only on its next
+  60-second pass. A consumer drops a replica it cannot reach for 20 seconds,
+  so about two restarts in three left each such volume degraded until
+  catch-up had rebuilt the replica. The agent now re-exports them as soon as
+  the restarted target's disks are back.
 - A PVC clone of a replicated volume (`numReplicas` > 1) is created instead
   of refused with FAILED_PRECONDITION. The driver snapshots the source on
   each in-sync replica, restores the clone from that snapshot with the

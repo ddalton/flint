@@ -16,11 +16,10 @@ full redundancy **without touching the workload**.
    spdk_tgt `SIGKILL`ed, so its container restarts with its data. It is
    never resumed, because a resumed target would still execute the
    commands queued in its sockets, which the consumer has already counted
-   as failed. A plain restart (`kill 1`) does not reliably make a replica
-   stale: the node agent's 60 s monitor pass re-exports the replica leg
-   0-60 s after the restart, and when that lands inside the I/O-fail
-   bound no I/O fails and the replica correctly stays `in_sync` (about
-   one restart in three).
+   as failed. A plain restart (`kill 1`) does not make a replica stale:
+   the node agent re-exports a restarted target's replica legs as soon as
+   its disks are back, inside the I/O-fail bound, so no I/O fails and the
+   replica correctly stays `in_sync`.
 4. Catch-up rebuilds it incrementally from epoch snapshots
    (`ReplicaCatchupStarted`, or `ReplicaFullBuildStarted` when the volume is
    younger than the T_back safety margin — both are valid here), chases to
