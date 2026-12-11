@@ -1,0 +1,157 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwx2-a
+  labels:
+    rwx2-pair: rwx2-pvc
+spec:
+  restartPolicy: Never
+  # REQUIRED: the two pods on two nodes, so they are two NFS clients of one
+  # share, each reading what the other wrote.
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              rwx2-pair: rwx2-pvc
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: peer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          me=a; other=b
+          m=$(grep ' /data ' /proc/mounts)
+          echo "$me on $NODE: mount: $m"
+          case "$(echo "$m" | cut -d' ' -f3)" in
+            nfs*) ;;
+            *) echo "FAIL $me: /data is not an NFS mount"; exit 1 ;;
+          esac
+          # 64 MiB of random data with its checksum, then 500 small files,
+          # each phase timed: on kind, a 2-replica RWX volume took 457 s for
+          # 200 MB + 2000 files where a 1-replica one took 74 s (2026-12-11).
+          t0=$(date +%s)
+          if ! dd if=/dev/urandom of=/data/big-$me bs=1M count=64 2>/dev/null; then
+            echo "FAIL $me: writing big-$me"; exit 1
+          fi
+          (cd /data && md5sum big-$me > big-$me.md5)
+          t1=$(date +%s)
+          mkdir -p /data/small-$me
+          for n in $(seq 1 500); do
+            echo "$me $n" > /data/small-$me/f$n || { echo "FAIL $me: writing small-$me/f$n"; exit 1; }
+          done
+          sync
+          t2=$(date +%s)
+          echo "$me wrote 64 MiB in $((t1 - t0)) s, 500 files in $((t2 - t1)) s"
+          echo done > /data/done-$me
+          # done-$other is written after the other pod's files are closed:
+          # close-to-open, so its data reads whole once done-$other shows.
+          for i in $(seq 1 300); do
+            if [ -f /data/done-$other ]; then
+              if ! (cd /data && md5sum -c big-$other.md5 >/dev/null 2>&1); then
+                echo "FAIL $me: big-$other does not match its checksum"; exit 1
+              fi
+              k=$(ls /data/small-$other | wc -l)
+              if [ "$k" != 500 ]; then
+                echo "FAIL $me: small-$other holds $k files, not 500"; exit 1
+              fi
+              echo "OK $me: verified $other's 64 MiB and 500 files after $((i * 2)) s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL $me: never saw done-$other in 600 s; files: $(ls /data | tr '\n' ' ')"
+          exit 1
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rwx2-pvc
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwx2-b
+  labels:
+    rwx2-pair: rwx2-pvc
+spec:
+  restartPolicy: Never
+  # REQUIRED: the two pods on two nodes, so they are two NFS clients of one
+  # share, each reading what the other wrote.
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              rwx2-pair: rwx2-pvc
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: peer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          me=b; other=a
+          m=$(grep ' /data ' /proc/mounts)
+          echo "$me on $NODE: mount: $m"
+          case "$(echo "$m" | cut -d' ' -f3)" in
+            nfs*) ;;
+            *) echo "FAIL $me: /data is not an NFS mount"; exit 1 ;;
+          esac
+          # 64 MiB of random data with its checksum, then 500 small files,
+          # each phase timed: on kind, a 2-replica RWX volume took 457 s for
+          # 200 MB + 2000 files where a 1-replica one took 74 s (2026-12-11).
+          t0=$(date +%s)
+          if ! dd if=/dev/urandom of=/data/big-$me bs=1M count=64 2>/dev/null; then
+            echo "FAIL $me: writing big-$me"; exit 1
+          fi
+          (cd /data && md5sum big-$me > big-$me.md5)
+          t1=$(date +%s)
+          mkdir -p /data/small-$me
+          for n in $(seq 1 500); do
+            echo "$me $n" > /data/small-$me/f$n || { echo "FAIL $me: writing small-$me/f$n"; exit 1; }
+          done
+          sync
+          t2=$(date +%s)
+          echo "$me wrote 64 MiB in $((t1 - t0)) s, 500 files in $((t2 - t1)) s"
+          echo done > /data/done-$me
+          # done-$other is written after the other pod's files are closed:
+          # close-to-open, so its data reads whole once done-$other shows.
+          for i in $(seq 1 300); do
+            if [ -f /data/done-$other ]; then
+              if ! (cd /data && md5sum -c big-$other.md5 >/dev/null 2>&1); then
+                echo "FAIL $me: big-$other does not match its checksum"; exit 1
+              fi
+              k=$(ls /data/small-$other | wc -l)
+              if [ "$k" != 500 ]; then
+                echo "FAIL $me: small-$other holds $k files, not 500"; exit 1
+              fi
+              echo "OK $me: verified $other's 64 MiB and 500 files after $((i * 2)) s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL $me: never saw done-$other in 600 s; files: $(ls /data | tr '\n' ' ')"
+          exit 1
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rwx2-pvc
