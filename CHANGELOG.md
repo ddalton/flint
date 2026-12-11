@@ -70,6 +70,23 @@ covered by the stability guarantee.
   standard suite had left rwo-pvc-migration's volume behind. Without this
   change the suite left it in 3 of 6 runs; with it, in none of 5.
 
+- A ReadWriteMany claim restored from a snapshot or cloned from another
+  claim is served through an NFS server, as a new ReadWriteMany claim is.
+  It was attached as a block device to every node that mounted it. The
+  first node mounted the volume's ext4 filesystem. The stage on a second
+  node ran `e2fsck -fy` on the same disk, live on the first node, and
+  refused to mount it, so pods there never started; when that stage
+  retried, the first node lost its path to the disk and its filesystem
+  shut down, failing the writes in flight. When the pods were gone, the
+  node's unstage took the volume for NFS-served and left its disk
+  connected, so deleting the claim never finished: the lvol refused to be
+  destroyed under a live controller, and the PV stayed Released. A
+  ReadOnlyMany claim restored or cloned was served over NFS, but the NFS
+  server reconciler, which recreates a dead server for its attached
+  clients, skipped it, and its export root did not get the class's
+  `nfs.chert.us/dirMode`. CreateVolume now records the NFS keys on a
+  restore or clone of a ReadWriteMany or ReadOnlyMany claim, and checks
+  the class's `dirMode` before it creates anything, as for a new claim.
 - A replica on a node whose spdk-tgt restarts keeps its place in the
   volume's raid instead of dropping out and being rebuilt. The node agent
   brought a restarted target's disks and local exports back within seconds,

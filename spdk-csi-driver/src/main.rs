@@ -2132,6 +2132,15 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
             .map(|v| v == "true")
             .unwrap_or(false);
 
+        // nfs.chert.us/dirMode: checked before anything is created, a restore
+        // or clone included, and recorded only on the NFS-served volumes, the
+        // only ones with an export root.
+        let nfs_dir_mode = spdk_csi_driver::nfs_dir_mode::from_parameters(&req.parameters)
+            .map_err(|msg| {
+                eprintln!("❌ [NFS] bad StorageClass parameters: {}", msg);
+                tonic::Status::invalid_argument(format!("NFS StorageClass: {}", msg))
+            })?;
+
         if !nfs_empty_dir_early {
             // Check if creating from snapshot or volume (PVC clone) — requires SPDK
             if let Some(content_source) = &req.volume_content_source {
@@ -2171,6 +2180,21 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
                             spdk_csi_driver::identity::ROLE_CONTEXT_KEY.to_string(),
                             role_value.clone(),
                         );
+                        // A ReadWriteMany or ReadOnlyMany restore or clone is
+                        // NFS-served like a plain create of that claim: without
+                        // these keys ControllerPublish routed an RWX one as a
+                        // block device to every node that mounted it.
+                        if spdk_csi_driver::rwx_nfs::stamp_nfs_shared_context(
+                            &mut vol.volume_context,
+                            canonical_role,
+                            nfs_dir_mode,
+                            &req.parameters,
+                        ) {
+                            println!(
+                                "📡 [NFS] Volume {} from a data source will be served via NFS ({})",
+                                volume_id, role_value
+                            );
+                        }
                         spdk_csi_driver::nfs_krb5::mark_new_volume(&mut vol.volume_context);
                     }
                     return Ok(resp);
@@ -2190,14 +2214,6 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
         let nfs_empty_dir = req.parameters.get("nfsEmptyDir")
             .map(|v| v == "true")
             .unwrap_or(false);
-
-        // nfs.chert.us/dirMode: checked before anything is created, and recorded only on the
-        // NFS-served volumes below, the only ones with an export root.
-        let nfs_dir_mode = spdk_csi_driver::nfs_dir_mode::from_parameters(&req.parameters)
-            .map_err(|msg| {
-                eprintln!("❌ [NFS] bad StorageClass parameters: {}", msg);
-                tonic::Status::invalid_argument(format!("NFS StorageClass: {}", msg))
-            })?;
 
         // NFS emptyDir mode: skip SPDK entirely, serve all volumes via NFS with emptyDir backing
         if nfs_empty_dir {
@@ -2374,19 +2390,14 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
                     );
                 }
                 
-                // Add NFS metadata if RWX or ROX is requested
-                if uses_nfs {
-                    volume_context.insert(
-                        "nfs.chert.us/enabled".to_string(),
-                        "true".to_string(),
-                    );
-                    if let Some(mode) = nfs_dir_mode {
-                        volume_context.insert(
-                            spdk_csi_driver::nfs_dir_mode::KEY.to_string(),
-                            spdk_csi_driver::nfs_dir_mode::context_value(mode),
-                        );
-                    }
-
+                // Add NFS metadata if RWX or ROX is requested (the restore and
+                // clone path above stamps the same keys).
+                if spdk_csi_driver::rwx_nfs::stamp_nfs_shared_context(
+                    &mut volume_context,
+                    canonical_role,
+                    nfs_dir_mode,
+                    &req.parameters,
+                ) {
                     // Store all replica nodes (for NFS pod node affinity)
                     let replica_nodes: Vec<String> = result.replicas
                         .iter()
@@ -2398,15 +2409,7 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
                         "nfs.chert.us/replica-nodes".to_string(),
                         replica_nodes_str.clone(),
                     );
-                    
-                    // Store PVC name for NFS pod creation (CSI provisioner passes this)
-                    if let Some(pvc_name) = req.parameters.get("csi.storage.k8s.io/pvc/name") {
-                        volume_context.insert(
-                            "csi.storage.k8s.io/pvc/name".to_string(),
-                            pvc_name.clone(),
-                        );
-                    }
-                    
+
                     if is_rox {
                         println!("🔒 [ROX] NFS metadata added to volume context (read-only)");
                     } else {
@@ -3006,7 +3009,7 @@ impl spdk_csi_driver::csi::controller_server::Controller for MinimalControllerSe
             .unwrap_or(false);
         
         let is_rwx = req.volume_context
-            .get("nfs.chert.us/enabled")
+            .get(spdk_csi_driver::rwx_nfs::NFS_ENABLED_KEY)
             .map(|v| v == "true")
             .unwrap_or(false);
 
