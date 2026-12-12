@@ -30,7 +30,7 @@
 # The runtime stage below must stay IDENTICAL to Dockerfile.pnfs's — same
 # base (and BASE_IMAGE digest), same packages, same format pins, same
 # entrypoint. If you change one, change both.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 # BASE: Chainguard `wolfi-base` (glibc, busybox, apk) instead of
 # ubuntu:24.04 — the binaries are musl-static, so the base only carries
 # the tools below. Pinned by the multi-arch index digest; override with

@@ -12,6 +12,71 @@ covered by the stability guarantee.
 
 ## [Unreleased]
 
+## [1.67.0] - 2026-12-12
+
+The CSI driver moves, and every image and chart moves with it. A replica
+that is unreachable when its volume is staged now gets an empty slot in
+the volume's raid and rejoins it while the volume serves, instead of
+waiting until the volume is next staged (series patch 0016). A replicated
+volume can be cloned, and expanded before its first use. A restore or
+clone that was interrupted part way is finished by the provisioner's
+retry. A ReadWriteMany or ReadOnlyMany claim restored or cloned is served
+through NFS. A replica on a node whose spdk-tgt restarts keeps its place
+in the raid, and a replica that hot-rejoined from a copy on the consuming
+node keeps its connection. A volume whose pod moved to another node can
+be deleted again. A hot rejoin whose copy fails after the replica has
+joined the raid is handed to the reconciler at its next tick, instead of
+after a five-minute grace. The README has a quick start for the block
+driver. `spdk-tgt` moves to **1.11.0**, the first published
+image with patch 0016. Published at `1.67.0` (and `1.67`, `1`, `latest`),
+multi-arch (amd64 + arm64): `flint-driver`, `flint-pnfs`,
+`flint-lite-operator` (with its `flint-lean-operator` alias),
+`flint-sync`, `flint-passthrough-mounter`, `flint-s3-csi`,
+`flint-s3-worker`, `flint-s3-worker-lean`, `flint-forge-operator`,
+`flint-forge-syncer` and `flint-forge-git`; and `spdk-tgt:1.11.0`, amd64
+as before. Charts, all at appVersion `1.67.0`: `flint-csi-driver-chart`
+1.67.0, `flint-lite` 0.7.15, `flint-lite-operator` 0.6.15,
+`flint-nfs-client` 0.2.15, `flint-forge` 0.8.13, `flint-lean` 0.14.19,
+`flint-passthrough` 0.5.19 and `flint-s3-csi` 0.5.17. The crates are not
+republished. Every image is built on the Chainguard bases that were
+current on 2026-12-12.
+
+**The restart gate passed on rc2** (`tests/chaos/restart-gate.sh`; the
+record is `tests/chaos/gate-records/flint-csi-driver-chart-1.67.0.txt`).
+It ran on EC2, i4i.2xlarge spot nodes, against a release candidate built
+from this release's source: `flint-driver:1.67.0-rc2` (main at #123 plus
+#124; the published driver differs from it only by the version pins and
+the refreshed bases) with `spdk-tgt:1.11.0-rc1`, the image published as
+1.11.0. Every drill ran on one cluster and passed, 2.8 included: a node
+holding a remote replica was terminated, and the replica was re-placed and
+back in sync in 349 s, live. The run before it, on rc1, failed one check:
+replicas were not in sync five minutes after 2.13, because a hot rejoin
+whose copy had failed waited out the 300 s reconcile grace (fixed in #124;
+see Fixed). A reproduction of that fault on the same cluster demoted the
+replica 296 s after the fault on rc1, and 53 s after it on rc2.
+
+Performance, on the same cluster before the gate (rc1, `bench/run-fio.sh`):
+a 3-replica volume did about 179,000 random-read and 110,000 random-write
+IOPS at queue depth 32 × 4, and a 4 KiB write took about 110 µs at queue
+depth 1 (medians of 3 runs). Against 1.60.0's run of the same harness in
+October, on other nodes, random reads matched (179,168 against 179,327
+IOPS) and random writes were faster (110,130 against 66,149).
+
+Validated 2026-12-12, on the build box, on the release tree (main at #125
+plus this release's pins). The advisory gate is clean across 7 lockfiles;
+every Chainguard pin is current; the lite chart render matches its
+fixture; and `crdgen` reproduces the three CRDs. Every shipped binary
+builds `--locked` for x86_64 and aarch64 musl, and the binaries carry the
+new pins and a marker of each fix that has one (#108, #112, #114, #117,
+#118, #122 and #124), along with the barrier, kube 4.2.1 and rusqlite
+0.43. Only `flint-nfs-server`, `flint-nfs-proxy` and `flint-pnfs-mds`
+link SQLite. The `spdk-csi-driver` lib suite passes 2890 with 0 failed (7
+ignored), and the s3csi tests run as root pass 128. `spdk-tgt` 1.11.0 is
+not rebuilt: it is the image the restart gate ran (image
+`sha256:d796a6d5…`), tagged 1.11.0, and its inputs (`Dockerfile.spdk` and
+the patch series) have not changed since it was built. rust-ci passed on
+main at #124, and system-chainsaw at #125.
+
 ### Added
 
 - The README has a quick start for the block driver: prepare each node
@@ -12952,7 +13017,8 @@ neither tag represents a supported upgrade source.
 
 No security advisories at this release.
 
-[Unreleased]: https://github.com/ddalton/flint/compare/v1.66.0...HEAD
+[Unreleased]: https://github.com/ddalton/flint/compare/v1.67.0...HEAD
+[1.67.0]: https://github.com/ddalton/flint/compare/v1.66.0...v1.67.0
 [1.66.0]: https://github.com/ddalton/flint/compare/v1.65.0...v1.66.0
 [1.65.0]: https://github.com/ddalton/flint/compare/v1.64.0...v1.65.0
 [1.64.0]: https://github.com/ddalton/flint/compare/v1.63.0...v1.64.0

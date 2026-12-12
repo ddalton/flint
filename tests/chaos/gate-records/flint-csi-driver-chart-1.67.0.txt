@@ -1,0 +1,46 @@
+RESTART-GATE PASS flint-csi-driver-chart 1.67.0 2026-12-12T01:32:13Z COMPOSED: the 1.67.0-rc2 run, every drill on one cluster (record flint-csi-driver-chart-1.67.0-rc2); see "how this record was made"
+cluster: kubernetes-admin@kubernetes (trove gate167, us-west-1, i4i.2xlarge spot); nodes: gate167-aws-2 gate167-aws-3 gate167-cp-1, + gate167-aws-4 as the spare for 2.8
+candidate: flint-driver 1.67.0-rc2 = main 0308e49f + 1f100b7e (PR #124's hot-rejoin hand-off; on main as a22d7512, the same tree); spdk-tgt 1.11.0-rc1 (Dockerfile.spdk and spdk-patches unchanged up to main); chart and harness from 0953805a with images.flintCsiDriver.tag=1.67.0-rc2 and images.spdkTarget.tag=1.11.0-rc1
+images (node driver tgt):
+  gate167-cp-1 docker.io/dilipdalton/flint-driver@sha256:a0f7f5b3c15991cf9bba341dd3f90d36931bf1feb92f5377caf57eab487a02da docker.io/dilipdalton/spdk-tgt@sha256:018eee5f95fae02df69b607faf27481882b034fd46e8ff934c94b8b35a795b27
+  gate167-aws-3 docker.io/dilipdalton/flint-driver@sha256:a0f7f5b3c15991cf9bba341dd3f90d36931bf1feb92f5377caf57eab487a02da docker.io/dilipdalton/spdk-tgt@sha256:018eee5f95fae02df69b607faf27481882b034fd46e8ff934c94b8b35a795b27
+  gate167-aws-2 docker.io/dilipdalton/flint-driver@sha256:a0f7f5b3c15991cf9bba341dd3f90d36931bf1feb92f5377caf57eab487a02da docker.io/dilipdalton/spdk-tgt@sha256:018eee5f95fae02df69b607faf27481882b034fd46e8ff934c94b8b35a795b27
+results:
+  2026-12-12T00:39:08Z SDL-KERNEL A PASS: target gone 30 s (controller connecting), 0 failed writes, resumed 2 s after the export returned
+  2026-12-12T00:39:08Z SDL-KERNEL B PASS: writes failed 42 s after the target went (ctrl_loss_tmo 40), controller removed
+  2026-12-12T00:39:08Z SDL-KERNEL C PASS: umount blocked 10 s with the target gone; finished 1 s after delete_controller (rc=0)
+  2026-12-12T00:39:08Z SDL-KERNEL PASS
+  2026-12-12T00:40:10Z kernel controllers (rwo): gate167-aws-3 nvme2 127.0.0.1 fio=off cl=300 rd=2;
+  2026-12-12T00:41:12Z done 2.2a -> PASS | 2026-12-12T00:40:14Z,2,2.2a,21,14,0,gate167-aws-3,gate167-aws-3,Y,Y,Y,PASS,Y,PASS,"RAID-host spdk-tgt kill; io_resume=19s; raid=raid_pvc-d9681e7a-5a7a-41d9-888c-3e8e79840742 state=
+  2026-12-12T00:42:48Z done 1.9 -> PASS | 2026-12-12T00:41:15Z,1r3,1.9,53,46,0,gate167-aws-3,gate167-aws-3,Y,Y,Y,PASS,Y,PASS,"spdk-tgt hard kill; io_resume=52s"
+  2026-12-12T00:44:16Z done 1.9-again -> PASS | 2026-12-12T00:42:51Z,1r3,1.9,45,42,0,gate167-aws-3,gate167-aws-3,Y,Y,Y,PASS,Y,PASS,"spdk-tgt hard kill; io_resume=45s"
+  2026-12-12T00:47:20Z done 2.7 -> PASS | 2026-12-12T00:44:21Z,2,2.7,135,7,0,gate167-aws-3,gate167-aws-3,Y,Y,Y,PASS,Y,PASS,"r3 DOUBLE remote-leg kill; worst_ack_age=3s; raid=raid_pvc-d9681e7a-5a7a-41d9-888c-3e8e79840742 st
+  2026-12-12T00:55:02Z done 2.11 -> PASS | 2026-12-12T00:47:24Z,2,2.11,412,138,0,gate167-aws-3,gate167-aws-3,Y,Y,Y,PASS,Y,PASS,"all-at-once 3-node csi-node kill incl raid host; degraded_direct=none; short_rebuild=none; acke
+  2026-12-12T01:02:12Z done 2.12 -> PASS | 2026-12-12T00:55:07Z,2,2.12,378,63,0,gate167-aws-3,gate167-aws-3,Y,Y,Y,PASS,Y,PASS,"restart then black-hole: drop=43s worst_ack_age=36s rejoin=302s; raid=raid_pvc-d9681e7a-5a7a-41d
+  2026-12-12T01:03:03Z done 2.13 -> PASS | 2026-12-12T01:02:30Z,2,2.13,21,,0,gate167-aws-2,gate167-aws-2,,,,verified 0..4472 bad=0,,PASS,"block-mode RAID-host spdk-tgt kill; resume=21s"
+  2026-12-12T01:12:30Z done 2.14 -> PASS | 2026-12-12T01:03:08Z,2,2.14,515,123,new:0,gate167-aws-3,gate167-aws-2,Y,Y,Y,PASS,Y,PASS,"consumer partition: notready, resume=126s heal=187s old-leg=stale rebuilds=1 add-fails=0 ba
+  2026-12-12T01:14:26Z kernel controllers (rwx): gate167-aws-3 nvme2 127.0.0.1 fio=off cl=300 rd=2;
+  2026-12-12T01:15:21Z done 3.1 -> PASS | 2026-12-12T01:14:28Z,3,3.1,26,21,new:0,gate167-aws-3,gate167-aws-2,Y,Y,Y,PASS,Y,PASS,"RWX cross-node migration; nfs_pods_max=1 nfs_uid_same=Y"
+  2026-12-12T01:16:35Z done 3.2 -> PASS | 2026-12-12T01:15:23Z,3,3.2,47,43,0,gate167-aws-2,gate167-aws-2,Y,Y,Y,PASS,Y,PASS,"nfs pod delete: recreate=45s io_resume=46s estale=0"
+  2026-12-12T01:17:25Z done 3.3a -> PASS | 2026-12-12T01:16:37Z,3,3.3a,22,12,0,gate167-aws-2,gate167-aws-2,Y,Y,Y,PASS,Y,PASS,"spdk-tgt kill on nfs node: io_resume=20s nfs_restarts=0"
+  2026-12-12T01:21:31Z done 3.8 -> PASS | 2026-12-12T01:17:28Z,3,3.8,217,26,new:0,gate167-aws-2,gate167-aws-2,Y,Y,Y,PASS,Y,PASS,"RWX churn x10; nfs_uid_same=Y"
+  2026-12-12T01:22:32Z done 3.3a-again -> PASS | 2026-12-12T01:21:33Z,3,3.3a,32,25,0,gate167-aws-2,gate167-aws-2,Y,Y,Y,PASS,Y,PASS,"spdk-tgt kill on nfs node: io_resume=30s nfs_restarts=0"
+  2026-12-12T01:31:25Z done 2.8 -> PASS | 2026-12-12T01:24:50Z,2,2.8,350,27,0,gate167-aws-4,gate167-aws-4,Y,Y,Y,PASS,Y,PASS,"U11 re-placement: node_gone=54s swap=176s in_sync=349s new_node=gate167-cp-1"
+  gate167-aws-4 (the spare, joined for 2.8): its pod's image ID was not captured during the gate. A fresh rc2 install at 01:39Z, after the gate, found it on the same two digests.
+the fix, before and after (drill-212L: a hot rejoin's localization fails after the leg joins; on the same cluster, before the gate):
+  rc1 (main 0308e49f): demoted 296 s after the kill, held by the 300 s reconcile grace
+  rc2: DRILL-212L PASS source=gate167-cp-1 kill=+6s-after-commit deferred-after-kill=yes demoted=53s in_sync=182s gate-300s=yes drill212rc=0 (rc1: demoted 296s, in_sync >300s)
+how this record was made:
+  restart-gate.sh 1.67.0-rc2 ran every drill, 2.8 included (NODE_LOSS=1, the spare gate167-aws-4), on one
+  cluster, harness 0953805a, and wrote flint-csi-driver-chart-1.67.0-rc2.txt. This file is that record
+  under the release's chart version, with the candidate named. The run before it, on rc1 (2026-12-11
+  23:25Z, same cluster), failed one check: legs were not in sync 5 min after 2.13. A hot rejoin
+  whose localization failed after its leg had joined the raid waited out the 300 s reconcile grace.
+  PR #124 hands such a rejoin to the reconciler at its next 60 s tick; rc2 is rc1 plus that change,
+  and on rc2 the same check passed at once.
+  The released driver is built from main with this change, the version bump and refreshed Chainguard
+  bases; spdk-tgt 1.11.0 is the gated 1.11.0-rc1 image itself, retagged, not rebuilt.
+  main's chart adds #123's kind-only SPDK core option, off by default; with the gate's values it
+  renders the same objects as 0953805a's.
+controls: none this round; the fix's before and after is drill-212L above.
+teardown: the cluster stayed up after the gate for a driver comparison; its teardown is not part of this record.

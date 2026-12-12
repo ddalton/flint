@@ -39,7 +39,7 @@
 # alpine:3.20 shipped 2.45), which is the CVE point of the move and also
 # a git upgrade forge's e2e must cover. Pinned by the multi-arch index
 # digest; override with --build-arg BASE_IMAGE.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 FROM ${BASE_IMAGE}
 
 ARG BIN_DIR=docker/prebuilt

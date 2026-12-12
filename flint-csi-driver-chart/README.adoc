@@ -114,7 +114,7 @@ all four steps, from an empty cluster to a mounted volume.
 [source,bash]
 ----
 helm install flint-csi \
-  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.66.0 \
+  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.67.0 \
   --namespace flint-system --create-namespace
 # or, from a checkout: helm install flint-csi ./flint-csi-driver-chart -n flint-system --create-namespace
 

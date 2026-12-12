@@ -48,7 +48,7 @@
 # binary is musl-static so the base is only providing the shell, the
 # certs and a filesystem. Pinned by the multi-arch index digest; override
 # with --build-arg BASE_IMAGE. Its default user is root, as alpine's was.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 FROM ${BASE_IMAGE}
 
 ARG BIN_DIR=docker/prebuilt
