@@ -19,6 +19,10 @@ covered by the stability guarantee.
   SPDK target over the local replica and NVMe-oF/TCP legs to the other two nodes,
   every write goes to all three replicas, and each read goes to the replica with
   the fewest reads in flight.
+- **An article on the restart drills**, `docs/articles/2026-12-restart-drills.md`:
+  what the restart gate runs before every release, the rejoin race it caught in
+  1.67.0-rc1, how the gate itself was tested, and a brief benchmark beside
+  Mayastor 2.12.2 on EC2.
 
 ## [1.67.0] - 2026-12-12
 
