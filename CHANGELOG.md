@@ -60,7 +60,11 @@ a 3-replica volume did about 179,000 random-read and 110,000 random-write
 IOPS at queue depth 32 × 4, and a 4 KiB write took about 110 µs at queue
 depth 1 (medians of 3 runs). Against 1.60.0's run of the same harness in
 October, on other nodes, random reads matched (179,168 against 179,327
-IOPS) and random writes were faster (110,130 against 66,149).
+IOPS) and random writes were faster (110,130 against 66,149). The
+write figure is the hardware's: 110,000 4 KiB random writes a second is
+the i4i.2xlarge drive's published limit, and each replica writes every
+block to its own drive. October's run also took an epoch snapshot every
+300 s, against every 1800 s since 1.60.2.
 
 Validated 2026-12-12, on the build box, on the release tree (main at #125
 plus this release's pins). The advisory gate is clean across 7 lockfiles;
