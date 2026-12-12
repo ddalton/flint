@@ -56,7 +56,7 @@ spec:
     spec:
       shareProcessNamespace: true
       terminationGracePeriodSeconds: 60
-$( [ -n "${PG_NODE:-}" ] && echo "      nodeSelector: {kubernetes.io/hostname: ${PG_NODE}}  # PG_NODE: the gate rotates the consumer (restart-gate.sh)" )
+$( [ -n "${PG_NODE:-}" ] && echo "      affinity: {nodeAffinity: {preferredDuringSchedulingIgnoredDuringExecution: [{weight: 100, preference: {matchExpressions: [{key: kubernetes.io/hostname, operator: In, values: [${PG_NODE}]}]}}]}}  # PG_NODE: the gate's rotated consumer (restart-gate.sh). PREFERRED, not required: drills that cordon or taint pg's node (2.14, 3.1, 3.3a) must still move it" )
       containers:
         - name: postgres
           image: postgres:16-bookworm
