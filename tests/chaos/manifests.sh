@@ -56,6 +56,7 @@ spec:
     spec:
       shareProcessNamespace: true
       terminationGracePeriodSeconds: 60
+$( [ -n "${PG_NODE:-}" ] && echo "      nodeSelector: {kubernetes.io/hostname: ${PG_NODE}}  # PG_NODE: the gate rotates the consumer (restart-gate.sh)" )
       containers:
         - name: postgres
           image: postgres:16-bookworm
