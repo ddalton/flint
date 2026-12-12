@@ -125,6 +125,7 @@ controllers() {  # node ctrl traddr fio cl rd, for every flint kernel controller
   done
 }
 in_sync_or_fail() {  # <after-label>: the r3 harness volume's legs all in_sync (5 min), or a failed check
+  # (a hot-rejoined leg reads standby until it has localized its chain: in_sync = fully redundant)
   local pv s i
   pv=$(kubectl -n flint-chaos get pvc data-pg-0 -o jsonpath='{.spec.volumeName}')
   for i in $(seq 1 30); do
@@ -205,8 +206,11 @@ if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up ) >> "$OUT/drills
   in_sync_or_fail 2.7  && rwo_drill 2.11 ./drills/phase2.sh 2.11
   in_sync_or_fail 2.11 && rwo_drill 2.12 ./drills/phase2.sh 2.12
   in_sync_or_fail 2.12 && rwo_drill 2.12-again ./drills/phase2.sh 2.12
-  # 2.13 runs its own BLOCK volume (not pg-0); its placement is in its own drill log.
-  drill 2.13             ./drills/phase2.sh 2.13
+  # 2.13 runs its own BLOCK volume (not pg-0); its placement is in its own drill log. It still
+  # waits for pg-0 in sync: its spdk-tgt kill also takes the pg-0 leg on that node, and a
+  # 2.12-again leg still localizing (standby + hot_rejoin until then) loses its remote parent,
+  # is demoted and redone: ~5.5 min, past the 300 s check after 2.13 (gate127, 2026-12-12).
+  in_sync_or_fail 2.12-again && drill 2.13 ./drills/phase2.sh 2.13
   in_sync_or_fail 2.13 && drill 2.13-again ./drills/phase2.sh 2.13
   in_sync_or_fail 2.13-again && drill_212l
   in_sync_or_fail 212L && rwo_drill 2.14 ./drills/phase2.sh 2.14
