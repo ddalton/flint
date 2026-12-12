@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1236 878" role="img"
+     aria-label="A three-replica Flint volume on three nodes. On the application's node, the application reaches Flint's SPDK target through the kernel's NVMe/TCP initiator over loopback; the target's RAID1 writes every block to the local replica and, over NVMe-oF/TCP, to the replicas on the other two nodes, and sends each read to the replica with the fewest reads in flight. On every node a flint-csi-node pod runs the node agent and the SPDK target; each replica sits on that node's NVMe disk.">
+<style>
+  text{font-family:"Helvetica Neue",Helvetica,Arial,sans-serif;fill:#0f172a}
+  .t1{font-size:26px;font-weight:600}
+  .t2{font-size:18px;font-weight:600}
+  .t3{font-size:16px}
+  .t3b{font-size:16px;font-weight:600;fill:#334155}
+  .t4{font-size:15.5px;fill:#64748b}
+  .t4b{font-size:15.5px;font-weight:600;fill:#334155}
+  .mono{font-family:Menlo,"SF Mono",Consolas,monospace;font-size:14px;fill:#334155}
+  .mute{fill:#64748b}
+  .cap{font-size:12.5px;font-weight:600;letter-spacing:.1em;fill:#64748b}
+  .num{font-size:15.5px;font-weight:600;fill:#ffffff}
+  .on{font-size:16px;font-weight:600;fill:#ffffff}
+  .onsub{font-size:15.5px;fill:#ffffff;opacity:.85}
+  .c-red{fill:#b4232a}
+  .c-lite{fill:#184f95} .c-lean{fill:#0f7a55} .c-pass{fill:#7d530c} .c-forge{fill:#8c2449}
+  .f-lite{fill:#184f95} .f-lean{fill:#1baf7a} .f-pass{fill:#a06b12} .f-forge{fill:#b03060}
+  .f-red{fill:#b4232a} .f-ink{fill:#334155}
+  .b-lite{fill:#eef3fa;stroke:#184f95;stroke-width:1.4} .b-lean{fill:#ecf8f2;stroke:#1baf7a;stroke-width:1.4} .b-pass{fill:#faf3e6;stroke:#a06b12;stroke-width:1.4} .b-forge{fill:#faedf2;stroke:#b03060;stroke-width:1.4}
+  .hd-lite{fill:#184f95} .hd-lean{fill:#0f7a55} .hd-pass{fill:#7d530c} .hd-forge{fill:#8c2449}
+  .hd-lbl{fill:#334155}
+  .l-lite{stroke:#184f95;stroke-width:2.2;fill:none} .l-lean{stroke:#1baf7a;stroke-width:2.2;fill:none} .l-pass{stroke:#a06b12;stroke-width:2.2;fill:none} .l-forge{stroke:#b03060;stroke-width:2.2;fill:none}
+  .l-ctl{stroke:#94a3b8;stroke-width:1.6;fill:none}
+  .l-ink{stroke:#334155;stroke-width:2.2;fill:none}
+  .l-red{stroke:#b4232a;stroke-width:2.2;fill:none}
+  .bx{fill:#ffffff;stroke:#e2e8f0;stroke-width:1.4}
+  .panel{fill:#f8fafc;stroke:#e2e8f0;stroke-width:1.4}
+  .s3{fill:#f1f5f9;stroke:#64748b;stroke-width:1.6}
+  .grp{fill:none;stroke:#94a3b8;stroke-width:1.3;stroke-dasharray:7 5}
+  .hair{stroke:#e2e8f0;stroke-width:1}
+  .lbl{fill:#f8fafc} .rowb{fill:#fbfcfd}
+  .frame{fill:none;stroke:#e2e8f0;stroke-width:1.2}
+  .halo{fill:#ffffff}
+  .chip{fill:#f8fafc;stroke:#e2e8f0;stroke-width:1}
+  .chip-red{fill:#b4232a}
+  .chip-lite{fill:#184f95} .chip-lean{fill:#0f7a55} .chip-pass{fill:#7d530c} .chip-forge{fill:#8c2449}
+  .chip .cap{fill:#334155}
+  /* On a filled shape. Last on purpose: a class beats a presentation
+     attribute, so this must win over .t4/.cap/.mono. */
+  .on,.num,.onsub{fill:#ffffff}
+  .cap.on{fill:#ffffff}
+</style>
+<defs><marker id="a-lite" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#184f95"/></marker><marker id="a-lean" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1baf7a"/></marker><marker id="a-pass" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a06b12"/></marker><marker id="a-forge" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b03060"/></marker><marker id="a-ctl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker><marker id="a-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker><marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b4232a"/></marker></defs>
+<text class="t1" x="28" y="46">A three-replica Flint volume</text>
+<text class="t4" x="28" y="76">Three nodes, one replica on each. The RAID1 runs on the node that runs the application.</text>
+<rect x="28" y="100" width="1180" height="674" rx="12" fill="none" stroke="#94a3b8" stroke-width="1.8"/>
+<text class="cap" x="44" y="125">KUBERNETES CLUSTER</text>
+<text class="t4" x="232" y="125">three nodes, each one a storage node</text>
+<rect x="46" y="140" width="556" height="616" rx="10" class="grp"/>
+<text class="cap" x="62" y="162">NODE 1</text>
+<text class="t4" x="126" y="162">the application's node (the RAID host)</text>
+<rect x="66" y="180" width="516" height="80" rx="7" class="bx"/>
+<text class="t2" x="82" y="204">Application pod</text>
+<text class="t4" x="82" y="224">PostgreSQL in the drills, fio in the benchmark</text>
+<line class="l-ink" x1="324" y1="264" x2="324" y2="330" marker-end="url(#a-ink)"/>
+<rect x="190" y="289" width="268" height="22" rx="4" class="halo"/>
+<text class="t4b" x="324" y="304" style="text-anchor:middle">kernel NVMe/TCP, over loopback</text>
+<rect x="66" y="336" width="516" height="268" rx="7" class="panel"/>
+<text class="t2" x="82" y="362">flint-csi-node pod</text>
+<rect x="80" y="378" width="156" height="110" rx="7" class="bx"/>
+<text class="t2" x="96" y="402">Node agent</text>
+<text class="t4" x="96" y="422">stages the</text>
+<text class="t4" x="96" y="443">volume, repairs</text>
+<text class="t4" x="96" y="464">its RAID</text>
+<rect x="252" y="378" width="316" height="212" rx="7" class="bx"/>
+<text class="t2" x="268" y="402">SPDK target</text>
+<text class="t4" x="268" y="422">polls its own CPU cores</text>
+<line class="l-ctl" x1="236" y1="434" x2="252" y2="434" stroke-dasharray="6 5" marker-end="url(#a-ctl)"/>
+<rect x="268" y="530" width="284" height="44" rx="7" class="bx"/>
+<text class="t3b" x="410" y="558" style="text-anchor:middle">replica 1</text>
+<rect x="268" y="440" width="284" height="50" rx="7" class="bx"/>
+<text class="t2" x="410" y="471" style="text-anchor:middle">RAID1</text>
+<line class="l-ink" x1="410" y1="490" x2="410" y2="526" marker-end="url(#a-ink)"/>
+<rect x="66" y="696" width="516" height="44" rx="7" class="s3"/>
+<text class="t3b" x="324" y="724" style="text-anchor:middle">NVMe disk</text>
+<line class="l-ink" x1="410" y1="590" x2="410" y2="692" marker-end="url(#a-ink)"/>
+<rect x="666" y="140" width="524" height="300" rx="10" class="grp"/>
+<text class="cap" x="682" y="162">NODE 2</text>
+<text class="t4" x="746" y="162">a replica node</text>
+<rect x="686" y="180" width="484" height="184" rx="7" class="panel"/>
+<text class="t2" x="702" y="206">flint-csi-node pod</text>
+<rect x="1000" y="222" width="156" height="110" rx="7" class="bx"/>
+<text class="t2" x="1016" y="246">Node agent</text>
+<text class="t4" x="1016" y="266">stages the</text>
+<text class="t4" x="1016" y="287">volume, repairs</text>
+<text class="t4" x="1016" y="308">its RAID</text>
+<rect x="700" y="222" width="284" height="128" rx="7" class="bx"/>
+<text class="t2" x="716" y="246">SPDK target</text>
+<text class="t4" x="716" y="266">polls its own CPU cores</text>
+<line class="l-ctl" x1="1000" y1="278" x2="984" y2="278" stroke-dasharray="6 5" marker-end="url(#a-ctl)"/>
+<rect x="716" y="290" width="252" height="44" rx="7" class="bx"/>
+<text class="t3b" x="842" y="318" style="text-anchor:middle">replica 2</text>
+<rect x="686" y="380" width="484" height="44" rx="7" class="s3"/>
+<text class="t3b" x="928" y="408" style="text-anchor:middle">NVMe disk</text>
+<line class="l-ink" x1="842" y1="350" x2="842" y2="376" marker-end="url(#a-ink)"/>
+<path class="l-ink" d="M556,465 C672,465 580,294 696,294" marker-start="url(#a-ink)" marker-end="url(#a-ink)"/>
+<rect x="564" y="370" width="125" height="22" rx="4" class="halo"/>
+<text class="t4b" x="626" y="384" style="text-anchor:middle">NVMe-oF/TCP</text>
+<rect x="666" y="456" width="524" height="300" rx="10" class="grp"/>
+<text class="cap" x="682" y="478">NODE 3</text>
+<text class="t4" x="746" y="478">a replica node</text>
+<rect x="686" y="496" width="484" height="184" rx="7" class="panel"/>
+<text class="t2" x="702" y="522">flint-csi-node pod</text>
+<rect x="1000" y="538" width="156" height="110" rx="7" class="bx"/>
+<text class="t2" x="1016" y="562">Node agent</text>
+<text class="t4" x="1016" y="582">stages the</text>
+<text class="t4" x="1016" y="603">volume, repairs</text>
+<text class="t4" x="1016" y="624">its RAID</text>
+<rect x="700" y="538" width="284" height="128" rx="7" class="bx"/>
+<text class="t2" x="716" y="562">SPDK target</text>
+<text class="t4" x="716" y="582">polls its own CPU cores</text>
+<line class="l-ctl" x1="1000" y1="594" x2="984" y2="594" stroke-dasharray="6 5" marker-end="url(#a-ctl)"/>
+<rect x="716" y="606" width="252" height="44" rx="7" class="bx"/>
+<text class="t3b" x="842" y="634" style="text-anchor:middle">replica 3</text>
+<rect x="686" y="696" width="484" height="44" rx="7" class="s3"/>
+<text class="t3b" x="928" y="724" style="text-anchor:middle">NVMe disk</text>
+<line class="l-ink" x1="842" y1="666" x2="842" y2="692" marker-end="url(#a-ink)"/>
+<path class="l-ink" d="M556,465 C672,465 580,610 696,610" marker-start="url(#a-ink)" marker-end="url(#a-ink)"/>
+<rect x="564" y="528" width="125" height="22" rx="4" class="halo"/>
+<text class="t4b" x="626" y="542" style="text-anchor:middle">NVMe-oF/TCP</text>
+<text class="t4b" x="28" y="808">Writes: every block goes to all three replicas.</text>
+<text class="t4b" x="28" y="832">Reads: each goes to the replica with the fewest reads in flight, so under load the other nodes serve some.</text>
+<line class="l-ink" x1="28" y1="860" x2="54" y2="860"/>
+<text class="t4" x="60" y="864">data path</text>
+<line class="l-ctl" x1="146.79000000000002" y1="860" x2="172.79000000000002" y2="860" stroke-dasharray="6 5"/>
+<text class="t4" x="179" y="864">control (RPC)</text>
+</svg>

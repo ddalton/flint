@@ -12,6 +12,14 @@ covered by the stability guarantee.
 
 ## [Unreleased]
 
+### Added
+
+- **A diagram of a three-replica block volume**, `docs/architecture/csi/` (SVG,
+  PNG and the script that draws it): the application's node runs the RAID1 in its
+  SPDK target over the local replica and NVMe-oF/TCP legs to the other two nodes,
+  every write goes to all three replicas, and each read goes to the replica with
+  the fewest reads in flight.
+
 ## [1.67.0] - 2026-12-12
 
 The CSI driver moves, and every image and chart moves with it. A replica
