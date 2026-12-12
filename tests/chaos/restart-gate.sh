@@ -22,12 +22,28 @@
 #
 # Needs: a 3-node cluster (EC2 spot: 3 x i4i.2xlarge, all three storage nodes,
 # control-plane taint removed, AWS_PROFILE able to send SSM commands; a fourth
-# node for NODE_LOSS=1, below), Flint
-# installed with the candidate images and the chaos SCs (storageclasses in
-# bench/results/*/chaos/storageclasses.yaml: flint, flint-r3). About 75 min
-# (45 before 2.12-again, 2.13-again and 212L were added, 2026-12-12).
+# node for NODE_LOSS=1, below), Flint INSTALLED AT AN EARLIER RELEASE (the
+# newest gated one, normally: stage 0 upgrades it to the candidate), as release
+# "flint-csi" with its disks initialized, and the chaos SCs (storageclasses in
+# bench/results/*/chaos/storageclasses.yaml: flint, flint-r3). About 105 min
+# (45 before 2.12-again, 2.13-again and 212L were added, 2026-12-12; stage 0
+# adds about 30).
+#
+# THE CANDIDATE stage 0 upgrades to: GATE_UPGRADE_CHART, a chart .tgz, a chart
+# directory or an oci:// reference (pulled at <version>); unset, the chart in
+# this checkout (flint-csi-driver-chart/), packaged. Its chart version must be
+# <version>. GATE_UPGRADE_ARGS is added to the helm upgrade (a release
+# candidate's image tags, e.g. "--set images.flintCsiDriver.tag=1.68.0-rc1").
+# GATE_UPGRADE=skip waives stage 0, and the gate record says so.
 #
 # Does, in order (each drill's own verdict decides; no stage is skipped):
+#   0. UPGRADE (drills/drill-upgrade.sh) on the RWO r3 harness, under load: a
+#      real helm upgrade from the installed release to the candidate, driven
+#      through the maintenance roller's node-by-node campaign, the consumer
+#      moved off the node the roller refuses (the documented operator step),
+#      until every pod runs the candidate. If the cluster is not wholly on the
+#      candidate after it, the gate stops there: every later drill would test
+#      the wrong release.
 #   1. kernel-deadline-test.sh on one node: same-node controller waits out a
 #      target outage, the ctrl_loss_tmo backstop fails it, delete_controller
 #      releases a blocked umount
@@ -47,7 +63,7 @@
 #      GATE_PG_NODE=<node> overrides it, GATE_PG_NODE=any leaves it to the
 #      scheduler. The steer is a PREFERRED node affinity, not a nodeSelector:
 #      2.14 taints pg's node and 3.1/3.3a cordon it, and pg must still move.
-#      It applies to stage 2 only. Before every RWO drill the consumer and
+#      It applies to stages 0 and 2. Before every RWO drill the consumer and
 #      each leg's node and state go to placement.tsv and into the gate record.
 #   3. RWX r1: 3.1, 3.2, 3.3a, 3.8, 3.3a again
 #   4. NODE_LOSS=1 only: 2.8, a remote-leg node terminated and deleted; the
@@ -165,21 +181,61 @@ policy_ok() {  # same-node: fast_io_fail off, ctrl_loss 300, reconnect 2; remote
     || fail "policy $1: a controller does not carry its policy (policy-$1.txt)"
 }
 
+capture_images() {  # <file>: node, driver imageID, spdk-tgt imageID, for every csi-node pod
+  kubectl -n $NS get pods -l app=flint-csi-node -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.status.containerStatuses[?(@.name=="flint-csi-driver")].imageID}{" "}{.status.initContainerStatuses[?(@.name=="spdk-tgt")].imageID}{"\n"}{end}' > "$1"
+}
+vlt() {  # <a> <b>: a is an earlier version than b (1.67.0-rc1 < 1.67.0 < 1.67.1)
+  python3 - "$1" "$2" <<'PY'
+import sys
+def key(v):
+    base, _, pre = v.partition("-")
+    return tuple(int(x) for x in base.split(".")), (0, pre) if pre else (1, "")
+try:
+    sys.exit(0 if key(sys.argv[1]) < key(sys.argv[2]) else 1)
+except ValueError:
+    sys.exit(2)
+PY
+}
+installed_chart() {  # the flint-csi release's chart version
+  helm list -n $NS -o json 2>/dev/null | jq -r '.[] | select(.name == "flint-csi") | .chart' | sed 's/^flint-csi-driver-chart-//'
+}
+prev_gated() {  # the newest version with a gate record that is earlier than $VERSION
+  local v best=""
+  for v in $(ls "$HERE/gate-records" 2>/dev/null | sed -n 's/^flint-csi-driver-chart-\(.*\)\.txt$/\1/p'); do
+    vlt "$v" "$VERSION" || continue
+    { [ -z "$best" ] || vlt "$best" "$v"; } && best=$v
+  done
+  echo "$best"
+}
+upgrade_chart() {  # the candidate chart as a .tgz under $OUT/upgrade-chart (see THE CANDIDATE above)
+  local c=${GATE_UPGRADE_CHART:-$HERE/../../flint-csi-driver-chart} d=$OUT/upgrade-chart
+  rm -rf "$d"; mkdir -p "$d"
+  case "$c" in
+    oci://*) helm pull "$c" --version "$VERSION" -d "$d" > "$d/pull.log" 2>&1 || return 1 ;;
+    *.tgz)   cp "$c" "$d/" || return 1 ;;
+    *)       helm package "$c" -d "$d" > "$d/package.log" 2>&1 || return 1 ;;
+  esac
+  ls "$d"/*.tgz 2>/dev/null | head -1
+}
+on_candidate() {  # the release reads $VERSION and every csi-node pod runs the DS's current revision, Ready
+  local h
+  [ "$(installed_chart)" = "$VERSION" ] || return 1
+  h=$(kubectl -n $NS get controllerrevisions -o json 2>/dev/null \
+    | jq -r '[.items[] | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet" and .name == "flint-csi-node"))]
+             | max_by(.revision) | .metadata.labels["controller-revision-hash"] // empty')
+  [ -n "$h" ] || return 1
+  kubectl -n $NS get pods -l app=flint-csi-node -o json 2>/dev/null | jq -e --arg h "$h" \
+    '.items | length > 0 and all(.metadata.labels["controller-revision-hash"] == $h
+       and any(.status.conditions[]?; .type == "Ready" and .status == "True"))' > /dev/null
+}
+
 log "restart gate for flint-csi-driver-chart $VERSION on $(kubectl config current-context 2>/dev/null)"
-kubectl -n $NS get pods -l app=flint-csi-node -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.status.containerStatuses[?(@.name=="flint-csi-driver")].imageID}{" "}{.status.initContainerStatuses[?(@.name=="spdk-tgt")].imageID}{"\n"}{end}' > "$OUT/images.txt"
+capture_images "$OUT/images.txt"
 cat "$OUT/images.txt" | tee -a "$OUT/gate.log"
 [ "$(wc -l < "$OUT/images.txt" | tr -d ' ')" -ge 3 ] || fail "fewer than 3 csi-node pods"
 ( cd "$HERE" && bash -c '. ./lib.sh; for n in $(worker_nodes); do echo "$n $(instance_id_for_node $n)"; done' ) > "$OUT/nodes-instances.txt" 2>&1
 [ "$(grep -c ' i-' "$OUT/nodes-instances.txt")" -ge 3 ] || fail "node->instance map incomplete (kill drills need SSM): nodes-instances.txt"
 
-# ---- 1
-# A node with a csi-node pod: a spare kept out of stages 1-3 has none.
-KN=$(cd "$HERE" && bash -c '. ./lib.sh; worker_nodes' | head -1)
-"$HERE/kernel-deadline-test.sh" "$KN" > "$OUT/kernel-deadline-test.txt" 2>&1
-grep -E '^(SDL-KERNEL|connected)' "$OUT/kernel-deadline-test.txt" | while read -r l; do log "$l"; done
-grep -q '^SDL-KERNEL PASS' "$OUT/kernel-deadline-test.txt" || fail "kernel deadline test"
-
-# ---- 2
 # The consumer's node, rotated by version (see PLACEMENT above). deploy-harness.sh reads PG_NODE.
 NODES_SORTED=$(cd "$HERE" && bash -c '. ./lib.sh; worker_nodes' | sort)
 if [ "${GATE_PG_NODE:-}" = any ]; then PG_NODE=""
@@ -190,8 +246,49 @@ else
   mp=$(echo "$VERSION" | awk -F'[.-]' '{print ($2 + $3) + 0}')
   PG_NODE=$(echo "$NODES_SORTED" | sed -n "$(( mp % nn + 1 ))p")
 fi
-export PG_NODE   # stage 2 only: unset after its teardown
+export PG_NODE   # stages 0 and 2 only: unset after stage 2's teardown
 log "RWO consumer node: ${PG_NODE:-any (scheduler)} (GATE_PG_NODE=${GATE_PG_NODE:-unset: rotated by version over $(echo $NODES_SORTED)})"
+
+# ---- 0
+FROM=$(installed_chart); PREV=$(prev_gated)
+log "UPGRADE: installed chart ${FROM:-none}; the newest gated release before $VERSION: ${PREV:-none}"
+if [ "${GATE_UPGRADE:-}" = skip ]; then
+  log "UPGRADE: WAIVED by GATE_UPGRADE=skip"; echo "waived (installed: ${FROM:-none})" > "$OUT/upgrade-waived"
+elif [ -z "$FROM" ] || ! vlt "$FROM" "$VERSION"; then
+  fail "UPGRADE: the cluster runs chart ${FROM:-none}, not an earlier release: install ${PREV:-the previous release} first so the gate can upgrade it to $VERSION (GATE_UPGRADE=skip waives stage 0, on the record)"
+elif ! PKG=$(upgrade_chart) || [ -z "$PKG" ]; then
+  fail "UPGRADE: could not get the candidate chart from ${GATE_UPGRADE_CHART:-the checkout} ($OUT/upgrade-chart)"
+elif [ "$(helm show chart "$PKG" 2>/dev/null | awk '/^version:/{print $2; exit}')" != "$VERSION" ]; then
+  fail "UPGRADE: the candidate chart $(basename "$PKG") is not chart version $VERSION"
+else
+  [ "$FROM" = "$PREV" ] || log "UPGRADE: note: from $FROM, not from the newest gated release ${PREV:-none}"
+  log "UPGRADE: RWO harness up (flint-r3) on $FROM; candidate $(basename "$PKG") ${GATE_UPGRADE_ARGS:-}"
+  if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up && ./baseline.sh capture ) >> "$OUT/drills.log" 2>&1; then
+    rwo_drill U env UPGRADE_CHART="$PKG" UPGRADE_FROM="$FROM" UPGRADE_TO="$VERSION" UPGRADE_ARGS="${GATE_UPGRADE_ARGS:-}" \
+      ./drills/drill-upgrade.sh "$OUT/U"
+    echo "from $FROM: $(tail -1 "$OUT/U/log" 2>/dev/null | cut -d' ' -f2-)" > "$OUT/upgrade-line"
+    in_sync_or_fail U
+  else
+    fail "UPGRADE: RWO harness up (drills.log)"
+  fi
+  ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh down ) >> "$OUT/drills.log" 2>&1
+  if ! on_candidate; then
+    fail "UPGRADE: the cluster is not wholly on $VERSION after stage 0 (chart $(installed_chart); csi-node revisions: $(kubectl -n $NS get pods -l app=flint-csi-node -o jsonpath='{range .items[*]}{.spec.nodeName}={.metadata.labels.controller-revision-hash} {end}'))"
+    log "RESTART-GATE FAIL ($fails failing checks): stopped after stage 0, since every later drill would test the wrong release"
+    exit 1
+  fi
+  capture_images "$OUT/images.txt"
+  log "UPGRADE: the cluster runs $VERSION:"; cat "$OUT/images.txt" | tee -a "$OUT/gate.log"
+fi
+
+# ---- 1
+# A node with a csi-node pod: a spare kept out of stages 1-3 has none.
+KN=$(cd "$HERE" && bash -c '. ./lib.sh; worker_nodes' | head -1)
+"$HERE/kernel-deadline-test.sh" "$KN" > "$OUT/kernel-deadline-test.txt" 2>&1
+grep -E '^(SDL-KERNEL|connected)' "$OUT/kernel-deadline-test.txt" | while read -r l; do log "$l"; done
+grep -q '^SDL-KERNEL PASS' "$OUT/kernel-deadline-test.txt" || fail "kernel deadline test"
+
+# ---- 2
 log "RWO: harness up (flint-r3)"
 if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up ) >> "$OUT/drills.log" 2>&1; then
   PG_AT=$(kubectl -n flint-chaos get pod pg-0 -o jsonpath='{.spec.nodeName}' 2>/dev/null)
@@ -255,6 +352,8 @@ if [ $fails = 0 ]; then
   { echo "RESTART-GATE PASS flint-csi-driver-chart $VERSION $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "cluster: $(kubectl config current-context 2>/dev/null); nodes: $(kubectl get nodes --no-headers 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
     echo "images (node driver tgt):"; sed 's/^/  /' "$OUT/images.txt"
+    [ -f "$OUT/upgrade-line" ] && echo "upgrade (drill U): $(cat "$OUT/upgrade-line")"
+    [ -f "$OUT/upgrade-waived" ] && echo "WAIVER: the upgrade drill (stage 0) was skipped by GATE_UPGRADE=skip: $(cat "$OUT/upgrade-waived")"
     echo "results:"; grep -E 'SDL-KERNEL|Z done |kernel controllers' "$OUT/gate.log" | sed 's/^/  /'
     echo "placement: $(grep -m1 'RWO consumer node:' "$OUT/gate.log" | cut -d' ' -f2-)"
     echo "  (drill, consumer, legs node=state, pv) as each RWO drill started:"; sed 's/^/  /' "$OUT/placement.tsv" 2>/dev/null

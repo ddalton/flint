@@ -15,12 +15,24 @@ A flint-csi-driver chart is not pushed without a restart-gate record:
 `RESTART_GATE_WAIVER="<why>"` is set (printed into the release log).
 
 ```sh
-# Flint <version> installed with the candidate images, chaos SCs applied
+# Flint installed at the PREVIOUS release (release "flint-csi", disks initialized),
+# chaos SCs applied. Stage 0 upgrades it to the candidate: by default the chart in
+# this checkout, packaged; GATE_UPGRADE_CHART=<tgz|dir|oci://...> and
+# GATE_UPGRADE_ARGS="--set images.flintCsiDriver.tag=<rc>" pick another.
 KUBECONFIG=~/.kube/<cluster>.yaml AWS_REGION=<region> AWS_PROFILE=rolesanywhere \
-  tests/chaos/restart-gate.sh <version>      # ~45 min; writes the record on PASS
+  tests/chaos/restart-gate.sh <version>      # ~105 min; writes the record on PASS
 ```
 
-It runs `kernel-deadline-test.sh` (a same-node kernel controller waits out a
+It starts with the upgrade drill (`drills/drill-upgrade.sh`, drill U): a real
+`helm upgrade` from the installed release to the candidate, under the Postgres
+ledger. The maintenance roller replaces the csi-node pods one node at a time and
+refuses the node whose spdk-tgt holds the volume's raid; the drill then takes the
+documented operator step (move the consumer off that node) and requires the whole
+fleet on the candidate, never fewer than two of three legs in sync, and every
+acked commit present. `GATE_UPGRADE=skip` waives it, and the gate record says so.
+If the cluster is not wholly on the candidate afterwards, the gate stops.
+
+Then it runs `kernel-deadline-test.sh` (a same-node kernel controller waits out a
 target outage; the `ctrl_loss_tmo` backstop fails it; `delete_controller`
 releases a blocked unmount), then RWO r3 2.2a, 1.9 twice, 2.7, 2.11, 2.12,
 2.13, 2.14 and RWX 3.1, 3.2, 3.3a twice, 3.8 — every drill that restarts or
