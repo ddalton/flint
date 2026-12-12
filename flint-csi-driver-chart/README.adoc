@@ -105,20 +105,26 @@ helm install flint-csi ./flint-csi-driver-chart \
 
 == Quick Start
 
+Each node that holds volumes needs hugepages and the NVMe-over-TCP
+initiator before the install, and its spare disk initialized from the
+dashboard after it. The top-level README's
+https://github.com/ddalton/flint#csi-quick-start[quick start] walks through
+all four steps, from an empty cluster to a mounted volume.
+
 [source,bash]
 ----
-# Install prerequisites (Volume Snapshot CRDs - see Prerequisites section)
+helm install flint-csi \
+  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.66.0 \
+  --namespace flint-system --create-namespace
+# or, from a checkout: helm install flint-csi ./flint-csi-driver-chart -n flint-system --create-namespace
 
-# Install Flint CSI driver in the flint-system namespace
-helm install flint-csi ./flint-csi-driver-chart \
-  --namespace flint-system \
-  --create-namespace
-
-# Verify installation
 kubectl get pods -n flint-system
 kubectl get storageclass flint
 kubectl get csidriver disk.csi.chert.us
 ----
+
+Snapshots also need the Volume Snapshot CRDs and controller (see
+Prerequisites); nothing else does.
 
 == Configuration
 
