@@ -863,7 +863,18 @@ pub async fn hot_rejoin_volume(
                                 return Ok(HotRejoinOutcome::Refused { reason })
                             }
                             Err(e) => {
-                                warn!(volume_id, error = %e, "[HOT_REJOIN] Localization deferred (reconciler resumes it)");
+                                // Hand off now: this owner stops here, and
+                                // the reconciler takes the rejoin at the next
+                                // tick, not after the F50 grace. If the write
+                                // fails, the grace path still recovers it.
+                                let ef = m.hot_rejoin.clone().unwrap_or_default();
+                                if let Err(he) = store
+                                    .record_hot_rejoin_handed_off(volume_id, &m.lvol_uuid, &ef)
+                                    .await
+                                {
+                                    warn!(volume_id, error = %he, "[HOT_REJOIN] Hand-off to the reconciler not recorded — it resumes after the grace");
+                                }
+                                warn!(volume_id, error = %e, "[HOT_REJOIN] Localization deferred — handed to the reconciler (next tick)");
                                 false
                             }
                         },
@@ -4476,6 +4487,16 @@ mod tests {
             );
             Ok(())
         }
+        async fn record_hot_rejoin_handed_off(
+            &self,
+            _v: &str,
+            replica_uuid: &str,
+            ef_epoch: &str,
+        ) -> Result<(), RpcError> {
+            self.ops.lock().unwrap().push(format!("hr_handoff:{}", ef_epoch));
+            self.record.lock().unwrap().hand_off_hot_rejoin(replica_uuid, ef_epoch);
+            Ok(())
+        }
         async fn record_hot_rejoin_cleared(
             &self,
             _v: &str,
@@ -6911,6 +6932,95 @@ mod tests {
         assert_eq!(b.sync_state, SyncState::Stale);
         assert!(b.hot_rejoin.is_none());
         assert!(!rpc.has_bdev("node-b", &format!("lvs_node-b/vol_{}_replica_1_hr", VOL)));
+        assert_eq!(store.events(), vec!["HotRejoinDemoted"]);
+    }
+
+    /// gate167 (2026-12-11): the window committed, its inline localization
+    /// failed (the copy source's spdk_tgt was killed), and the owner
+    /// returned. The owner must hand the rejoin to the reconciler: marker
+    /// kept, clock dropped.
+    #[tokio::test]
+    async fn window_hands_off_when_inline_localization_fails() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        // The esnap window itself copies nothing; the first shallow copy is
+        // localization's backfill from the survivor.
+        rpc.fail("node-a", "bdev_lvol_start_shallow_copy", "source spdk_tgt restarting");
+        let store = FakeStore::new(stale_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, HotRejoinOutcome::Rejoined { localized: false, .. }),
+            "got {:?}",
+            out
+        );
+        let ef = epoch_name(VOL, 3);
+        assert!(
+            store.ops.lock().unwrap().contains(&format!("hr_handoff:{}", ef)),
+            "the owner hands off: {:?}",
+            store.ops.lock().unwrap()
+        );
+        let rec = store.record();
+        let b = rec.get("uuid-b").unwrap();
+        assert_eq!(b.sync_state, SyncState::Standby, "committed: a standby, not stale");
+        assert_eq!(b.hot_rejoin.as_deref(), Some(ef.as_str()), "the marker stays");
+        assert!(b.hot_rejoin_at.is_none(), "the clock goes (the flip stamped one)");
+    }
+
+    /// The reconcile half: a committed rejoin whose leg is gone and whose
+    /// marker is YOUNG (the flip just stamped it) is left alone for the F50
+    /// grace (the control), but once its owner handed it off, the same
+    /// state demotes at once.
+    #[tokio::test]
+    async fn reconcile_takes_a_handed_off_rejoin_inside_the_grace() {
+        let young = || {
+            let mut record = stale_b_record();
+            let now = crate::replica_sync::now_rfc3339();
+            record.mark_hot_rejoin_intent("uuid-b", &epoch_name(VOL, 3), &now);
+            record.mark_hot_rejoined(
+                "uuid-b",
+                &epoch_name(VOL, 3),
+                &["uuid-a".into()],
+                "uuid-head",
+                &now,
+            );
+            record
+        };
+        let head = format!("lvs_node-b/vol_{}_replica_1_hr", VOL);
+
+        // Control: young clock, no hand-off — the grace holds it.
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.seed_lvol("node-b", "lvs_node-b", &format!("vol_{}_replica_1_hr", VOL), "uuid-head");
+        let record = young();
+        assert!(record.get("uuid-b").unwrap().hot_rejoin_at.is_some());
+        let store = FakeStore::new(record.clone());
+        reconcile_marked(
+            &rpc, &store, VOL, &record, &replicas2(), Some("consumer"), &catchup_cfg(),
+        )
+        .await;
+        assert!(store.events().is_empty(), "inside the grace: untouched");
+        assert!(rpc.has_bdev("node-b", &head));
+        assert_eq!(store.record().get("uuid-b").unwrap().sync_state, SyncState::Standby);
+
+        // Handed off: the same young state demotes on this tick.
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.seed_lvol("node-b", "lvs_node-b", &format!("vol_{}_replica_1_hr", VOL), "uuid-head");
+        let mut record = young();
+        assert!(record.hand_off_hot_rejoin("uuid-b", &epoch_name(VOL, 3)));
+        let store = FakeStore::new(record.clone());
+        reconcile_marked(
+            &rpc, &store, VOL, &record, &replicas2(), Some("consumer"), &catchup_cfg(),
+        )
+        .await;
+        let rec = store.record();
+        let b = rec.get("uuid-b").unwrap();
+        assert_eq!(b.sync_state, SyncState::Stale);
+        assert!(b.hot_rejoin.is_none());
+        assert!(!rpc.has_bdev("node-b", &head));
         assert_eq!(store.events(), vec!["HotRejoinDemoted"]);
     }
 

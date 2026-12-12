@@ -57,6 +57,19 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- A replica that hot-rejoined a raid, then lost its leg before its data
+  was copied over (its copy source's spdk-tgt restarted), stayed recorded
+  as a standby for up to five minutes before it was demoted and rebuilt.
+  When the hot rejoin's own copy fails after the leg has joined the raid,
+  the controller now hands the rejoin to the reconciler, which takes it at
+  the next catch-up tick (60 s) instead of after the 300 s grace that
+  guards a rejoin window possibly still live in another controller process.
+  A rejoin window that has not yet joined the raid keeps the grace. Found
+  by the 1.67.0 restart gate on EC2: the leg was lost 24 s after the copy
+  source's restart and demoted 272 s later, so the volume missed the
+  gate's five-minute deadline for all replicas in sync. No data was at
+  risk: the record never called the replica in sync, and the volume served
+  on its other replicas.
 - A volume whose pod moved to another node could not be deleted: its PV
   stayed `Released`, and every DeleteVolume failed with `guarded_destroy:
   lvol is namespaced by subsystem … with live controller(s)`. The node

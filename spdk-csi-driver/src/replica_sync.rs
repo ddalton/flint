@@ -941,6 +941,34 @@ impl VolumeSyncRecord {
         changed
     }
 
+    /// The window's OWNER hands its committed rejoin to the reconciler: it
+    /// tried to localize inline, could not (the source is unreachable, or
+    /// the leg failed under it), and stops touching the chain. The marker
+    /// stays (the reconciler's resume arm owns the rejoin from here); its
+    /// clock goes, so the next catch-up tick reconciles it instead of
+    /// waiting out the F50 grace. The grace guards a LIVE window in ANOTHER
+    /// process. After the flip, the only process that could be working on
+    /// this marker is its owner, and the owner is saying it is done: waiting
+    /// the grace out only keeps a dead leg in the record as a standby for
+    /// up to five minutes (gate167, 2026-12-11: a leg lost 23:50:53, demoted
+    /// 23:55:25). Only a STANDBY carrying exactly this window's marker
+    /// qualifies: a stale+marker is what a live pre-flip window looks like
+    /// and keeps its clock, and a newer window's marker is not this owner's
+    /// to release. Returns true if anything changed.
+    pub fn hand_off_hot_rejoin(&mut self, lvol_uuid: &str, ef_epoch: &str) -> bool {
+        match self.replicas.iter_mut().find(|r| r.lvol_uuid == lvol_uuid) {
+            Some(rec)
+                if rec.sync_state == SyncState::Standby
+                    && rec.hot_rejoin.as_deref() == Some(ef_epoch)
+                    && rec.hot_rejoin_at.is_some() =>
+            {
+                rec.hot_rejoin_at = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drop a replica's hot-rejoin marker without completing localization:
     /// an uncommitted window was scrubbed, or a committed rejoin was demoted
     /// (`demote_to_stale`) because its leg or its E_f source is gone.
@@ -3478,6 +3506,39 @@ mod tests {
         let b = record.get("uuid-b").unwrap();
         assert!(b.hot_rejoin.is_none());
         assert!(b.hot_rejoin_at.is_none());
+    }
+
+    #[test]
+    fn hot_rejoin_hand_off_drops_only_a_committed_windows_clock() {
+        let now = "2026-12-11T23:49:26Z";
+        let mut record = three_replica_record();
+        record.mark_stale("uuid-b", "drill", "t0");
+        assert!(record.mark_hot_rejoin_intent("uuid-b", "epoch-vol1-3", now));
+
+        // Pre-flip (stale + marker): what a LIVE window looks like — the
+        // clock is the F50 grace's evidence and must stay.
+        assert!(!record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-3"));
+        assert_eq!(record.get("uuid-b").unwrap().hot_rejoin_at.as_deref(), Some(now));
+
+        record.mark_hot_rejoined("uuid-b", "epoch-vol1-3", &["uuid-a".into()], "h", now);
+        // Another window's marker is not this owner's to release.
+        assert!(!record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-4"));
+        assert!(!record.hand_off_hot_rejoin("uuid-c", "epoch-vol1-3"));
+        assert!(record.get("uuid-b").unwrap().hot_rejoin_at.is_some());
+
+        // Post-flip, this window's marker: the clock goes, the marker and
+        // the standby state stay (the reconciler's resume arm owns it).
+        assert!(record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-3"));
+        let b = record.get("uuid-b").unwrap();
+        assert_eq!(b.sync_state, SyncState::Standby);
+        assert_eq!(b.hot_rejoin.as_deref(), Some("epoch-vol1-3"));
+        assert!(b.hot_rejoin_at.is_none());
+        assert!(
+            b.hot_rejoin_age(chrono::Utc::now()).is_none(),
+            "no clock reads as past the grace"
+        );
+        // Idempotent.
+        assert!(!record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-3"));
     }
 
     #[test]
