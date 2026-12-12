@@ -24,7 +24,8 @@
 # control-plane taint removed, AWS_PROFILE able to send SSM commands; a fourth
 # node for NODE_LOSS=1, below), Flint
 # installed with the candidate images and the chaos SCs (storageclasses in
-# bench/results/*/chaos/storageclasses.yaml: flint, flint-r3). About 45 min.
+# bench/results/*/chaos/storageclasses.yaml: flint, flint-r3). About 75 min
+# (45 before 2.12-again, 2.13-again and 212L were added, 2026-12-12).
 #
 # Does, in order (each drill's own verdict decides; no stage is skipped):
 #   1. kernel-deadline-test.sh on one node: same-node controller waits out a
@@ -32,9 +33,22 @@
 #      releases a blocked umount
 #   2. RWO r3: the consumer controller carries the same-node policy; 2.2a,
 #      1.9, 1.9 again (kubelet restart backoff), 2.7, 2.11 (every csi-node pod),
-#      2.12 (a leg black-holed after a raid-host restart), 2.13 (a BLOCK
-#      volume through a raid-host restart), 2.14 (the consumer partitioned
-#      off the network; its leg must come back only through a rebuild)
+#      2.12 and 2.12 again (a leg black-holed after a raid-host restart), 2.13
+#      and 2.13 again (a BLOCK volume through a raid-host restart), 212L
+#      (drills/drill-212l.sh: 2.12 with the hot rejoin's copy source killed
+#      the moment the rejoin commits -- the 1.67.0-rc1 failure, made on
+#      purpose; INCONCLUSIVE is retried once), 2.14 (the consumer partitioned
+#      off the network; its leg must come back only through a rebuild).
+#      The race-prone drills run twice because a PASS is a sample of one:
+#      1.67.0-rc1 failed 2.13 on a placement 1.66.0's run never drew.
+#   PLACEMENT. The RWO consumer (pg-0, so the raid host) is steered to a node
+#      chosen by the version ((minor + patch) mod the number of sorted storage
+#      nodes), so successive releases put the raid host on different nodes;
+#      GATE_PG_NODE=<node> overrides it, GATE_PG_NODE=any leaves it to the
+#      scheduler. The steer is a PREFERRED node affinity, not a nodeSelector:
+#      2.14 taints pg's node and 3.1/3.3a cordon it, and pg must still move.
+#      It applies to stage 2 only. Before every RWO drill the consumer and
+#      each leg's node and state go to placement.tsv and into the gate record.
 #   3. RWX r1: 3.1, 3.2, 3.3a, 3.8, 3.3a again
 #   4. NODE_LOSS=1 only: 2.8, a remote-leg node terminated and deleted; the
 #      leg is re-placed and rebuilt. It consumes a node, so it runs last and
@@ -74,6 +88,15 @@ drill() {  # <label> <command...>
   log "done $label -> $v | $(tail -1 "$RESULTS" | cut -c1-180)"
   [ "$v" = PASS ] || fail "drill $label verdict $v"
 }
+placement() {  # <label>: where the RWO volume's pieces sit as a drill starts -> placement.tsv (+ the record)
+  local pv c legs
+  pv=$(kubectl -n flint-chaos get pvc data-pg-0 -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  c=$(kubectl -n flint-chaos get pod pg-0 -o jsonpath='{.spec.nodeName}' 2>/dev/null)
+  legs=$(kubectl get pv "$pv" -o jsonpath='{.metadata.annotations.disk\.chert\.us/replica-sync-state}' 2>/dev/null \
+    | jq -r '[.replicas[] | "\(.node_name)=\(.sync_state)"] | join(",")' 2>/dev/null)
+  printf '%s\t%s\t%s\t%s\n' "$1" "${c:-?}" "${legs:-?}" "${pv:-?}" >> "$OUT/placement.tsv"
+  log "placement $1: consumer=${c:-?} legs=${legs:-?}"
+}
 lost_writes_in_last_drill() {  # the newest drill's db check found acked writes still absent on a by-value re-query
   local art; art=$(ls -td "$ARTIFACTS"/*/ 2>/dev/null | head -1)
   grep -q 'LOST ACKED WRITES' "${art}db-verdict.txt" 2>/dev/null
@@ -81,7 +104,11 @@ lost_writes_in_last_drill() {  # the newest drill's db check found acked writes 
 rwo_drill() {  # <label> <command...>: a drill on the RWO harness. A lost acked write keeps its
   # evidence: the legs are compared before anything else touches the volume, and the drills
   # after it get a fresh harness (the compare stops the workload).
+  placement "$1"
   drill "$@"
+  keep_lost_write_evidence "$1"
+}
+keep_lost_write_evidence() {  # <label>: after an RWO drill (212L too, which runs 2.12 itself)
   lost_writes_in_last_drill || return 0
   local pv; pv=$(kubectl -n flint-chaos get pvc data-pg-0 -o jsonpath='{.spec.volumeName}')
   log "lost acked writes in $1: comparing the legs of $pv before anything else touches it"
@@ -106,6 +133,29 @@ in_sync_or_fail() {  # <after-label>: the r3 harness volume's legs all in_sync (
   done
   fail "legs not in_sync 5 min after $1: $s"; return 1
 }
+drill_212l() {  # the targeted 2.12 (drills/drill-212l.sh). INCONCLUSIVE (the window missed, or a
+  # placement on which the case cannot happen) is retried once; twice is a failed check unless
+  # GATE_212L_INCONCLUSIVE_OK=1, and the record then says it was waived.
+  local try rc line
+  for try in 1 2; do
+    placement "212L-try$try"
+    log "drill 212L (try $try)"
+    ( cd "$HERE" && ./drills/drill-212l.sh "$OUT/212L-try$try" ) >> "$OUT/drills.log" 2>&1; rc=$?
+    keep_lost_write_evidence "212L-try$try"
+    line=$(grep -E '^DRILL-212L ' "$OUT/212L-try$try/log" 2>/dev/null | tail -1)
+    log "done 212L -> $(echo "${line:-NONE NONE}" | awk '{print $2}') | ${line:-no verdict line (rc=$rc)}"
+    case $rc in
+      0) return 0 ;;
+      2) [ $try = 1 ] && { in_sync_or_fail 212L-try1 || return 1; continue; } ;;
+      *) fail "drill 212L verdict $(echo "${line:-NONE NONE}" | awk '{print $2}') (rc=$rc; $OUT/212L-try$try/log)"; return 1 ;;
+    esac
+  done
+  if [ "${GATE_212L_INCONCLUSIVE_OK:-0}" = 1 ]; then
+    log "212L INCONCLUSIVE twice: WAIVED by GATE_212L_INCONCLUSIVE_OK=1"; echo waived > "$OUT/212L-waived"
+  else
+    fail "drill 212L INCONCLUSIVE twice: the case was not exercised (GATE_212L_INCONCLUSIVE_OK=1 waives it, on the record)"
+  fi
+}
 policy_ok() {  # same-node: fast_io_fail off, ctrl_loss 300, reconnect 2; remote: fast_io_fail 60
   local out; out=$(controllers); echo "$out" > "$OUT/policy-$1.txt"
   log "kernel controllers ($1): $(echo "$out" | tr '\n' ';')"
@@ -129,8 +179,23 @@ grep -E '^(SDL-KERNEL|connected)' "$OUT/kernel-deadline-test.txt" | while read -
 grep -q '^SDL-KERNEL PASS' "$OUT/kernel-deadline-test.txt" || fail "kernel deadline test"
 
 # ---- 2
+# The consumer's node, rotated by version (see PLACEMENT above). deploy-harness.sh reads PG_NODE.
+NODES_SORTED=$(cd "$HERE" && bash -c '. ./lib.sh; worker_nodes' | sort)
+if [ "${GATE_PG_NODE:-}" = any ]; then PG_NODE=""
+elif [ -n "${GATE_PG_NODE:-}" ]; then PG_NODE=$GATE_PG_NODE
+else
+  # (minor + patch) mod the node count: consecutive releases step to the next node.
+  nn=$(echo "$NODES_SORTED" | grep -c .)
+  mp=$(echo "$VERSION" | awk -F'[.-]' '{print ($2 + $3) + 0}')
+  PG_NODE=$(echo "$NODES_SORTED" | sed -n "$(( mp % nn + 1 ))p")
+fi
+export PG_NODE   # stage 2 only: unset after its teardown
+log "RWO consumer node: ${PG_NODE:-any (scheduler)} (GATE_PG_NODE=${GATE_PG_NODE:-unset: rotated by version over $(echo $NODES_SORTED)})"
 log "RWO: harness up (flint-r3)"
 if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up ) >> "$OUT/drills.log" 2>&1; then
+  PG_AT=$(kubectl -n flint-chaos get pod pg-0 -o jsonpath='{.spec.nodeName}' 2>/dev/null)
+  [ -z "$PG_NODE" ] || [ "$PG_AT" = "$PG_NODE" ] \
+    || log "RWO consumer landed on ${PG_AT:-?}, not $PG_NODE (the affinity is preferred): placement.tsv says where each drill ran"
   ( cd "$HERE" && ./baseline.sh capture ) >> "$OUT/drills.log" 2>&1
   policy_ok rwo
   rwo_drill 2.2a         ./drills/phase2.sh 2.2a
@@ -139,12 +204,17 @@ if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up ) >> "$OUT/drills
   rwo_drill 2.7          ./drills/phase2.sh 2.7
   in_sync_or_fail 2.7  && rwo_drill 2.11 ./drills/phase2.sh 2.11
   in_sync_or_fail 2.11 && rwo_drill 2.12 ./drills/phase2.sh 2.12
+  in_sync_or_fail 2.12 && rwo_drill 2.12-again ./drills/phase2.sh 2.12
+  # 2.13 runs its own BLOCK volume (not pg-0); its placement is in its own drill log.
   drill 2.13             ./drills/phase2.sh 2.13
-  in_sync_or_fail 2.13 && rwo_drill 2.14 ./drills/phase2.sh 2.14
+  in_sync_or_fail 2.13 && drill 2.13-again ./drills/phase2.sh 2.13
+  in_sync_or_fail 2.13-again && drill_212l
+  in_sync_or_fail 212L && rwo_drill 2.14 ./drills/phase2.sh 2.14
 else
   fail "RWO harness up (drills.log)"
 fi
 ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh down ) >> "$OUT/drills.log" 2>&1
+unset PG_NODE   # the RWX harness and NODE_LOSS's RWO harness are left to the scheduler
 
 # ---- 3
 log "RWX: harness up (flint, WITNESS=1, SCALE=100)"
@@ -182,6 +252,9 @@ if [ $fails = 0 ]; then
     echo "cluster: $(kubectl config current-context 2>/dev/null); nodes: $(kubectl get nodes --no-headers 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
     echo "images (node driver tgt):"; sed 's/^/  /' "$OUT/images.txt"
     echo "results:"; grep -E 'SDL-KERNEL|Z done |kernel controllers' "$OUT/gate.log" | sed 's/^/  /'
+    echo "placement: $(grep -m1 'RWO consumer node:' "$OUT/gate.log" | cut -d' ' -f2-)"
+    echo "  (drill, consumer, legs node=state, pv) as each RWO drill started:"; sed 's/^/  /' "$OUT/placement.tsv" 2>/dev/null
+    [ -f "$OUT/212L-waived" ] && echo "WAIVER: 212L was INCONCLUSIVE twice and waived by GATE_212L_INCONCLUSIVE_OK=1"
   } > "$HERE/gate-records/flint-csi-driver-chart-$VERSION.txt"
   echo "gate record: $HERE/gate-records/flint-csi-driver-chart-$VERSION.txt (commit it with the release)"
 else
