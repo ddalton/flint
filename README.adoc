@@ -37,6 +37,7 @@ Flint is storage for Kubernetes, in two families:
 * **Block storage on node NVMe.** `flint-csi-driver` is a CSI driver that
   serves replicated block volumes from an SPDK target on every node, with
   snapshots, clones, online expansion, RWX over NFS and opt-in pNFS.
+  New to it? Start with the <<csi-quick-start,quick start>>.
 * **S3-backed storage.** Four front ends put an S3 bucket behind a
   workload, each in a different way: **flint-lite** (NFS),
   **flint-lean** (sync), **flint-passthrough** (FUSE) and **flint-forge**
@@ -317,6 +318,107 @@ default) or ublk. A volume with several replicas is an SPDK RAID1 that
 mirrors writes to lvols on other nodes over NVMe-oF/TCP.
 
 image::docs/images/flint-csi-architecture.svg["flint-csi-driver architecture: controller, dashboard and per-node SPDK target, with the volume data path and the three setup steps",align="center"]
+
+[[csi-quick-start]]
+=== Quick start
+
+From an empty cluster to a mounted volume in four steps. You need Helm 3,
+`kubectl` access to the cluster, and, on each node that will hold volumes,
+a spare NVMe or SSD disk that nothing else uses: step 3 erases it. The
+sections after this one explain each step and its options.
+
+. **Prepare each storage node.** As root on the node: reserve 8 GiB of
+  hugepages for `spdk-tgt`, load the NVMe-over-TCP initiator, and restart
+  kubelet so the node advertises the hugepages.
++
+[source,bash]
+----
+echo 4096 | sudo tee /proc/sys/vm/nr_hugepages           # 4096 x 2Mi = 8Gi
+echo 'vm.nr_hugepages = 4096' | sudo tee /etc/sysctl.d/90-flint-hugepages.conf
+sudo modprobe nvme_tcp nvme_fabrics
+printf 'nvme_tcp\nnvme_fabrics\n' | sudo tee /etc/modules-load.d/flint-nvme.conf
+sudo systemctl restart kubelet
+----
++
+On a managed node group, put these lines in the nodes' bootstrap script
+(user data) instead.
+
+. **Install the chart** and wait until every pod is `Running`:
++
+[source,bash]
+----
+helm install flint-csi \
+  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.66.0 \
+  --namespace flint-system --create-namespace
+kubectl -n flint-system get pods --watch
+----
+
+. **Initialize the disks.** Forward the dashboard's port, open
+  http://localhost:3000, go to **Disk Setup**, select each node's spare
+  disk and click **Initialize**. Initializing erases the disk.
++
+[source,bash]
+----
+kubectl port-forward -n flint-system svc/flint-dashboard 3000:3000
+----
+
+. **Use a volume.** The chart's `flint` StorageClass binds a claim when a
+  pod first uses it, so create both:
++
+[source,bash]
+----
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: flint-test
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: flint
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: flint-test
+spec:
+  containers:
+  - name: app
+    image: busybox
+    command: ["sh", "-c", "date > /data/hello && sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: flint-test
+EOF
+kubectl get pvc,pod flint-test         # Bound, then Running
+kubectl exec flint-test -- cat /data/hello
+----
++
+Remove the test with `kubectl delete pod/flint-test pvc/flint-test`.
+
+The `flint` class keeps one copy of each volume. For a replicated volume,
+create a class with `numReplicas: "3"`; it needs three nodes with
+initialized disks:
+
+[source,yaml]
+----
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: flint-r3
+provisioner: disk.csi.chert.us
+parameters:
+  numReplicas: "3"
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+----
 
 === Prerequisites
 

@@ -14,6 +14,12 @@ covered by the stability guarantee.
 
 ### Added
 
+- The README has a quick start for the block driver: prepare each node
+  (hugepages, the NVMe-over-TCP initiator), install the chart from the
+  registry, initialize the disks in the dashboard, and mount a test volume.
+  The chart README's Quick Start now installs the released chart and points
+  to it, instead of a checkout-only install that left out node preparation
+  and disk setup.
 - spdk-tgt can create a raid1 with an empty slot (series patch 0016):
   `bdev_raid_create` takes `""` for a base bdev of a raid1 without a
   superblock, the raid comes online with the members it names, and
