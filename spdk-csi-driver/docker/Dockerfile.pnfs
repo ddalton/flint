@@ -2,7 +2,7 @@
 #
 # The runtime base, used by the SECOND stage; declared before the first
 # FROM so it is in scope there. The builder stage is not shipped.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:d755c5d7723c17bc9a1baed5b1461ebf50e94a39c7b306dfee2862eeb8ff4dcc
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 # 
 # This builds both flint-pnfs-mds and flint-pnfs-ds in a single image.
 # The binaries share ~99% of their dependencies, so building together
