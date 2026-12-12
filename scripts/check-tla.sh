@@ -3,7 +3,7 @@
 # replica-lifecycle / writer-set machine; formal/FlintSnapshots.tla — the
 # epoch-chain / delta-copy protocol at block-content level).
 #
-# Two hundred and ninety-five runs, ALL required.
+# Three hundred and three runs, ALL required.
 #
 # (Counted as invocations — `grep -c '^strict_run \|^mutation_run \|^liveness_mutation_run '`
 # with the trailing spaces, so the three function DEFINITIONS don't inflate
@@ -17,13 +17,13 @@
 #   awk '/^(strict_run|mutation_run|liveness_mutation_run)[ ]/ {print $2}' \
 #     scripts/check-tla.sh | sort | uniq -c | sort -rn
 #
-#   98 FlintReplication    34 ForgeSync           33 FlintComposition
+#   97 FlintReplication    33 FlintComposition    31 ForgeSync
 #   15 FlintExtents        15 FlintClientIdentity  12 FlintCsiMount
 #   12 FlintCatchup        11 FlintExtentsProbe    11 FlintDelegRecall
-#    8 FlintTierEpoch       7 FlintTruncate         7 FlintTierSession
-#    7 FlintTierMarker      7 FlintShareDisk        5 FlintAdmission
-#    4 FlintSnapshots       3 FlintClaims           3 FlintA2Probe
-#    3 ForgeMergeChain)
+#    9 FlintLocalLeg        8 FlintTierEpoch        7 FlintTruncate
+#    7 FlintTierSession     7 FlintTierMarker       7 FlintShareDisk
+#    6 FlintClaims          5 FlintAdmission        4 FlintSnapshots
+#    3 ForgeMergeChain      3 FlintA2Probe)
 #
 # FlintTruncate.tla — the pNFS truncate gate; the tranche is documented at the
 # bottom of this file, next to its runs.
@@ -316,6 +316,21 @@
 #      ON) — strict, must HOLD: safety never depended on the process
 #      singleton (the record CAS + grace carry it); the Lease buys
 #      ownership determinism and churn-freedom, not safety.
+#   Since 2026-12-12 the module carries the POST-FLIP phase (standby +
+#   marker, inline localization, defer, LegLoss, resume_standby's
+#   localize/demote/promote) and the v1.67.0 hand-off (HandOff = "on" in
+#   5k-5m); Inv adds Inv_NoReconcileUnderLiveOwner, the liveness adds
+#   LostLegResolves.
+#   5r. FlintClaimsNoHandOff.cfg  HandOff="off" (the pre-fix world) —
+#      strict, must HOLD: the gate167 defect is a TIME bound (296 s, not
+#      the next tick), which TLA does not express; same 404 states as 5k.
+#   5s. FlintClaimsHandOffAtIntent.cfg  HandOff="atIntent" (the clock
+#      dropped from a live pre-flip stale+marker) — TLC must FIND
+#      Inv_NoColdAdmission violated (F50's scrub-then-blind-flip).
+#   5t. FlintClaimsHandOffLive.cfg  HandOff="whileLocalizing" (the clock
+#      dropped while the owner keeps localizing) — TLC must FIND
+#      Inv_NoReconcileUnderLiveOwner violated (another process's resume
+#      arm acts under the live owner).
 #
 # Raid-composition lifetime tranche (F62, found LIVE on runao 2026-07-30 in
 # the very roll the F61 fix enabled).  The module had only `serving`, whose
@@ -1013,6 +1028,12 @@ strict_run FlintLocalLeg FlintLocalLegFixed3.cfg "local stale leg fixed, 3 legs 
 mutation_run FlintClaims FlintClaimsNoGrace.cfg "F50 mutation (MarkerGrace=FALSE: scrub under a live window, cold admission)" "Inv_NoColdAdmission"
 
 strict_run FlintClaims FlintClaimsNoLeader.cfg "no-leader strict (F53 world: safety never depended on the singleton)"
+
+strict_run FlintClaims FlintClaimsNoHandOff.cfg "pre-hand-off strict (HandOff=off: a deferred post-flip marker ages out the grace; safe and convergent, the fix is a time bound)"
+
+mutation_run FlintClaims FlintClaimsHandOffAtIntent.cfg "hand-off pre-flip mutation (HandOff=atIntent: a clockless live stale+marker is scrubbed, cold admission)" "Inv_NoColdAdmission"
+
+mutation_run FlintClaims FlintClaimsHandOffLive.cfg "hand-off while localizing mutation (HandOff=whileLocalizing: the resume arm acts under a live owner)" "Inv_NoReconcileUnderLiveOwner"
 
 strict_run FlintSnapshots FlintSnapshots.cfg "snapshots strict (full ordered walk, blobstore relink)"
 
