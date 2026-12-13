@@ -559,6 +559,9 @@ impl NodeAgent {
         // UNRELATED work, which is what was pushing the repair past the point
         // of being useful.
         // ===================================================================
+        // The boot-time repair measures its window from here: the moment
+        // the detector's clock starts, so it ends before that repair is due.
+        let detector_t0 = std::time::Instant::now();
         let detector_agent = Arc::new(self.clone());
         let detector_task = tokio::spawn(async move {
             let mut detector_interval = interval(Duration::from_secs(
@@ -608,6 +611,13 @@ impl NodeAgent {
         // node's staged volumes hang in reconnect forever.
         if let Err(e) = self.rehydrate_exports_from_ground_truth().await {
             warn!(error = %e, "[NODE_AGENT] Export rehydration failed (non-fatal; monitor loop retries)");
+        }
+
+        // The boot-time repair (docs/roll-consumer-nodes.md): off unless
+        // FLINT_DATA_PATH_BOOT_REPAIR is enabled. Its own task: it retries
+        // for a window and must not hold the startup up.
+        if Self::boot_repair_enabled() {
+            tokio::spawn(Arc::new(self.clone()).run_boot_repair(detector_t0));
         }
 
         // #1 fast export loss-detector: a tight (10s) loop that re-exports
@@ -4192,7 +4202,10 @@ impl NodeAgent {
                                     .and_then(|s| s.csi.as_ref())
                                     .map(|c| c.volume_handle.clone())
                                     .unwrap_or_else(|| volume_id.to_string());
-                                match self.repair_data_path(&pv, &handle).await {
+                                match self
+                                .repair_data_path(&pv, &handle, crate::driver::AssemblyMode::Degradable)
+                                .await
+                            {
                                     Ok(()) => {
                                         info!(nqn = %nqn, bdev = %rec.bdev_name,
                                             "[NVME-RECOVERY #1] raid chain rebuilt in place (detector fast path)");
@@ -4556,7 +4569,10 @@ impl NodeAgent {
                                 .and_then(|s| s.csi.as_ref())
                                 .map(|c| c.volume_handle.clone())
                                 .unwrap_or_else(|| volume_id.to_string());
-                            match self.repair_data_path(&pv, &handle).await {
+                            match self
+                                .repair_data_path(&pv, &handle, crate::driver::AssemblyMode::Degradable)
+                                .await
+                            {
                                 Ok(()) => {
                                     info!(ublk_id = id, bdev = %bdev,
                                         "[UBLK-DETECTOR] r2 raid chain rebuilt in place");
@@ -5742,6 +5758,7 @@ impl NodeAgent {
         &self,
         pv: &PersistentVolume,
         volume_handle: &str,
+        mode: crate::driver::AssemblyMode,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Contract R2: the repair is a probe→mutate window over the same
         // chain NodeStage/NodeUnstage mutate — serialize with them. A busy
@@ -5781,7 +5798,7 @@ impl NodeAgent {
         // admission, fenced replica attaches, §3 hygiene).
         let raid_bdev = self
             .driver
-            .create_raid_from_replicas(volume_handle, &replicas)
+            .create_raid_from_replicas_mode(volume_handle, &replicas, mode)
             .await?;
 
         // Anti-zombie guard: if the attachment left while we rebuilt
@@ -5956,6 +5973,206 @@ impl NodeAgent {
             }
         }
         Ok(())
+    }
+
+    /// The boot-time repair's switch (`FLINT_DATA_PATH_BOOT_REPAIR`, default
+    /// off), under the repair's own kill switch.
+    fn boot_repair_enabled() -> bool {
+        let repair_enabled = !std::env::var("FLINT_DATA_PATH_REPAIR")
+            .map(|v| v.eq_ignore_ascii_case("disabled"))
+            .unwrap_or(false);
+        repair_enabled
+            && crate::cutover::boot_repair(
+                std::env::var("FLINT_DATA_PATH_BOOT_REPAIR").ok().as_deref(),
+            )
+    }
+
+    /// THE BOOT-TIME REPAIR (docs/roll-consumer-nodes.md). After this
+    /// process starts, a raid it owes — a volume attached here and staged
+    /// here whose raid is absent, which is every consumer on the node after
+    /// its csi-node pod restarted — is rebuilt on the nvmeof backend only
+    /// once the detector has seen it missing on two passes, two minutes on:
+    /// the 10 s export detector repairs REGISTERED exports, and a new
+    /// process has none for a replicated volume. (On ublk the rehydrate
+    /// seeds the consumer chain and that backend's detector already takes
+    /// it in seconds.) The repair itself takes under a second (gate 1.67.0
+    /// rc2, drill 2.11: agent up 00:48:04, repaired 00:50:14). This tries it
+    /// straight away and every few seconds after.
+    ///
+    /// It asks for a COMPLETE assembly or nothing (`AssemblyMode`), because
+    /// seconds after a restart is when legs on nodes that restarted with
+    /// this one do not answer yet, and an ordinary assembly would build the
+    /// raid without them. And it stops before the detector's repair is due,
+    /// so that path is reached exactly as it is today: the worst this can do
+    /// is nothing.
+    async fn run_boot_repair(self: Arc<Self>, started: std::time::Instant) {
+        const INTERVAL: Duration = Duration::from_secs(5);
+        const MARGIN_SECS: u64 = 10;
+        let env_u64 = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or(default)
+        };
+        let window = Duration::from_secs(crate::cutover::boot_repair_window_secs(
+            env_u64("FLINT_DATA_PATH_DETECT_SECS", 60),
+            env_u64("FLINT_DATA_PATH_REPAIR_STRIKES", 2) as u32,
+            MARGIN_SECS,
+        ));
+        if window.is_zero() {
+            return;
+        }
+        // The last reason given per volume, so a wait is logged once and
+        // again only when it changes.
+        let mut told: std::collections::HashMap<String, String> = Default::default();
+        info!(
+            window_secs = window.as_secs(),
+            "[DATA_PATH] Boot repair: rebuilding the raids this node owes, as complete assemblies only, until the detector's repair is due"
+        );
+        while started.elapsed() < window {
+            match self.boot_repair_pass(started, &mut told).await {
+                Ok(0) => {
+                    info!(
+                        after_secs = started.elapsed().as_secs(),
+                        "[DATA_PATH] Boot repair: nothing owed is missing — done"
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(error = %e, "[DATA_PATH] Boot repair: pass could not run yet (target or API not answering)")
+                }
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+        info!(
+            window_secs = window.as_secs(),
+            "[DATA_PATH] Boot repair: window over with raid(s) still owed — left to the detector's repair"
+        );
+    }
+
+    /// One pass of [`Self::run_boot_repair`]: every volume the detector's
+    /// repair would look at (the same exclusions, in the same order — keep
+    /// the two in step) that is attached here with no raid. Returns how many
+    /// are still owed after the pass.
+    async fn boot_repair_pass(
+        &self,
+        started: std::time::Instant,
+        told: &mut std::collections::HashMap<String, String>,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        use k8s_openapi::api::storage::v1::VolumeAttachment;
+
+        let raids_resp = self
+            .disk_service
+            .call_spdk_rpc(&json!({"method": "bdev_raid_get_bdevs", "params": {"category": "all"}}))
+            .await?;
+        let raids: std::collections::HashSet<String> = raids_resp["result"]
+            .as_array()
+            .ok_or("bdev_raid_get_bdevs returned no result")?
+            .iter()
+            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .collect();
+
+        let vas: Api<VolumeAttachment> = Api::all(self.driver.kube_client.clone());
+        let attached_here: std::collections::HashSet<String> = vas
+            .list(&ListParams::default())
+            .await?
+            .items
+            .into_iter()
+            .filter(|va| {
+                va.spec.node_name == self.node_name
+                    && va.status.as_ref().map(|s| s.attached).unwrap_or(false)
+            })
+            .filter_map(|va| va.spec.source.persistent_volume_name)
+            .collect();
+        if attached_here.is_empty() {
+            return Ok(0);
+        }
+
+        let pvs: Api<PersistentVolume> = Api::all(self.driver.kube_client.clone());
+        let pv_items = pvs.list(&ListParams::default()).await?.items;
+        let degraded_direct_homes: std::collections::HashSet<String> = pv_items
+            .iter()
+            .filter(|p| {
+                p.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get("chert.us/degraded-direct"))
+                    .is_some()
+            })
+            .filter_map(|p| p.metadata.name.clone())
+            .collect();
+        let mut owed = 0usize;
+        for pv in pv_items {
+            let Some(pv_name) = pv.metadata.name.clone() else { continue };
+            let Some(csi) = pv.spec.as_ref().and_then(|s| s.csi.as_ref()) else { continue };
+            if csi.driver != "disk.csi.chert.us" {
+                continue;
+            }
+            if !matches!(crate::replica_sync::replicas_from_pv(&pv), Ok(Some(_))) {
+                continue;
+            }
+            if crate::replica_sync::is_nfs_shared_pv(&pv) {
+                continue;
+            }
+            let record_home =
+                crate::identity::storage_id_of_handle(csi.volume_handle.as_str()).to_string();
+            if degraded_direct_homes.contains(&record_home)
+                || degraded_direct_homes.contains(&pv_name)
+            {
+                continue;
+            }
+            if !attached_here.contains(&pv_name) {
+                continue;
+            }
+            let raid = crate::identity::raid_name(&crate::identity::StagedHandle::new(
+                csi.volume_handle.clone(),
+            ));
+            if raids.contains(&raid) {
+                continue;
+            }
+            match self
+                .repair_data_path(&pv, &csi.volume_handle, crate::driver::AssemblyMode::CompleteOnly)
+                .await
+            {
+                Ok(()) => {
+                    info!(
+                        volume_id = %pv_name,
+                        after_secs = started.elapsed().as_secs(),
+                        "[DATA_PATH] Boot repair succeeded — raid rebuilt with every replica, export restored, kernel reattaches"
+                    );
+                    self.emit_pv_event(
+                        &pv_name,
+                        "Normal",
+                        "VolumeDataPathRepaired",
+                        &format!(
+                            "Raid rebuilt with every replica and loopback export restored in \
+                             place on {} {}s after the node agent started; the kernel initiator \
+                             reattaches within its reconnect window — no workload restart needed",
+                            self.node_name,
+                            started.elapsed().as_secs()
+                        ),
+                    )
+                    .await;
+                    self.data_path_raid_seen.lock().await.insert(pv_name.clone());
+                    told.remove(&pv_name);
+                }
+                Err(e) => {
+                    owed += 1;
+                    let why = e.to_string();
+                    if told.get(&pv_name) != Some(&why) {
+                        info!(
+                            volume_id = %pv_name,
+                            reason = %why,
+                            "[DATA_PATH] Boot repair: not yet — retrying; the detector's repair takes over when its strikes are in"
+                        );
+                        told.insert(pv_name.clone(), why);
+                    }
+                }
+            }
+        }
+        Ok(owed)
     }
 
     async fn detect_lost_data_paths(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -6159,7 +6376,10 @@ impl NodeAgent {
                     repair_strikes,
                 )
             {
-                match self.repair_data_path(&pv, &csi.volume_handle).await {
+                match self
+                    .repair_data_path(&pv, &csi.volume_handle, crate::driver::AssemblyMode::Degradable)
+                    .await
+                {
                     Ok(()) => {
                         info!(volume_id = %pv_name, "[DATA_PATH] In-place repair succeeded — raid rebuilt, export restored, kernel reattaches");
                         self.emit_pv_event(

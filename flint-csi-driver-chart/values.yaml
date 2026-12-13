@@ -256,6 +256,24 @@ replication:
 maintenance:
   drainRoll:
     enabled: true
+    # Roll a node that hosts a consumer's raid, LAST, instead of refusing it
+    # (spdk-csi-driver/docs/roll-consumer-nodes.md). The node's csi-node pod
+    # is deleted only with every replica of what is consumed there in sync;
+    # the node agent then rebuilds the raids in place, and each consumer on
+    # the node PAUSES until it has (no I/O error: the kernel holds I/O for
+    # 300 s). With this on an upgrade needs no operator step and nothing is
+    # refused for this cause. Turn bootRepair on with it, or the pause is
+    # the detector's two minutes. Off (the default) is the behaviour
+    # described above. Modelled; not yet drilled on a cluster.
+    rollConsumerNodes: false
+  # The node agent tries to rebuild a raid it owes as soon as it starts,
+  # and every few seconds after, where today it waits for the detector to
+  # see the raid missing twice (two minutes). It rebuilds only if EVERY
+  # replica is in sync and answers, and otherwise leaves the volume to the
+  # detector's repair exactly as today. Applies to any restart of a consumer
+  # node's csi-node pod, planned or not. Off by default until drilled.
+  bootRepair:
+    enabled: false
 
 # Storage class configuration
 storageClass:

@@ -2140,6 +2140,21 @@ impl SpdkCsiDriver {
         volume_id: &str,
         replicas: &[ReplicaInfo],
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.create_raid_from_replicas_mode(volume_id, replicas, AssemblyMode::Degradable)
+            .await
+    }
+
+    /// [`Self::create_raid_from_replicas`] with the caller's say on a leg
+    /// that does not attach. `Degradable` is that function, unchanged.
+    /// `CompleteOnly` returns an error before anything is created or
+    /// written unless the assembly would hold every replica: see
+    /// [`AssemblyMode`].
+    pub async fn create_raid_from_replicas_mode(
+        &self,
+        volume_id: &str,
+        replicas: &[ReplicaInfo],
+        mode: AssemblyMode,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         use crate::catchup::{self, CatchupStore};
         use crate::replica_sync::SyncState;
 
@@ -2168,8 +2183,22 @@ impl SpdkCsiDriver {
         // leaves its leg to be judged missing, as before.
         let local_lvstores = local_lvstores_to_await(replicas, current_node);
         if !local_lvstores.is_empty() {
-            self.wait_for_local_lvstores(volume_id, &local_lvstores, LOCAL_LVSTORE_WAIT)
+            // CompleteOnly looks once and declines: its caller comes back in
+            // a few seconds, and an attempt that sat here for a minute would
+            // hold the volume's lock across the detector's own repair.
+            let budget = match mode {
+                AssemblyMode::Degradable => LOCAL_LVSTORE_WAIT,
+                AssemblyMode::CompleteOnly => std::time::Duration::ZERO,
+            };
+            let absent = self
+                .wait_for_local_lvstores(volume_id, &local_lvstores, budget)
                 .await;
+            if mode == AssemblyMode::CompleteOnly && !absent.is_empty() {
+                return Err(format!(
+                    "{ASSEMBLY_INCOMPLETE}: local lvstore(s) {absent:?} not loaded yet"
+                )
+                .into());
+            }
         }
 
         // Staging is sync-state-aware (incremental-rebuild phase 4). A
@@ -2213,6 +2242,22 @@ impl SpdkCsiDriver {
             }
         };
         let enforce = record.as_ref().map(|r| !r.epochs.is_empty()).unwrap_or(false);
+
+        if mode == AssemblyMode::CompleteOnly {
+            let recorded: Vec<(SyncState, bool)> = replicas
+                .iter()
+                .map(|r| {
+                    let rec = record.as_ref().and_then(|x| x.get(&r.lvol_uuid));
+                    (
+                        rec.map(|x| x.sync_state).unwrap_or(SyncState::InSync),
+                        rec.map(|x| x.hot_rejoin.is_some()).unwrap_or(false),
+                    )
+                })
+                .collect();
+            if let Some(why) = complete_only_blocked_by_record(&recorded) {
+                return Err(format!("{ASSEMBLY_INCOMPLETE}: {why}").into());
+            }
+        }
 
         let mut base_bdevs = Vec::new();
         // Identity uuid per base_bdevs entry, same order — the leg-size
@@ -2405,6 +2450,26 @@ impl SpdkCsiDriver {
         // BEFORE the forced-stale fallback below, which is only legal once
         // the gate has ruled the missing writers gone (or the defer
         // deadline passed).
+        // CompleteOnly stops here, before the gate, the markers, the record
+        // write and the raid: a leg that did not attach (or that the size
+        // guard set aside) makes this a degraded assembly, and that is the
+        // other mode's decision to take. Nothing has been written. Bases
+        // already attached stay attached, as they do when the gate defers;
+        // the next attempt reuses them.
+        if mode == AssemblyMode::CompleteOnly && !unavailable_replicas.is_empty() {
+            let missing: Vec<String> = unavailable_replicas
+                .iter()
+                .map(|(r, why)| format!("{} on {} ({})", r.lvol_uuid, r.node_name, why))
+                .collect();
+            return Err(format!(
+                "{ASSEMBLY_INCOMPLETE}: {} of {} replica(s) did not attach — {}",
+                missing.len(),
+                replicas.len(),
+                missing.join("; ")
+            )
+            .into());
+        }
+
         let gate_cfg = crate::freshness_gate::GateConfig::from_env();
         const F36C_DEFER_KEY: &str = "chert.us/f36c-defer";
         const F36C_RISK_KEY: &str = "chert.us/acked-tail-risk";
@@ -4473,6 +4538,50 @@ pub fn is_pv_not_found(e: &(dyn std::error::Error + Send + Sync + 'static)) -> b
     e.downcast_ref::<PvNotFound>().is_some()
 }
 
+/// What an assembly does about a replica that will not be in it.
+///
+/// `Degradable` is every assembly before 2026-12: NodeStage's, and the
+/// in-place repair the detector fires after its strikes. A leg that does
+/// not attach is left out — with the membership barrier the raid is created
+/// around it and the record marks it stale, and catch-up heals it later.
+/// Right when a leg is really gone, and it costs a copy when a leg is only
+/// slow to answer.
+///
+/// `CompleteOnly` is the boot-time repair's. It assembles only if every
+/// replica is recorded in sync and every one attaches, and otherwise creates
+/// nothing, writes nothing, and says why. The boot-time repair runs seconds
+/// after a restart, when legs on nodes that restarted with this one may not
+/// answer yet (the restart drill that deletes every node's pod at once); the
+/// detector's repair runs two minutes later, when they do. A `CompleteOnly`
+/// attempt therefore does exactly what the later one would do at its best,
+/// or leaves the volume to it (docs/roll-consumer-nodes.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblyMode {
+    Degradable,
+    CompleteOnly,
+}
+
+/// The start of every error a `CompleteOnly` assembly returns for declining.
+pub const ASSEMBLY_INCOMPLETE: &str = "complete-only assembly declined";
+
+/// Why the record alone rules a complete assembly out, if it does: each
+/// replica as `(sync state, hot-rejoin marked)`. Asked before any leg is
+/// attached, so a volume that is already degraded is not touched at all.
+pub fn complete_only_blocked_by_record(
+    replicas: &[(crate::replica_sync::SyncState, bool)],
+) -> Option<String> {
+    use crate::replica_sync::SyncState;
+    let not_in_sync = replicas.iter().filter(|(s, _)| *s != SyncState::InSync).count();
+    let rejoining = replicas.iter().filter(|(_, h)| *h).count();
+    if not_in_sync == 0 && rejoining == 0 {
+        return None;
+    }
+    Some(format!(
+        "the record has {not_in_sync} of {} replica(s) not in sync and {rejoining} mid hot-rejoin",
+        replicas.len()
+    ))
+}
+
 /// How long a stage waits for this node's lvstores before it judges a local
 /// leg (`create_raid_from_replicas`). The restart gate saw a node's disk bdev
 /// come back about 50 s after its spdk-tgt was killed (gate1650, drill 1.9).
@@ -5123,5 +5232,40 @@ mod local_lvstore_wait_tests {
         );
         assert!(lvstores_not_loaded(&want, &json!({"result": [{"name": "lvs_a0"}, {"name": "lvs_a1"}]})).is_empty());
         assert_eq!(lvstores_not_loaded(&want, &json!({"error": "spdk-tgt not up"})), want);
+    }
+}
+
+#[cfg(test)]
+mod complete_only_tests {
+    use super::*;
+    use crate::replica_sync::SyncState;
+
+    #[test]
+    fn a_fully_in_sync_record_does_not_block_a_complete_assembly() {
+        assert_eq!(
+            complete_only_blocked_by_record(&[(SyncState::InSync, false), (SyncState::InSync, false)]),
+            None
+        );
+        // No replicas recorded: nothing to object to (a legacy volume).
+        assert_eq!(complete_only_blocked_by_record(&[]), None);
+    }
+
+    #[test]
+    fn any_replica_out_of_sync_or_rejoining_blocks_it() {
+        for bad in [
+            vec![(SyncState::InSync, false), (SyncState::Stale, false)],
+            vec![(SyncState::Standby, false), (SyncState::InSync, false)],
+            vec![(SyncState::InSync, true), (SyncState::InSync, false)],
+        ] {
+            let why = complete_only_blocked_by_record(&bad);
+            assert!(why.is_some(), "{bad:?} must block a complete assembly");
+        }
+        let why = complete_only_blocked_by_record(&[
+            (SyncState::Stale, false),
+            (SyncState::InSync, true),
+            (SyncState::InSync, false),
+        ])
+        .unwrap();
+        assert!(why.contains("1 of 3") && why.contains("1 mid hot-rejoin"), "{why}");
     }
 }

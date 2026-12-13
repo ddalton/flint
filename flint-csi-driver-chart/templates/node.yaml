@@ -468,6 +468,13 @@ spec:
             # creates raids from the legs reached only, as before
             - name: FLINT_RAID_EMPTY_SLOTS
               value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            {{- if eq (toString ((.Values.maintenance).bootRepair).enabled) "true" }}
+            # Boot-time repair of owed raids, complete assemblies only
+            # (docs/roll-consumer-nodes.md). Rendered only when on: adding
+            # an env to this template rolls every csi-node pod.
+            - name: FLINT_DATA_PATH_BOOT_REPAIR
+              value: "enabled"
+            {{- end }}
           securityContext:
             privileged: true
             capabilities:
@@ -651,6 +658,13 @@ spec:
             # creates raids from the legs reached only, as before
             - name: FLINT_RAID_EMPTY_SLOTS
               value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            {{- if eq (toString ((.Values.maintenance).bootRepair).enabled) "true" }}
+            # Boot-time repair of owed raids, complete assemblies only
+            # (docs/roll-consumer-nodes.md). Rendered only when on: adding
+            # an env to this template rolls every csi-node pod.
+            - name: FLINT_DATA_PATH_BOOT_REPAIR
+              value: "enabled"
+            {{- end }}
           securityContext:
             runAsUser: 65532
             runAsGroup: 0

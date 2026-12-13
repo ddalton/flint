@@ -309,6 +309,26 @@ pub fn repair_due(
     attached_here && !raid_present && strikes_with_this >= threshold
 }
 
+/// Whether the node agent tries the in-place repair at BOOT, before the
+/// strikes (docs/roll-consumer-nodes.md). Pure core: default OFF, only an
+/// explicit enabled/true/1 turns it on.
+pub fn boot_repair(setting: Option<&str>) -> bool {
+    setting
+        .map(|v| v.eq_ignore_ascii_case("enabled") || v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false)
+}
+
+/// How long after its start the node agent keeps trying the boot-time
+/// repair. It ends `margin_secs` before the detector's repair would fire
+/// (`detect_secs` x `repair_strikes` after start), so the two never want the
+/// same volume at once and the detector's path is reached exactly as it is
+/// today. Zero when the detector is already that quick: nothing to gain.
+pub fn boot_repair_window_secs(detect_secs: u64, repair_strikes: u32, margin_secs: u64) -> u64 {
+    detect_secs
+        .saturating_mul(repair_strikes as u64)
+        .saturating_sub(margin_secs)
+}
+
 /// First-observation visibility for a total data-path collapse (7b-3 P1).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CollapseEvent {
@@ -2015,6 +2035,27 @@ mod tests {
         // Healed, or not ours: never repair.
         assert!(!repair_due(true, true, 9, REPAIR), "raid present — nothing to rebuild");
         assert!(!repair_due(false, false, 9, REPAIR), "not attached here — not ours");
+    }
+
+    #[test]
+    fn boot_repair_is_off_unless_asked_for() {
+        assert!(!boot_repair(None));
+        assert!(!boot_repair(Some("")));
+        assert!(!boot_repair(Some("disabled")));
+        assert!(boot_repair(Some("enabled")));
+        assert!(boot_repair(Some("True")));
+        assert!(boot_repair(Some("1")));
+    }
+
+    #[test]
+    fn boot_repair_window_ends_before_the_detectors_repair() {
+        // Defaults: the detector repairs at 2 x 60 s; the boot repair stops
+        // 10 s short of that.
+        assert_eq!(boot_repair_window_secs(60, 2, 10), 110);
+        // A detector already quicker than the margin leaves no window.
+        assert_eq!(boot_repair_window_secs(5, 2, 10), 0);
+        assert_eq!(boot_repair_window_secs(10, 1, 10), 0);
+        assert_eq!(boot_repair_window_secs(u64::MAX, 3, 10), u64::MAX - 10);
     }
 
     #[test]
