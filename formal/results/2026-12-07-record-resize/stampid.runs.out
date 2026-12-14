@@ -1,0 +1,10 @@
+STAMPID stampid-r20 on vc0131 | inputs: W.cfg 337c1c4f FlintCatchupSGSymV.tla 564c9c54 FlintCatchupSGSym.tla c9b44d33 FlintCatchupSG.tla 996fb5ae | 2026-12-07 16:26:28Z (run.log mtime)
+tla-mc: FlintCatchupSGSymV (89 variables, 1 symmetry permutations), 36 workers, interp engine; loaded in 0.014s
+Model checking completed. No error has been found.
+2596795466 states generated, 499823824 distinct states found. Depth 44. Checked in 28762.110s (17378 distinct/s).
+rc 0 wall 28763s
+STAMPID stampid-r22 on vc0132 | inputs: W.cfg abbb7216 FlintCatchupSGSymV.tla 564c9c54 FlintCatchupSGSym.tla c9b44d33 FlintCatchupSG.tla 513c2fa6 | 2026-12-07 15:18:29Z (run.log mtime)
+tla-mc: FlintCatchupSGSymV (89 variables, 1 symmetry permutations), 36 workers, interp engine; loaded in 0.014s
+Model checking completed. No error has been found.
+2596795466 states generated, 499823824 distinct states found. Depth 44. Checked in 24680.307s (20252 distinct/s).
+rc 0 wall 24681s
