@@ -8,7 +8,7 @@ Run it after a tla-mc upgrade, before trusting the new version's verdicts on
 flint's models.
 
 ```sh
-cargo install tla-mc --version 0.4.2 --locked     # the version flint was last checked with (2026-12-07)
+cargo install tla-mc --version 0.4.3 --locked     # the version flint was last checked with (2026-12-14)
 export FLINT_ROOT=$PWD                             # the flint checkout
 
 # 1. every gate entry through tla-mc's interpreter (15 s each; ONLY=file limits it to listed cfgs)
@@ -35,9 +35,11 @@ same verdicts and counts; lean's compiled models ~1.3× faster), 0.3.0 adds `-cl
 overflow, where it wrapped (the same verdicts and counts), 0.4.1 fixes a load crash with
 mutually recursive operators and loads chains of LETs in linear time (the same
 verdicts and counts), 0.4.2 bounds a `-cluster` node's memory for the states its
-peers send, past `-inbox-mem` writing them to a file (one machine unchanged), and
-tla-mc's own gate runs the 343 fast entries on every change. The one before
-(0.1.1, 2026-10-07) is in
+peers send, past `-inbox-mem` writing them to a file (one machine unchanged), 0.4.3
+has the seen set hold what `-fpmem` allows and take no lock, and values keep their
+hashes (the same verdicts and counts; 19 of the gate's models, compiled, 1.17×
+faster at 192 workers), and tla-mc's own gate runs the 343 fast entries on every
+change. The one before (0.1.1, 2026-10-07) is in
 `results/validation-2026-10-07/`. The recorded inputs: `gate-sweep-2026-09-29.jsonl`
 (the entries and tla-mc's verdicts then), `tlc-vs-tlcrs-2026-09-26.jsonl` and the
 two `liveness-vs-tlc-*` files (TLC's distinct counts). The runs before the move —
