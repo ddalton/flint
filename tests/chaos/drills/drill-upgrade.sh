@@ -83,7 +83,15 @@
 #                 130 s, a 138 s pause), so 150 s would pass without the boot repair. Within
 #                 120 s, pod restart and image pull included, only the boot repair is fast enough.
 #                 The summary breaks the pause down: delete -> agent start -> boot repair ->
-#                 first commit after the gap.
+#                 first commit after the gap. "The end" is the end of the PAUSE WATCH, not the
+#                 campaign's convergence: the campaign converges when the new pod on pg-0's node
+#                 is Ready, about 40 s after the delete, when the pause may not have ended or even
+#                 begun (the old pod's spdk-tgt serves through its termination grace). So the
+#                 drill keeps sampling until the I/O is back on a rebuilt raid (the new pod's agent
+#                 up, its raid base=3/3, then a commit acked after that) or PAUSE_MAX + PAUSE_WATCH
+#                 (240 s) past the delete. A pause still open at the end of the watch (no commit
+#                 in its last 5 s) fails, however short the gap measured so far. The composition,
+#                 the agent's log and the samples are all read after the watch.
 # THE CONVERGE CONTROL. UPGRADE_CONTROL=no-boot-repair (converge only) sets bootRepair.enabled=
 # false: the consumer node rolls and the detector's two strikes repair it. It must FAIL on the
 # pause; its last log line before the verdict says whether the pause check failed. A control
@@ -288,14 +296,21 @@ print("refusals=%d" % refusals)
 PY
 }
 kv() { sed -n "s/^$1=//p" "$2" | head -1; }  # <key> <file of key=value lines>
-stall_window() {  # <t_start> <t_end>: "<gap> <from> <to> <acks>", the longest gap between acked commits
-  # in the window, its two ends counted too: a pause that began before t_start or had not ended by
-  # t_end is not missed (lib.sh's max_stall_* measure only between acks)
+isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }  # a non-negative integer
+last_ack() {  # epoch of the newest acked commit, or "-"
+  timeout 15 kubectl exec -n "$NS" "$(load_pod)" -- sh -c 'tail -1 /acked/acked.log 2>/dev/null' \
+    < /dev/null 2>/dev/null | awk 'NF {print $2; exit}' | grep . || echo -
+}
+stall_window() {  # <t_start> <t_end>: "<gap> <from> <to> <acks> <open>", the longest gap between acked
+  # commits in the window, its two ends counted too: a pause that began before t_start or had not
+  # ended by t_end is not missed (lib.sh's max_stall_* measure only between acks). <open> is the gap
+  # still open at t_end: more than a few seconds and the I/O was not back by then
   kubectl exec -n "$NS" "$(load_pod)" -- sh -c "awk -v a=$1 -v b=$2 '\$2>=a && \$2<=b' /acked/acked.log" \
     < /dev/null 2>/dev/null \
     | awk -v a="$1" -v b="$2" '
         { g = $2 - (NR == 1 ? a : prev); if (g > max) { max = g; from = (NR == 1 ? a : prev); to = $2 }; prev = $2 }
-        END { if (NR) { g = b - prev; if (g > max) { max = g; from = prev; to = b } }; print max + 0, from + 0, to + 0, NR + 0 }'
+        END { o = b - a; if (NR) { o = b - prev; if (o > max) { max = o; from = prev; to = b } }
+              print max + 0, from + 0, to + 0, NR + 0, o + 0 }'
 }
 agent_started() {  # <pod>: epoch of the latest start among its node-agent containers, or "-"
   kubectl -n "$DRIVER_NS" get pod "$1" -o json 2>/dev/null \
@@ -460,6 +475,33 @@ if [ $T_FULL -ge 0 ]; then
   [ $T_INSYNC -ge 0 ] && say "all 3 legs in_sync ${T_INSYNC}s after convergence" \
     || bad "legs not all in_sync ${INSYNC_MAX}s after convergence: $(sync_states)"
 fi
+
+# ---- converge: the pause watch (see MODES, pause). Convergence came about 40 s after pg-0's
+# node's delete; the pause may still be open. The sampler keeps running through the watch.
+PAUSE_WATCH=${PAUSE_WATCH:-240}
+W_END=-
+if [ $CONVERGE = yes ] && [ "$END" = full ]; then
+  ctrl_log_since "$T0" > "$OUT/controller-watch.log"
+  roll_report "$OUT/controller-watch.log" "$PRE_NODE" > "$OUT/roll-report-watch.txt"
+  W_CDEL=$(kv cdel "$OUT/roll-report-watch.txt")
+  if isnum "$W_CDEL"; then
+    W_DL=$(( W_CDEL + PAUSE_MAX + PAUSE_WATCH )); W_SEEN=""; W_WHY="the watch ran out with the I/O not back on a rebuilt raid"
+    while [ "$(epoch)" -lt "$W_DL" ]; do
+      W_TA=$(agent_started "$(csi_node_pod "$PRE_NODE")")
+      if isnum "$W_TA" && [ "$W_TA" -gt "$W_CDEL" ] && [ "$(raid_base "$PRE_NODE")" = base=3/3 ]; then
+        [ -n "$W_SEEN" ] || W_SEEN=$(epoch)
+        W_LA=$(last_ack)
+        if isnum "$W_LA" && [ "$W_LA" -gt "$W_SEEN" ]; then
+          W_WHY="the I/O is back on the rebuilt raid (base=3/3 at +$(( W_SEEN - W_CDEL ))s, a commit acked at +$(( W_LA - W_CDEL ))s)"
+          break
+        fi
+      fi
+      sleep 5
+    done
+    W_END=$(epoch)
+    say "pause watch: ended +$(( W_END - W_CDEL ))s after pg-0's node's delete: $W_WHY"
+  fi
+fi
 kill "$SAMP_PID" 2>/dev/null; wait "$SAMP_PID" 2>/dev/null; SAMP_PID=""
 CONS_END=$(pg_node); BASE_END=$(raid_base "$CONS_END")
 [ "$BASE_END" = base=3/3 ] && say "composition on $CONS_END: $BASE_END" \
@@ -505,7 +547,6 @@ ROLLED=$(grep -c -E 'deleting csi-node pod|rolling a consumer node' "$OUT/contro
 
 # ---- converge: pg-0's node rolled in place (see MODES)
 PAUSE=-1; R_AGENT=-; R_BR=-; R_BACK=-; R_DT=-
-isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }  # a non-negative integer
 if [ $CONVERGE = yes ] && [ "$END" = full ]; then
   RR=$OUT/roll-report.txt
   roll_report "$OUT/controller.log" "$PRE_NODE" > "$RR"
@@ -557,11 +598,14 @@ if [ $CONVERGE = yes ] && [ "$END" = full ]; then
         || bad "boot repair: no 'Boot repair succeeded' for $PV in $AP's log (agent-$PRE_NODE.log)"
       [ -z "$DTL" ] || bad "boot repair: the detector repaired $PV at +${R_DT}s: the boot repair left it to the two-strike path"
     fi
-    read -r PAUSE P_FROM P_TO P_N <<EOF
-$(stall_window $(( T_CDEL - 5 )) "$(epoch)")
+    P_END=$W_END; isnum "$P_END" || P_END=$(epoch)
+    read -r PAUSE P_FROM P_TO P_N P_OPEN <<EOF
+$(stall_window $(( T_CDEL - 5 )) "$P_END")
 EOF
     if ! isnum "${P_N:-}" || [ "$P_N" -lt 2 ]; then
       PAUSE=-1; bad "pause: ${P_N:-no} acked commit(s) read from 5 s before the delete on: the pause is unmeasured"
+    elif ! isnum "${P_OPEN:-}" || [ "$P_OPEN" -gt 5 ]; then
+      bad "pause: the I/O was not back at +$(( P_END - T_CDEL ))s, the end of the watch: no commit acked in its last ${P_OPEN:-?}s (agent up +${R_AGENT}s, boot repair +${R_BR}s, detector +${R_DT}s)"
     else
       R_BACK=$(( P_TO - T_CDEL ))
       if [ "$PAUSE" -le "$PAUSE_MAX" ]; then
@@ -584,7 +628,7 @@ if [ "$CONTROL" = no-boot-repair ]; then
 fi
 
 NUM="${CONTROL:+control=$CONTROL }mode=$( [ $CONVERGE = yes ] && echo converge || echo relocate ) from=$UPGRADE_FROM to=$UPGRADE_TO end=${END:-none} refused=${REFUSED_NODE:-none} moved_to=${MOVED_TO:-none} helm=+${T_UP}s campaign=+${T_CAMPAIGN}s move=${T_MOVE}s converged=+${T_FULL}s in_sync=+${T_INSYNC}s drains=$DRAINS rolled=$ROLLED min_in_sync=$MIN_SYNC unfenced=$UNFENCED samples=$NSAMP stall=${STALL}s"
-[ $CONVERGE = yes ] && NUM="$NUM pause=${PAUSE}s agent_up=+${R_AGENT}s boot_repair=+${R_BR}s detector=+${R_DT}s io_back=+${R_BACK}s"
+[ $CONVERGE = yes ] && NUM="$NUM pause=${PAUSE}s agent_up=+${R_AGENT}s boot_repair=+${R_BR}s detector=+${R_DT}s io_back=+${R_BACK}s watch=+$( isnum "$W_END" && isnum "${W_CDEL:-}" && echo $(( W_END - W_CDEL )) || echo - )s"
 say "$NUM"
 EXPECT_RESCHEDULE=$ER READY_TIMEOUT=300 NOTES="upgrade $UPGRADE_FROM->$UPGRADE_TO end=${END:-none} converged=+${T_FULL}s stall=${STALL}s min_in_sync=$MIN_SYNC" \
   ./verify-drill.sh "$PHASE_LABEL" "$DRILL" "$T0" > "$OUT/verify.log" 2>&1
