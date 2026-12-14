@@ -39,7 +39,7 @@
 # maintenance.drainRoll.rollConsumerNodes and maintenance.bootRepair.enabled for
 # the upgrade, so every later stage runs with both on. Drill U applies the
 # converge criteria whenever the candidate renders the setting, so a --set in
-# GATE_UPGRADE_ARGS does the same. GATE_UPGRADE_PAUSE_MAX sets its pause bound.
+# GATE_UPGRADE_ARGS does the same. GATE_UPGRADE_PAUSE_MAX sets its pause bound (60 s, either mode).
 # GATE_UPGRADE=skip waives stage 0, and the gate record says so.
 #
 # Does, in order (each drill's own verdict decides; no stage is skipped):
@@ -271,7 +271,7 @@ else
   log "UPGRADE: RWO harness up (flint-r3) on $FROM; candidate $(basename "$PKG") ${GATE_UPGRADE_ARGS:-}; drill U mode ${GATE_UPGRADE_MODE:-relocate}"
   if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up && ./baseline.sh capture ) >> "$OUT/drills.log" 2>&1; then
     rwo_drill U env UPGRADE_CHART="$PKG" UPGRADE_FROM="$FROM" UPGRADE_TO="$VERSION" UPGRADE_ARGS="${GATE_UPGRADE_ARGS:-}" \
-      UPGRADE_MODE="${GATE_UPGRADE_MODE:-relocate}" PAUSE_MAX="${GATE_UPGRADE_PAUSE_MAX:-120}" \
+      UPGRADE_MODE="${GATE_UPGRADE_MODE:-relocate}" PAUSE_MAX="${GATE_UPGRADE_PAUSE_MAX:-60}" \
       ./drills/drill-upgrade.sh "$OUT/U"
     echo "from $FROM: $(tail -1 "$OUT/U/log" 2>/dev/null | cut -d' ' -f2-)" > "$OUT/upgrade-line"
     in_sync_or_fail U

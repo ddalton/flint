@@ -48,13 +48,25 @@
 #     workload    postgres never restarted (the relocation replaces the pod once: that is the
 #                 move, not a restart), no PANIC, no I/O error in its log; verify-drill.sh PASS
 #                 (acked commits all present, pg_amcheck, attachments, NVMe, mounts, driver logs)
+#     pause       the longest gap between acked commits from the upgrade's start to the end of
+#                 the PAUSE WATCH is at most PAUSE_MAX (60 s), and a gap still open at the end of
+#                 the watch fails (see MODES, pause). The move pauses the I/O once: 12 s on EC2
+#                 (2026-12-14). The watch here starts at convergence and ends when pg-0's raid
+#                 reads base=3/3 and a commit is acked after that, or PAUSE_MAX + PAUSE_WATCH
+#                 (240 s) after convergence
 #   At least 10 samples, or the redundancy checks would be vacuous (INVALID).
 #
 # THE CONTROL. UPGRADE_CONTROL=roller-off upgrades with maintenance.drainRoll.enabled=false: the
 # DS becomes RollingUpdate and Kubernetes rolls every node on pod readiness, the consumer's too,
 # without the drain or the barrier (the landmine maint_roll.rs exists for). Everything else runs
-# as above, and the drill must FAIL on its redundancy or workload checks. A control that passes
-# means those checks cannot see what the roller prevents. The gate never sets it.
+# as above, and the drill must FAIL on the pause: Kubernetes restarts pg-0's node's pod, its raid
+# with it, and in relocate mode nothing rebuilds the raid before the detector, about 130 s after
+# the agent starts. Its last log line before the verdict says whether the pause check failed. A
+# control whose pause passes means the drill cannot see a node rolled under its consumer. Not the
+# redundancy checks: on EC2 (2026-12-14) the raw roll took 114 s, faster than the record follows
+# (3 in_sync in every sample), and the pause was still open when the campaign converged. That run
+# killed the control only on the composition, read before the detector had repaired the raid: a
+# timing, not a check. The gate never sets it.
 #
 # MODES. UPGRADE_MODE=relocate (the default) is the drill above. UPGRADE_MODE=converge adds
 # --set maintenance.drainRoll.rollConsumerNodes=true --set maintenance.bootRepair.enabled=true
@@ -81,11 +93,13 @@
 #     boot repair the new pod on pg-0's node logged "Boot repair succeeded" for the volume, and
 #                 the detector's "In-place repair succeeded" did not appear for it
 #     pause       the longest gap between acked commits from 5 s before that delete to the end
-#                 is at most PAUSE_MAX (120 s), and so is the whole campaign's. Why 120 and not
-#                 150: the detector's repair cannot land sooner than about 130 s after the agent
-#                 starts (two 60 s strikes, the first tick skipped; 2.11 in the 1.67.0 gate:
-#                 130 s, a 138 s pause), so 150 s would pass without the boot repair. Within
-#                 120 s, pod restart and image pull included, only the boot repair is fast enough.
+#                 is at most PAUSE_MAX (60 s), and so is the whole campaign's. Why 60: the
+#                 detector's repair cannot land sooner than about 120 s after the agent starts
+#                 (two 60 s strikes, the first tick skipped). On EC2 (2026-12-14) the boot
+#                 repair's pauses were 9, 7 and 7 s, the detector's 127 s (the control below);
+#                 2.11 in the 1.67.0 gate: 138 s. The first bound, 120 s, cleared the detector by
+#                 7 s: a faster detector would have passed the control. 60 s leaves both sides
+#                 a wide margin, pod restart and image pull included.
 #                 The summary breaks the pause down: delete -> agent start -> boot repair ->
 #                 first commit after the gap. "The end" is the end of the PAUSE WATCH, not the
 #                 campaign's convergence: the campaign converges when the new pod on pg-0's node
@@ -125,7 +139,7 @@ if [ "$MODE" = converge ]; then
   UPGRADE_ARGS="$UPGRADE_ARGS --set maintenance.drainRoll.rollConsumerNodes=true --set maintenance.bootRepair.enabled=$BR"
 fi
 ROLL_BUDGET=${ROLL_BUDGET:-2400} MOVE_BUDGET=${MOVE_BUDGET:-600} CONVERGE_BUDGET=${CONVERGE_BUDGET:-1500} INSYNC_MAX=${INSYNC_MAX:-900}
-PAUSE_MAX=${PAUSE_MAX:-120}
+PAUSE_MAX=${PAUSE_MAX:-60}
 export RESULTS=${RESULTS:-$OUT/results.csv} ARTIFACTS=${ARTIFACTS:-$OUT/artifacts} BASELINE_DIR=${BASELINE_DIR:-$OUT/baseline}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HERE" || exit 1
@@ -429,7 +443,7 @@ DS_IMG_AFTER=$(template_images ds flint-csi-node)
 say "csi-node template after: $DS_IMG_AFTER (revision ${NEW_HASH:-none})"
 ROLL=yes
 if [ "$CONTROL" = roller-off ]; then
-  say "CONTROL roller-off: FLINT_MAINT_DRAIN=$(roller_env), DS strategy $(strategy): Kubernetes rolls the fleet; this run must FAIL"
+  say "CONTROL roller-off: FLINT_MAINT_DRAIN=$(roller_env), DS strategy $(strategy): Kubernetes rolls the fleet, pg-0's node too; this run must FAIL on the pause"
 elif ! roller_on; then
   bad "the candidate turned the roller off (FLINT_MAINT_DRAIN=$(roller_env), DS strategy $(strategy))"; ROLL=no
 fi
@@ -532,30 +546,42 @@ if [ $T_FULL -ge 0 ]; then
     || bad "legs not all in_sync ${INSYNC_MAX}s after convergence: $(sync_states)"
 fi
 
-# ---- converge: the pause watch (see MODES, pause). Convergence came about 40 s after pg-0's
-# node's delete; the pause may still be open. The sampler keeps running through the watch.
+# ---- the pause watch (see MODES, pause; and the relocate pause criterion). In converge mode it
+# runs from pg-0's node's delete, which came about 40 s before convergence; in relocate mode from
+# convergence (a roller-off control's raw roll converges with pg-0's raid gone and its I/O
+# hung). It ends when pg-0's raid reads base=3/3 (converge: in the new pod) and a commit is acked
+# after that, or PAUSE_MAX + PAUSE_WATCH on. The sampler and the watches keep running through it.
 PAUSE_WATCH=${PAUSE_WATCH:-240}
-W_END=-
-if [ $CONVERGE = yes ] && [ "$END" = full ]; then
-  ctrl_log_since "$T0" > "$OUT/controller-watch.log"
-  roll_report "$OUT/controller-watch.log" "$PRE_NODE" > "$OUT/roll-report-watch.txt"
-  W_CDEL=$(kv cdel "$OUT/roll-report-watch.txt")
-  if isnum "$W_CDEL"; then
-    W_DL=$(( W_CDEL + PAUSE_MAX + PAUSE_WATCH )); W_SEEN=""; W_WHY="the watch ran out with the I/O not back on a rebuilt raid"
+W_END=-; W_CDEL=-; W_FROM=-
+if [ $T_FULL -ge 0 ]; then
+  if [ $CONVERGE = yes ]; then
+    ctrl_log_since "$T0" > "$OUT/controller-watch.log"
+    roll_report "$OUT/controller-watch.log" "$PRE_NODE" > "$OUT/roll-report-watch.txt"
+    W_CDEL=$(kv cdel "$OUT/roll-report-watch.txt")
+    isnum "$W_CDEL" && W_FROM=$W_CDEL
+  else
+    W_FROM=$(epoch)
+  fi
+  if isnum "$W_FROM"; then
+    W_DL=$(( W_FROM + PAUSE_MAX + PAUSE_WATCH )); W_SEEN=""; W_WHY="the watch ran out with the I/O not back on a whole raid"
     while [ "$(epoch)" -lt "$W_DL" ]; do
-      W_TA=$(agent_started "$(csi_node_pod "$PRE_NODE")")
-      if isnum "$W_TA" && [ "$W_TA" -gt "$W_CDEL" ] && [ "$(raid_base "$PRE_NODE")" = base=3/3 ]; then
+      W_NODE=$(pg_node); W_NEW=yes
+      if [ $CONVERGE = yes ]; then
+        W_TA=$(agent_started "$(csi_node_pod "$PRE_NODE")")
+        isnum "$W_TA" && [ "$W_TA" -gt "$W_CDEL" ] || W_NEW=no
+      fi
+      if [ $W_NEW = yes ] && [ -n "$W_NODE" ] && [ "$(raid_base "$W_NODE")" = base=3/3 ]; then
         [ -n "$W_SEEN" ] || W_SEEN=$(epoch)
         W_LA=$(last_ack)
         if isnum "$W_LA" && [ "$W_LA" -gt "$W_SEEN" ]; then
-          W_WHY="the I/O is back on the rebuilt raid (base=3/3 at +$(( W_SEEN - W_CDEL ))s, a commit acked at +$(( W_LA - W_CDEL ))s)"
+          W_WHY="the I/O is back on a whole raid on $W_NODE (base=3/3 at +$(( W_SEEN - W_FROM ))s, a commit acked at +$(( W_LA - W_FROM ))s)"
           break
         fi
       fi
       sleep 5
     done
     W_END=$(epoch)
-    say "pause watch: ended +$(( W_END - W_CDEL ))s after pg-0's node's delete: $W_WHY"
+    say "pause watch: ended +$(( W_END - W_FROM ))s after $( [ $CONVERGE = yes ] && echo "pg-0's node's delete" || echo convergence ): $W_WHY"
   fi
 fi
 kill "$SAMP_PID" 2>/dev/null; wait "$SAMP_PID" 2>/dev/null; SAMP_PID=""
@@ -688,6 +714,29 @@ EOF
 elif [ $CONVERGE = yes ]; then
   say "converge criteria not evaluated: the campaign ended ${END:-unconverged} (already a failed check)"
 fi
+
+# ---- relocate: the pause over the whole campaign (see the relocate pause criterion)
+if [ $CONVERGE = no ] && [ $T_FULL -ge 0 ]; then
+  P_END=$W_END; isnum "$P_END" || P_END=$(epoch)
+  read -r PAUSE P_FROM P_TO P_N P_OPEN <<EOF
+$(stall_window "$T0" "$P_END")
+EOF
+  if ! isnum "${P_N:-}" || [ "$P_N" -lt 2 ]; then
+    PAUSE=-1; bad "pause: ${P_N:-no} acked commit(s) from the upgrade's start on: the pause is unmeasured"
+  elif ! isnum "${P_OPEN:-}" || [ "$P_OPEN" -gt 5 ]; then
+    bad "pause: the I/O was not back at +$(( P_END - T0 ))s, the end of the watch: no commit acked in its last ${P_OPEN:-?}s (the gap from +$(( P_FROM - T0 ))s)"
+  elif [ "$PAUSE" -le "$PAUSE_MAX" ]; then
+    say "pause: ${PAUSE}s (bound ${PAUSE_MAX}s), the longest commit gap from the upgrade's start to the end of the watch: +$(( P_FROM - T0 ))s to +$(( P_TO - T0 ))s"
+  else
+    bad "pause: ${PAUSE}s, over PAUSE_MAX=${PAUSE_MAX}s: no commit acked from +$(( P_FROM - T0 ))s to +$(( P_TO - T0 ))s"
+  fi
+fi
+if [ "$CONTROL" = roller-off ]; then
+  case "$BAD" in
+    *"|pause:"*) say "CONTROL roller-off: the pause check FAILED, as it must" ;;
+    *)           say "CONTROL roller-off: the pause check PASSED: the drill cannot see a node rolled under its consumer" ;;
+  esac
+fi
 if [ "$CONTROL" = no-boot-repair ]; then
   case "$BAD" in
     *"|pause:"*) say "CONTROL no-boot-repair: the pause check FAILED, as it must" ;;
@@ -696,7 +745,9 @@ if [ "$CONTROL" = no-boot-repair ]; then
 fi
 
 NUM="${CONTROL:+control=$CONTROL }mode=$( [ $CONVERGE = yes ] && echo converge || echo relocate ) from=$UPGRADE_FROM to=$UPGRADE_TO end=${END:-none} refused=${REFUSED_NODE:-none} moved_to=${MOVED_TO:-none} helm=+${T_UP}s campaign=+${T_CAMPAIGN}s move=${T_MOVE}s converged=+${T_FULL}s in_sync=+${T_INSYNC}s drains=$DRAINS rolled=$ROLLED min_in_sync=$MIN_SYNC unfenced=$UNFENCED samples=$NSAMP stall=${STALL}s"
-[ $CONVERGE = yes ] && NUM="$NUM pause=${PAUSE}s agent_up=+${R_AGENT}s boot_repair=+${R_BR}s detector=+${R_DT}s io_back=+${R_BACK}s watch=+$( isnum "$W_END" && isnum "${W_CDEL:-}" && echo $(( W_END - W_CDEL )) || echo - )s"
+NUM="$NUM pause=${PAUSE}s"
+[ $CONVERGE = yes ] && NUM="$NUM agent_up=+${R_AGENT}s boot_repair=+${R_BR}s detector=+${R_DT}s io_back=+${R_BACK}s"
+NUM="$NUM watch=+$( isnum "$W_END" && isnum "$W_FROM" && echo $(( W_END - W_FROM )) || echo - )s"
 say "$NUM"
 EXPECT_RESCHEDULE=$ER READY_TIMEOUT=300 NOTES="upgrade $UPGRADE_FROM->$UPGRADE_TO end=${END:-none} converged=+${T_FULL}s stall=${STALL}s min_in_sync=$MIN_SYNC" \
   ./verify-drill.sh "$PHASE_LABEL" "$DRILL" "$T0" > "$OUT/verify.log" 2>&1
