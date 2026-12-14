@@ -23,15 +23,19 @@ covered by the stability guarantee.
   then moves, is still abandoned and taken last. A node abandoned three times
   in one campaign is no longer drained and is reported. With the setting off
   the roller behaves as before. Design and model: `spdk-csi-driver/docs/roll-consumer-nodes.md`.
-  Not yet drilled on a cluster.
+  Drilled on EC2 (3 nodes, a three-replica postgres under load, upgraded from
+  1.67.0 with both settings on): the consumer's node was rolled last, the
+  consumer never moved, and its commits paused 7 to 9 s.
 - **The node agent can rebuild a raid it owes as soon as it starts**
   (`maintenance.bootRepair.enabled`, off by default). On the nvmeof backend a
   restarted csi-node pod's consumers wait about two minutes today, for the
   detector to see the raid missing twice; the rebuild itself takes under a
   second. With this on the agent tries at once and every five seconds, and
   rebuilds only if every replica is recorded in sync and attaches. Otherwise
-  it creates nothing and the detector's repair runs when it would have. Not
-  yet drilled on a cluster.
+  it creates nothing and the detector's repair runs when it would have. On
+  EC2 the consumer of a rolled node paused 7 to 9 s with it and 127 s without
+  it, and the restart gate's kill of every csi-node pod at once (2.11) stalled
+  18 s, against 138 s for 1.67.0.
 
 ### Changed
 

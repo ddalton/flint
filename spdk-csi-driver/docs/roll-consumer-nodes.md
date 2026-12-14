@@ -2,7 +2,7 @@
 
 Status: **MODELLED 2026-12-12** (`formal/FlintReplication.tla`, roll-local
 tranche; gate 303 → 313 runs). **CODED 2026-12-13, both settings off by
-default. NOT DRILLED on a cluster.** The design and the model's verdict were
+default. DRILLED on EC2 2026-12-14** (Drills, below). The design and the model's verdict were
 written before the code; the "Code" section says what was built and what the
 code needed that the model could not show.
 
@@ -236,8 +236,10 @@ node agent), `node_agent.rs` and `driver.rs`:
   consumer chain and that backend's detector already repairs within
   seconds, in the ordinary mode.
 
-Not built: the pre-pull. Whether the image pull matters is for the drill to
-say.
+Not built: the pre-pull. Whether the image pull matters was for the drill to
+say. On EC2 (2026-12-14) it did not: the new pod's agent was up 4 to 7 s after
+the old pod stopped serving, 34 to 37 s after the delete, the rest being the old
+pod's termination grace. A slower registry could change that.
 
 ## Drills
 
@@ -246,3 +248,20 @@ say.
 - 2.11 gets the same bound once the boot trigger exists.
 - New: a remote leg made unreachable during the consumer node's restart.
 - New: two consumers on the rolled node.
+
+Results, EC2 2026-12-14 (3 x i4i.2xlarge; a three-replica postgres under a
+ledger load; every run upgraded from the published 1.67.0; the numbers are on
+PR #132):
+
+- Drill U converge, three runs (one of them the gate's stage 0): no refusal; the
+  consumer's node rolled last, each node once; the consumer never moved or
+  restarted; every copy in sync at the delete and after it. The boot repair
+  rebuilt the raid 35 to 38 s after the delete, and the commit pause was 9, 7
+  and 7 s. Drill U now bounds the pause at 60 s (#130).
+- The same with `bootRepair.enabled=false` (the control): the detector repaired
+  the raid at +156 s, a 127 s pause, and the drill failed on the pause.
+- The restart gate with both settings on: every drill passed but stage 0, which
+  failed a sampling race in the drill's own barrier check (fixed in #130). 2.11
+  stalled 18 s (138 s in the 1.67.0 gate).
+- Not drilled yet: the two new drills above, more than one volume on the rolled
+  node, one- and two-replica volumes there, and an RWX consumer during the roll.
