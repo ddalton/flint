@@ -239,14 +239,23 @@ impl SpdkCsiDriver {
         Ok(selected.node_name.clone())
     }
 
-    /// Select N nodes for multi-replica volume (each replica on different node)
+    /// Select N nodes for a multi-replica volume, one leg a node: the first on
+    /// the first preferred node with room (the consumer's node, under
+    /// WaitForFirstConsumer), the rest spread by [`pick_replica_nodes`].
+    ///
+    /// Every node's disks are asked for at once, each answer bounded by
+    /// [`PLACEMENT_DISK_QUERY_TIMEOUT`]: a node whose agent fails or does not
+    /// answer in time is left out, as a failed query always was. Nothing
+    /// reserves the space chosen, so two creates at once can pick the same
+    /// disk; the lvol create on it is what fails if it runs out.
     async fn select_nodes_for_replicas(
         &self,
         replica_count: u32,
         size_bytes: u64,
+        preferred_nodes: &[String],
     ) -> Result<Vec<crate::raid::NodeDiskSelection>, MinimalStateError> {
         let size_gb = size_bytes / (1024 * 1024 * 1024);
-        debug!(replica_count, size_gb, "[DRIVER] Finding nodes for replicas");
+        debug!(replica_count, size_gb, ?preferred_nodes, "[DRIVER] Finding nodes for replicas");
 
         // Get all nodes in cluster
         let all_nodes = self.get_all_nodes().await
@@ -257,34 +266,45 @@ impl SpdkCsiDriver {
         let node_count = all_nodes.len();
         debug!(node_count, "[DRIVER] Found nodes in cluster");
 
-        let mut selected = Vec::new();
-
-        for node_name in all_nodes {
-            if selected.len() >= replica_count as usize {
-                break; // Found enough nodes
-            }
-
-            // Query disks on this node
-            match self.get_initialized_disks_from_node(&node_name).await {
-                Ok(disks) => {
-                    // Find first disk with enough space
-                    if let Some(disk) = disks.iter().find(|d| d.free_space >= size_bytes) {
-                        selected.push(crate::raid::NodeDiskSelection {
-                            node_name: node_name.clone(),
-                            disk: disk.clone(),
-                        });
-                        let device_name = &disk.device_name;
-                        let free_gb = disk.free_space / (1024 * 1024 * 1024);
-                        debug!(node_name, device_name, free_gb, "[DRIVER] Selected node for replica");
-                    }
-                }
-                Err(e) => {
+        let queries = all_nodes.into_iter().map(|node_name| async move {
+            let answer = tokio::time::timeout(
+                PLACEMENT_DISK_QUERY_TIMEOUT,
+                self.get_initialized_disks_from_node(&node_name),
+            )
+            .await;
+            (node_name, answer)
+        });
+        let mut reported = Vec::new();
+        for (node_name, answer) in futures::future::join_all(queries).await {
+            match answer {
+                Ok(Ok(disks)) => reported.push((node_name, disks)),
+                Ok(Err(e)) => {
                     let err = e.to_string();
                     warn!(node_name, err, "[DRIVER] Skipping node, query failed");
-                    continue;
+                }
+                Err(_) => {
+                    let secs = PLACEMENT_DISK_QUERY_TIMEOUT.as_secs();
+                    warn!(node_name, secs, "[DRIVER] Skipping node, its agent did not answer in time");
                 }
             }
         }
+
+        let selected = pick_replica_nodes(&reported, preferred_nodes, replica_count as usize, size_bytes);
+        let honored_preferred = selected
+            .first()
+            .is_some_and(|s| preferred_nodes.iter().any(|p| p == &s.node_name));
+        for (i, s) in selected.iter().enumerate() {
+            let node_name = &s.node_name;
+            let device_name = &s.disk.device_name;
+            let free_gb = s.disk.free_space / (1024 * 1024 * 1024);
+            let lvols = s.disk.lvol_count;
+            debug!(leg = i, node_name, device_name, free_gb, lvols, "[DRIVER] Selected node for replica");
+        }
+        info!(
+            nodes = ?selected.iter().map(|s| s.node_name.as_str()).collect::<Vec<_>>(),
+            honored_preferred,
+            "[DRIVER] Selected nodes for replicas"
+        );
 
         if selected.len() < replica_count as usize {
             return Err(MinimalStateError::InsufficientNodes {
@@ -309,11 +329,14 @@ impl SpdkCsiDriver {
         size_bytes: u64,
         replica_count: u32,
         thin_provision: bool,
+        preferred_nodes: &[String],
     ) -> Result<VolumeCreationResult, MinimalStateError> {
         debug!(volume_id, replica_count, "[DRIVER] Creating distributed multi-replica volume");
 
         // Step 1: Find N nodes with available space (each on different node)
-        let selected_nodes = self.select_nodes_for_replicas(replica_count, size_bytes).await?;
+        let selected_nodes = self
+            .select_nodes_for_replicas(replica_count, size_bytes, preferred_nodes)
+            .await?;
 
         let count = selected_nodes.len();
         info!(count, "[DRIVER] Selected nodes for replicas");
@@ -562,9 +585,10 @@ impl SpdkCsiDriver {
     /// Create volume using minimal state architecture (routing to single or multi-replica).
     ///
     /// `preferred_nodes` is the CSI topology hint (WaitForFirstConsumer's
-    /// selected node); it only steers single-replica placement. Multi-replica
-    /// (RAID) placement already spreads replicas across distinct nodes and
-    /// ignores the hint. Pass `&[]` for topology-unaware callers.
+    /// selected node). A single replica goes on the first preferred node
+    /// with room; a multi-replica volume puts its first leg there, so the
+    /// consumer's raid has a local base, and spreads the rest
+    /// ([`pick_replica_nodes`]). Pass `&[]` for topology-unaware callers.
     pub async fn create_volume(&self, volume_id: &str, size_bytes: u64, replica_count: u32, thin_provision: bool, preferred_nodes: &[String]) -> Result<VolumeCreationResult, MinimalStateError> {
         debug!(volume_id, size_bytes, replica_count, thin_provision, "[DRIVER] Creating volume");
 
@@ -586,7 +610,8 @@ impl SpdkCsiDriver {
             volume_id,
             size_bytes,
             replica_count,
-            thin_provision
+            thin_provision,
+            preferred_nodes,
         ).await?;
 
         // Add replica node labels to PV for node-based discovery on restart
@@ -4519,6 +4544,87 @@ pub fn pick_placement_node(candidates: &[(String, u64)], preferred: &[String]) -
         .map(|(name, _)| name.clone())
 }
 
+/// How long multi-replica placement waits for one node's disk report before
+/// it leaves that node out. The report is one bdev list and one lvstore list
+/// from that node's SPDK, normally well under a second.
+pub const PLACEMENT_DISK_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Pick the nodes and disks for a multi-replica volume's legs, one leg a node.
+///
+/// `nodes` is each node that answered, with the initialized disks its agent
+/// reported (any order). `preferred` is the CSI topology hint in its order;
+/// under WaitForFirstConsumer with `--strict-topology` it names the
+/// consumer's node. A disk fits if it has an lvstore and
+/// `free_space >= size_bytes`; a node is a candidate if one of its disks
+/// fits, and its leg goes on its emptiest fitting disk (ties by device name).
+///
+/// - The first leg goes on the first preferred candidate, so the consumer's
+///   raid has a local base (`create_raid_from_replicas`).
+/// - The rest go on the other candidates with the fewest lvols (over all of
+///   the node's disks), then the most free space on the disk the leg would
+///   use, then by node name. The lvol count comes first because every create
+///   raises it, thin or thick. Free space is the lvstore's free clusters,
+///   which an unwritten thin lvol does not take, so with the default thin
+///   classes free space alone would send every new volume's legs to the same
+///   node until data is written. Snapshots count as lvols.
+///
+/// Returns up to `n` selections on distinct nodes, the preferred one first;
+/// fewer when fewer nodes fit, which the caller reports. Pure, so placement
+/// can be tested without a cluster; nothing here reserves the space.
+pub fn pick_replica_nodes(
+    nodes: &[(String, Vec<DiskInfo>)],
+    preferred: &[String],
+    n: usize,
+    size_bytes: u64,
+) -> Vec<crate::raid::NodeDiskSelection> {
+    struct Candidate<'a> {
+        node: &'a str,
+        disk: &'a DiskInfo,
+        lvols: u64,
+    }
+    let fits = |d: &DiskInfo| d.lvs_name.is_some() && d.free_space >= size_bytes;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (node, disks) in nodes {
+        if candidates.iter().any(|c| c.node == node.as_str()) {
+            continue; // a node listed twice is still one node
+        }
+        // The emptiest fitting disk; among equals, the lowest device name.
+        let best = disks.iter().filter(|d| fits(d)).max_by(|a, b| {
+            a.free_space
+                .cmp(&b.free_space)
+                .then_with(|| b.device_name.cmp(&a.device_name))
+        });
+        if let Some(disk) = best {
+            let lvols = disks.iter().map(|d| u64::from(d.lvol_count)).sum();
+            candidates.push(Candidate { node: node.as_str(), disk, lvols });
+        }
+    }
+    let pick = |c: Candidate| crate::raid::NodeDiskSelection {
+        node_name: c.node.to_string(),
+        disk: c.disk.clone(),
+    };
+
+    let mut out = Vec::with_capacity(n);
+    if n == 0 {
+        return out;
+    }
+    if let Some(i) = preferred
+        .iter()
+        .find_map(|want| candidates.iter().position(|c| c.node == want.as_str()))
+    {
+        out.push(pick(candidates.remove(i)));
+    }
+    candidates.sort_by(|a, b| {
+        a.lvols
+            .cmp(&b.lvols)
+            .then_with(|| b.disk.free_space.cmp(&a.disk.free_space))
+            .then_with(|| a.node.cmp(b.node))
+    });
+    let rest = n - out.len();
+    out.extend(candidates.into_iter().take(rest).map(pick));
+    out
+}
+
 /// No PV carries this volumeHandle, as proved by a successful PV list.
 /// Typed so a caller can tell it from a failed API call, which proves
 /// nothing: DeleteVolume used to read either as "already deleted" and
@@ -4940,6 +5046,226 @@ mod placement_tests {
             pick_placement_node(&cands, &["other".to_string()]).as_deref(),
             Some("only")
         );
+    }
+}
+
+#[cfg(test)]
+mod replica_placement_tests {
+    use super::{pick_replica_nodes, DiskInfo};
+    use std::collections::BTreeMap;
+
+    const GIB: u64 = 1 << 30;
+
+    fn disk(node: &str, dev: &str, free_gib: u64, lvols: u32) -> DiskInfo {
+        DiskInfo {
+            node_name: node.to_string(),
+            pci_address: format!("0000:00:{dev}"),
+            device_name: dev.to_string(),
+            bdev_name: format!("uring_{dev}"),
+            size_bytes: 1000 * GIB,
+            free_space: free_gib * GIB,
+            model: "test".to_string(),
+            serial: None,
+            firmware: None,
+            healthy: true,
+            blobstore_initialized: true,
+            lvs_name: Some(format!("lvs_{node}_{dev}")),
+            lvol_count: lvols,
+            is_system_disk: false,
+            mounted_partitions: vec![],
+            driver: "kernel".to_string(),
+            device_type: "NVMe".to_string(),
+        }
+    }
+
+    /// One disk a node: (name, free GiB, lvols).
+    fn nodes(spec: &[(&str, u64, u32)]) -> Vec<(String, Vec<DiskInfo>)> {
+        spec.iter()
+            .map(|(n, free, lvols)| (n.to_string(), vec![disk(n, "nvme0n1", *free, *lvols)]))
+            .collect()
+    }
+
+    fn names(picked: &[crate::raid::NodeDiskSelection]) -> Vec<&str> {
+        picked.iter().map(|s| s.node_name.as_str()).collect()
+    }
+
+    fn pref(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn nothing_to_pick_picks_nothing() {
+        assert!(pick_replica_nodes(&[], &pref(&["a"]), 2, GIB).is_empty());
+        let ns = nodes(&[("a", 100, 0), ("b", 100, 0)]);
+        assert!(pick_replica_nodes(&ns, &pref(&["a"]), 0, GIB).is_empty());
+    }
+
+    #[test]
+    fn the_preferred_node_gets_the_first_leg_even_when_it_is_the_fullest() {
+        let ns = nodes(&[("a", 900, 0), ("b", 900, 0), ("c", 10, 9)]);
+        assert_eq!(names(&pick_replica_nodes(&ns, &pref(&["c"]), 2, GIB)), ["c", "a"]);
+    }
+
+    #[test]
+    fn the_first_preferred_node_with_room_wins_in_hint_order() {
+        // "z" is not a node, "c" has no room, so "b" holds the first leg.
+        let ns = nodes(&[("a", 100, 0), ("b", 100, 5), ("c", 0, 0)]);
+        let picked = pick_replica_nodes(&ns, &pref(&["z", "c", "b"]), 2, GIB);
+        assert_eq!(names(&picked), ["b", "a"]);
+    }
+
+    #[test]
+    fn a_preferred_node_without_room_holds_no_leg() {
+        let ns = nodes(&[("a", 100, 3), ("b", 100, 1), ("c", 0, 0)]);
+        assert_eq!(names(&pick_replica_nodes(&ns, &pref(&["c"]), 2, GIB)), ["b", "a"]);
+    }
+
+    #[test]
+    fn no_hint_spreads_by_lvols_then_free_space_then_name() {
+        // Fewest lvols beat more free space: "b" before "a".
+        let ns = nodes(&[("a", 900, 2), ("b", 100, 1), ("c", 500, 1), ("d", 500, 1)]);
+        // Among one-lvol nodes, more free space first ("c" and "d" before "b"),
+        // and "c" before "d" by name.
+        assert_eq!(names(&pick_replica_nodes(&ns, &[], 4, GIB)), ["c", "d", "b", "a"]);
+    }
+
+    #[test]
+    fn the_leg_goes_on_the_nodes_emptiest_fitting_disk() {
+        let mut no_lvs = disk("a", "nvme2n1", 950, 0);
+        no_lvs.lvs_name = None; // the most free space, but no lvstore to put a leg in
+        let ns = vec![(
+            "a".to_string(),
+            vec![
+                disk("a", "nvme0n1", 200, 0),
+                disk("a", "nvme1n1", 600, 0),
+                no_lvs,
+                disk("a", "nvme3n1", 600, 0), // as empty as nvme1n1; loses on the name
+            ],
+        )];
+        let picked = pick_replica_nodes(&ns, &[], 1, GIB);
+        assert_eq!(picked[0].disk.device_name, "nvme1n1");
+        // A size that only one disk can hold.
+        let picked = pick_replica_nodes(&ns, &[], 1, 300 * GIB);
+        assert_eq!(picked[0].disk.free_space, 600 * GIB);
+        assert!(pick_replica_nodes(&ns, &[], 1, 700 * GIB).is_empty());
+    }
+
+    #[test]
+    fn a_nodes_lvols_are_counted_over_all_its_disks() {
+        let ns = vec![
+            ("a".to_string(), vec![disk("a", "nvme0n1", 500, 1), disk("a", "nvme1n1", 500, 1)]),
+            ("b".to_string(), vec![disk("b", "nvme0n1", 100, 1)]),
+        ];
+        assert_eq!(names(&pick_replica_nodes(&ns, &[], 2, GIB)), ["b", "a"]);
+    }
+
+    #[test]
+    fn legs_are_on_distinct_nodes_and_too_few_nodes_give_too_few_legs() {
+        let mut ns = nodes(&[("a", 100, 0), ("b", 100, 0), ("c", 0, 0)]);
+        ns.push(("a".to_string(), vec![disk("a", "nvme1n1", 900, 0)])); // "a" again
+        let picked = pick_replica_nodes(&ns, &pref(&["a"]), 3, GIB);
+        assert_eq!(names(&picked), ["a", "b"]);
+    }
+
+    /// Create `volumes` two-replica volumes one after another on four equal
+    /// nodes, each disk updated as the create would leave it: one more lvol,
+    /// and for a thick volume the size taken from free space (a thin one
+    /// takes nothing until written). Volume `v`'s consumer is on node
+    /// `v % 4`, or unknown. Returns the legs each node holds and, per
+    /// volume, its legs' nodes.
+    fn simulate(
+        rule: impl Fn(&[(String, Vec<DiskInfo>)], &[String], usize, u64) -> Vec<String>,
+        volumes: usize,
+        thin: bool,
+        with_consumer: bool,
+    ) -> (BTreeMap<String, usize>, Vec<Vec<String>>) {
+        const NODES: [&str; 4] = ["node-a", "node-b", "node-c", "node-d"];
+        let size = 50 * GIB;
+        let mut cluster = nodes(&NODES.map(|n| (n, 1000u64, 0u32)));
+        let mut legs = BTreeMap::new();
+        let mut placed = Vec::new();
+        for v in 0..volumes {
+            let preferred = if with_consumer { pref(&[NODES[v % 4]]) } else { vec![] };
+            let picked = rule(&cluster, &preferred, 2, size);
+            assert_eq!(picked.len(), 2, "volume {v} got {picked:?}");
+            for node in &picked {
+                let d = &mut cluster.iter_mut().find(|(n, _)| n == node).unwrap().1[0];
+                d.lvol_count += 1;
+                if !thin {
+                    d.free_space -= size;
+                }
+                *legs.entry(node.clone()).or_insert(0) += 1;
+            }
+            placed.push(picked);
+        }
+        (legs, placed)
+    }
+
+    fn new_rule(ns: &[(String, Vec<DiskInfo>)], p: &[String], n: usize, size: u64) -> Vec<String> {
+        pick_replica_nodes(ns, p, n, size).into_iter().map(|s| s.node_name).collect()
+    }
+
+    /// The rule this replaces: the first `n` nodes in list order with a disk
+    /// that has room, the hint ignored.
+    fn old_rule(ns: &[(String, Vec<DiskInfo>)], _: &[String], n: usize, size: u64) -> Vec<String> {
+        ns.iter()
+            .filter(|(_, ds)| ds.iter().any(|d| d.free_space >= size))
+            .take(n)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Free space first, the hint honored: the alternative not taken.
+    fn free_first_rule(ns: &[(String, Vec<DiskInfo>)], p: &[String], n: usize, size: u64) -> Vec<String> {
+        let mut out: Vec<String> = p.iter().filter(|w| ns.iter().any(|(m, _)| m == *w)).take(1).cloned().collect();
+        let mut rest: Vec<&(String, Vec<DiskInfo>)> = ns.iter().filter(|(m, _)| !out.contains(m)).collect();
+        rest.sort_by(|a, b| b.1[0].free_space.cmp(&a.1[0].free_space).then_with(|| a.0.cmp(&b.0)));
+        out.extend(rest.into_iter().filter(|(_, ds)| ds[0].free_space >= size).take(n - out.len()).map(|(m, _)| m.clone()));
+        out
+    }
+
+    fn evenly_spread(legs: &BTreeMap<String, usize>) -> bool {
+        legs.len() == 4 && legs.values().all(|&k| k == 4)
+    }
+
+    #[test]
+    fn eight_two_replica_volumes_spread_over_four_nodes() {
+        for thin in [true, false] {
+            for with_consumer in [true, false] {
+                let (legs, placed) = simulate(new_rule, 8, thin, with_consumer);
+                assert!(evenly_spread(&legs), "thin={thin} consumer={with_consumer}: {legs:?}");
+                for (v, p) in placed.iter().enumerate() {
+                    assert_ne!(p[0], p[1], "volume {v}: both legs on one node");
+                    if with_consumer {
+                        assert_eq!(p[0], ["node-a", "node-b", "node-c", "node-d"][v % 4],
+                            "thin={thin}: volume {v}'s first leg is not on its consumer's node");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_spread_check_fails_the_old_rule_and_free_space_first_on_thin_volumes() {
+        // The old rule: every volume on node-a and node-b, thin or thick.
+        for thin in [true, false] {
+            let (legs, _) = simulate(old_rule, 8, thin, true);
+            assert_eq!(legs.get("node-a"), Some(&8), "thin={thin}: {legs:?}");
+            assert_eq!(legs.get("node-b"), Some(&8), "thin={thin}: {legs:?}");
+        }
+        // Free space first, on thin volumes, with no hint: free space never
+        // moves, so every volume lands on the same two nodes.
+        let (legs, _) = simulate(free_first_rule, 8, true, false);
+        assert!(!evenly_spread(&legs), "{legs:?}");
+        assert_eq!(legs.get("node-a"), Some(&8), "{legs:?}");
+        // With a hint the first legs follow the consumers, but every second
+        // leg goes to the emptiest-by-name node: node-a, or node-b for
+        // node-a's consumers.
+        let (legs, _) = simulate(free_first_rule, 8, true, true);
+        assert!(!evenly_spread(&legs), "{legs:?}");
+        // Thick volumes do move free space, so that rule spreads them.
+        let (legs, _) = simulate(free_first_rule, 8, false, false);
+        assert!(evenly_spread(&legs), "{legs:?}");
     }
 }
 
