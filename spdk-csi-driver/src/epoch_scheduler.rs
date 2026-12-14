@@ -506,6 +506,38 @@ pub async fn run_epoch_scheduler(driver: Arc<SpdkCsiDriver>, cfg: EpochConfig) {
     }
 }
 
+/// The per-volume gate between a scheduler cut and a hot rejoin's E_f pick.
+///
+/// The scheduler defers a volume a hot rejoin holds, but that check is not
+/// the cut: a cycle that passed it a moment before the rejoin's claim is
+/// still cutting epoch N while the rejoin lists the survivor's lvols (no
+/// epoch N yet) and picks N for its E_f. The window's strict cut then meets
+/// EEXIST and unwinds (kind replica-drop drill, 2026-12-09: the claim at
+/// 16:43:01.010, the scheduler's epoch-3 recorded at .086). The scheduler
+/// holds this gate from its claim check through the cut; the rejoin, already
+/// holding its claim, passes through it before it picks, so the cut it
+/// waited for is on the survivor when it lists, and every later cycle sees
+/// the claim and defers.
+pub(crate) fn cut_gate(volume_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    // Unit tests share volume names across threads, and one that holds a
+    // gate must not stall another's flow (a paused-clock test would advance
+    // to its own timeout while it waits): each test thread has its own.
+    #[cfg(test)]
+    let key = format!("{:?}/{}", std::thread::current().id(), volume_id);
+    #[cfg(not(test))]
+    let key = volume_id.to_string();
+    GATES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("epoch cut gate map poisoned")
+        .entry(key)
+        .or_default()
+        .clone()
+}
+
 async fn scheduler_tick(driver: &Arc<SpdkCsiDriver>, cfg: &EpochConfig) -> Result<(), RpcError> {
     use k8s_openapi::api::storage::v1::VolumeAttachment;
 
@@ -550,6 +582,9 @@ async fn scheduler_tick(driver: &Arc<SpdkCsiDriver>, cfg: &EpochConfig) -> Resul
                 continue;
             }
         };
+        // Held from the claim check through the cut (see `cut_gate`).
+        let gate = cut_gate(&volume_id);
+        let _cut = gate.lock().await;
         // A hot rejoin holds this volume: its quiesce window cuts E_f
         // strict-fresh, so a scheduler cut racing the same seq would abort
         // the window (Tier-2 7b-2 / design item 4). Defer one tick. Both

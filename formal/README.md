@@ -75,6 +75,23 @@ no-leader run holds — which is what the runaj A/B showed live: the
 dashboard's window was correct, just unowned). The role grant itself
 (F53's CSI_MODE conflation) is configuration, killed by
 `orchestrator_role.rs`, not modeled.
+Since 2026-12-12 the module also carries the **post-flip phase** and
+v1.67.0's **hand-off** (`HandOff`): the flip leaves a standby + young
+marker (clock refreshed) and an esnap head on a survivor's E_f; the
+owner keeps its claim and localizes inline (`OwnerReroot`,
+`OwnerLocalized`) or returns — `OwnerDefer` leaves the clock to age,
+`OwnerHandOff` drops it as the owner stops; `LegLoss` is gate167's
+post-flip leg death; the reconciler's standby arm (`ReconcileLocalize`
+/ `ReconcileDemote` / `ReconcilePromote`) is gated by the grace exactly
+like the scrub. `Inv_NoReconcileUnderLiveOwner` (a ghost: no reconciler
+arm acts while an owner's window is live) is the hand-off's theorem;
+`LostLegResolves` says a leg lost post-flip leaves the standby+marker
+(demoted, or promoted if localized), never in_sync. The hand-off adds
+NO reachable state — `HandOff="on"` and `"off"` reach the identical
+404 states (TLC state dumps compared, 2026-12-12) — only a shortcut
+edge into the owner-stopped, marker-past-the-grace state the reconciler
+already had to handle; what it buys (the next tick instead of 300 s
+after the flip) is a time bound, outside TLA.
 
 `FlintSnapshots.tla` (tranche 3) models the **snapshot protocol** at
 block-content level — the layer where content is `[Blocks -> version]`
@@ -577,7 +594,12 @@ on first use).  It runs one hundred and seventy-three configs, ALL required:
    budget): `Inv_NoColdAdmission` plus both liveness properties must
    hold — including the owner-dies-mid-window recovery story (marker
    ages, the survivor takes the lease, scrubs, re-warms, re-opens,
-   commits).
+   commits).  Since 2026-12-12 with the post-flip phase and the
+   hand-off ON (`HandOff="on"`, also in 5l/5m): `Inv` adds
+   `Inv_NoReconcileUnderLiveOwner` and the shape lemmas (`Inv_Shape`),
+   and `LostLegResolves` is the third liveness property. 404 distinct
+   states (tla-mc 0.4.2 and TLC 2.19 agree; 150 before the post-flip
+   phase); 5m: 542 (was 188).
 5l. `FlintClaimsNoGrace.cfg` — the pre-F50 world (`MarkerGrace=FALSE`,
    Lease still ON): TLC **must find** the cold-admission loss in 7
    states — a renewal hiccup deposes a live leader whose in-flight
@@ -607,6 +629,41 @@ on first use).  It runs one hundred and seventy-three configs, ALL required:
    one-window-at-a-time" claim above is therefore an axiom of the
    encoding, not a checked theorem — the honest statement of where
    tick granularity draws the line.)*
+5r. `FlintClaimsNoHandOff.cfg` — the pre-hand-off world (`HandOff="off"`:
+   an owner whose inline localization failed leaves its committed
+   marker's clock young, and the reconciler waits out the grace):
+   strict, **must hold**, every invariant and all three liveness
+   properties, in the same 404 states as 5k. gate167's defect (a lost
+   esnap leg demoted 296 s after the kill) is a TIME bound; the model
+   checks that the hand-off is safe and convergent, not that it is
+   faster, and this run is the checked statement that the old world
+   was safe and convergent too.
+5s. `FlintClaimsHandOffAtIntent.cfg` — the hand-off allowed PRE-flip
+   (`HandOff="atIntent"`: the intent's stale+marker carries no clock,
+   i.e. `hand_off_hot_rejoin` without its STANDBY check, on a window
+   that is still live): TLC **must find** `Inv_NoColdAdmission`
+   violated — 7 states, the NoGrace trace through the clock instead of
+   the grace (a deposed-but-alive leader's dispatch scrubs the live
+   window; the blind flip commits cold). The same run also violates
+   `Inv_NoReconcileUnderLiveOwner` one step earlier (side-checked).
+5t. `FlintClaimsHandOffLive.cfg` — the hand-off while the owner is
+   still localizing (`HandOff="whileLocalizing"`: the clock dropped,
+   the owner does not stop): TLC **must find**
+   `Inv_NoReconcileUnderLiveOwner` violated — 8 states: open, flip,
+   the early hand-off, and a deposed leader's in-flight catch-up
+   dispatch runs the resume arm under the live owner.
+
+   *(Side checks, 2026-12-12, not gate runs: dropping
+   `hand_off_hot_rejoin`'s STANDBY check from the shipped `OwnerHandOff`
+   leaves 5k/5m bit-identical (404/542) — in this model an owner
+   reaches the hand-off only after its flip and nothing can turn its
+   marker back into a stale+marker while it lives, and the module has
+   no marker identity, so the check's job (never release ANOTHER
+   window's marker) is out of its reach; a mutation that cannot lose
+   is not a run. `LostLegResolves` has teeth: with the demote arm
+   disabled both it and `WindowResolves` fail; with the resume arm's
+   `serving` guard removed (a lost leg localized to in_sync) it fails
+   while `WindowResolves` holds.)*
 6. `FlintSnapshots.cfg` — the shipped copy protocol (full ordered walk,
    blobstore relink): `Inv_SessionFaithful` holds. Action coverage
    verified — the based suffix walk contributes zero new distinct
@@ -997,6 +1054,13 @@ cannot rediscover the bug classes it exists for proves nothing.
 | `MarkerAge` gated on `winOwner = "none"` | the grace's quantitative content (300s >> window span) stated as ordering — `FLINT_HOT_REJOIN_RECONCILE_GRACE_SECS` |
 | `LeaderGate` on acquire/open only; `SpuriousChange` deposing a live holder | P1's kube-Lease tick-granularity gating ("an in-flight op is never interrupted") |
 | `Inv_NoColdAdmission` | the flip only ever lands the payload its open verified — F50's theorem |
+| `WindowCommit` -> standby + young marker, `esnap = "remote"`, `ownerLocalizing` | `mark_hot_rejoined` (replica_sync.rs): STANDBY + marker, clock refreshed at the flip; `hot_rejoin_volume` keeps its claim and localizes inline |
+| `OwnerReroot` / `OwnerLocalized` | `localize`: pad backfill, local E_f, `set_parent`; then the HotFix tie and `record_in_sync` (mark_in_sync clears the marker) |
+| `OwnerDefer` / `OwnerHandOff` (`HandOff`) | "Localization deferred": the owner returns; v1.67.0 first calls `record_hot_rejoin_handed_off` -> `hand_off_hot_rejoin` (STANDBY + this marker + a clock -> the clock dropped); a failed write leaves the grace path |
+| `LegLoss` | gate167: the copy source's spdk_tgt killed, the esnap leg dead 24 s later |
+| `ReconcileLocalize` / `ReconcileDemote` / `ReconcilePromote` | `resume_standby`: `live_head_leg` -> `localize`; gone + not localized -> `bdev_lvol_delete` the head, `record_hot_rejoin_cleared(.., true)` (HotRejoinDemoted); gone + localized -> plain standby |
+| `ReconcileReady` (all four arms) | `reconcile_marked`'s grace check (`hot_rejoin_age` < `FLINT_HOT_REJOIN_RECONCILE_GRACE_SECS`: skip; no clock reads as old) before the `sync_state` dispatch |
+| `collided` / `Inv_NoReconcileUnderLiveOwner` | the hand-off's argument: the grace guards a LIVE window in another process; after the flip only the owner works on the marker, and it hands off only after it stopped |
 | **FlintSnapshots** | |
 | `Cut` / `chain` | `apply_epoch_cut` / the blobstore snapshot chain (retained epochs) |
 | `Alloc(i)` / `ApplyWalk` oldest-first | per-epoch shallow copy; `lineage_chain` collects, `chain.reverse()` orders |

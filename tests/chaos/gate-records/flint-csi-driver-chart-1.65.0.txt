@@ -1,0 +1,23 @@
+RESTART-GATE PASS flint-csi-driver-chart 1.65.0 2026-12-08T01:21:41Z
+cluster: kubernetes-admin@kubernetes; nodes: gate1650d-aws-1 gate1650d-aws-2 gate1650d-cp-1 
+images (node driver tgt):
+  gate1650d-aws-1 docker.io/dilipdalton/flint-driver@sha256:85d407fa4fdbaeec315025384236fe1daf0cd9df6f5132bd7a80cc24cf3c097b docker.io/dilipdalton/spdk-tgt@sha256:4bd7dfbc289e79863dfc8a8e78ec4cb33057b1c1e0c38acbb9476794731189cd
+  gate1650d-cp-1 docker.io/dilipdalton/flint-driver@sha256:85d407fa4fdbaeec315025384236fe1daf0cd9df6f5132bd7a80cc24cf3c097b docker.io/dilipdalton/spdk-tgt@sha256:4bd7dfbc289e79863dfc8a8e78ec4cb33057b1c1e0c38acbb9476794731189cd
+  gate1650d-aws-2 docker.io/dilipdalton/flint-driver@sha256:85d407fa4fdbaeec315025384236fe1daf0cd9df6f5132bd7a80cc24cf3c097b docker.io/dilipdalton/spdk-tgt@sha256:4bd7dfbc289e79863dfc8a8e78ec4cb33057b1c1e0c38acbb9476794731189cd
+results:
+  2026-12-08T00:55:46Z SDL-KERNEL A PASS: target gone 30 s (controller connecting), 0 failed writes, resumed 3 s after the export returned
+  2026-12-08T00:55:46Z SDL-KERNEL B PASS: writes failed 42 s after the target went (ctrl_loss_tmo 40), controller removed
+  2026-12-08T00:55:46Z SDL-KERNEL C PASS: umount blocked 10 s with the target gone; finished 1 s after delete_controller (rc=0)
+  2026-12-08T00:55:46Z SDL-KERNEL PASS
+  2026-12-08T00:57:01Z kernel controllers (rwo): gate1650d-aws-2 nvme2 127.0.0.1 fio=off cl=300 rd=2;
+  2026-12-08T00:58:04Z done 2.2a -> PASS | 2026-12-08T00:57:06Z,2,2.2a,21,12,0,gate1650d-aws-2,gate1650d-aws-2,Y,Y,Y,PASS,Y,PASS,"RAID-host spdk-tgt kill; io_resume=19s; raid=raid_pvc-aa770a5f-878b-4d9e-8b74-b157757a761f st
+  2026-12-08T00:59:30Z done 1.9 -> PASS | 2026-12-08T00:58:07Z,1r3,1.9,46,42,0,gate1650d-aws-2,gate1650d-aws-2,Y,Y,Y,PASS,Y,PASS,"spdk-tgt hard kill; io_resume=46s"
+  2026-12-08T01:00:58Z done 1.9-again -> PASS | 2026-12-08T00:59:33Z,1r3,1.9,46,42,0,gate1650d-aws-2,gate1650d-aws-2,Y,Y,Y,PASS,Y,PASS,"spdk-tgt hard kill; io_resume=45s"
+  2026-12-08T01:04:03Z done 2.7 -> PASS | 2026-12-08T01:01:03Z,2,2.7,135,7,0,gate1650d-aws-2,gate1650d-aws-2,Y,Y,Y,PASS,Y,PASS,"r3 DOUBLE remote-leg kill; worst_ack_age=3s; raid=raid_pvc-aa770a5f-878b-4d9e-8b74-b157757a761
+  2026-12-08T01:11:11Z done 2.11 -> PASS | 2026-12-08T01:04:08Z,2,2.11,378,138,0,gate1650d-aws-2,gate1650d-aws-2,Y,Y,Y,PASS,Y,PASS,"all-at-once 3-node csi-node kill incl raid host; degraded_direct=none; acked_tail_risk=none
+  2026-12-08T01:13:02Z kernel controllers (rwx): gate1650d-aws-2 nvme2 127.0.0.1 fio=off cl=300 rd=2;
+  2026-12-08T01:13:52Z done 3.1 -> PASS | 2026-12-08T01:13:05Z,3,3.1,20,18,new:0,gate1650d-aws-2,gate1650d-cp-1,Y,Y,Y,PASS,Y,PASS,"RWX cross-node migration; nfs_pods_max=1 nfs_uid_same=Y"
+  2026-12-08T01:14:52Z done 3.2 -> PASS | 2026-12-08T01:13:54Z,3,3.2,30,25,0,gate1650d-cp-1,gate1650d-cp-1,Y,Y,Y,PASS,Y,PASS,"nfs pod delete: recreate=29s io_resume=30s estale=0"
+  2026-12-08T01:15:41Z done 3.3a -> PASS | 2026-12-08T01:14:54Z,3,3.3a,21,13,0,gate1650d-cp-1,gate1650d-cp-1,Y,Y,Y,PASS,Y,PASS,"spdk-tgt kill on nfs node: io_resume=19s nfs_restarts=0"
+  2026-12-08T01:19:48Z done 3.8 -> PASS | 2026-12-08T01:15:43Z,3,3.8,217,22,new:0,gate1650d-cp-1,gate1650d-cp-1,Y,Y,Y,PASS,Y,PASS,"RWX churn x10; nfs_uid_same=Y"
+  2026-12-08T01:20:49Z done 3.3a-again -> PASS | 2026-12-08T01:19:50Z,3,3.3a,33,26,0,gate1650d-cp-1,gate1650d-cp-1,Y,Y,Y,PASS,Y,PASS,"spdk-tgt kill on nfs node: io_resume=31s nfs_restarts=0"

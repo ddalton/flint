@@ -14,6 +14,515 @@ covered by the stability guarantee.
 
 ### Added
 
+- **The maintenance roller can roll a node that hosts a consumer's raid**,
+  where it refuses today (`maintenance.drainRoll.rollConsumerNodes`, off by
+  default). Such a node is taken last. Its csi-node pod is deleted only with
+  every replica of what is consumed there in sync, the node agent rebuilds the
+  raids in place, and each consumer on the node pauses until it has. A node
+  drained while its volume was consumed elsewhere, onto which that consumer
+  then moves, is still abandoned and taken last. A node abandoned three times
+  in one campaign is no longer drained and is reported. With the setting off
+  the roller behaves as before. Design and model: `spdk-csi-driver/docs/roll-consumer-nodes.md`.
+  Drilled on EC2 (3 nodes, a three-replica postgres under load, upgraded from
+  1.67.0 with both settings on): the consumer's node was rolled last, the
+  consumer never moved, and its commits paused 7 to 9 s.
+- **The node agent can rebuild a raid it owes as soon as it starts**
+  (`maintenance.bootRepair.enabled`, off by default). On the nvmeof backend a
+  restarted csi-node pod's consumers wait about two minutes today, for the
+  detector to see the raid missing twice; the rebuild itself takes under a
+  second. With this on the agent tries at once and every five seconds, and
+  rebuilds only if every replica is recorded in sync and attaches. Otherwise
+  it creates nothing and the detector's repair runs when it would have. On
+  EC2 the consumer of a rolled node paused 7 to 9 s with it and 127 s without
+  it, and the restart gate's kill of every csi-node pod at once (2.11) stalled
+  18 s, against 138 s for 1.67.0.
+
+### Changed
+
+- The `MaintenanceNodeRefused` event no longer says that nothing rebuilds the
+  raid after a consumer node's pod is deleted. The node agent does; the roller
+  refuses because the consumer would pause while it does.
+
+- **A diagram of a three-replica block volume**, `docs/architecture/csi/` (SVG,
+  PNG and the script that draws it): the application's node runs the RAID1 in its
+  SPDK target over the local replica and NVMe-oF/TCP legs to the other two nodes,
+  every write goes to all three replicas, and each read goes to the replica with
+  the fewest reads in flight.
+- **An article on the restart drills**, `docs/articles/2026-12-restart-drills.md`:
+  what the restart gate runs before every release, the rejoin race it caught in
+  1.67.0-rc1, how the gate itself was tested, and a brief benchmark beside
+  Mayastor 2.12.2 on EC2.
+
+## [1.67.0] - 2026-12-12
+
+The CSI driver moves, and every image and chart moves with it. A replica
+that is unreachable when its volume is staged now gets an empty slot in
+the volume's raid and rejoins it while the volume serves, instead of
+waiting until the volume is next staged (series patch 0016). A replicated
+volume can be cloned, and expanded before its first use. A restore or
+clone that was interrupted part way is finished by the provisioner's
+retry. A ReadWriteMany or ReadOnlyMany claim restored or cloned is served
+through NFS. A replica on a node whose spdk-tgt restarts keeps its place
+in the raid, and a replica that hot-rejoined from a copy on the consuming
+node keeps its connection. A volume whose pod moved to another node can
+be deleted again. A hot rejoin whose copy fails after the replica has
+joined the raid is handed to the reconciler at its next tick, instead of
+after a five-minute grace. The README has a quick start for the block
+driver. `spdk-tgt` moves to **1.11.0**, the first published
+image with patch 0016. Published at `1.67.0` (and `1.67`, `1`, `latest`),
+multi-arch (amd64 + arm64): `flint-driver`, `flint-pnfs`,
+`flint-lite-operator` (with its `flint-lean-operator` alias),
+`flint-sync`, `flint-passthrough-mounter`, `flint-s3-csi`,
+`flint-s3-worker`, `flint-s3-worker-lean`, `flint-forge-operator`,
+`flint-forge-syncer` and `flint-forge-git`; and `spdk-tgt:1.11.0`, amd64
+as before. Charts, all at appVersion `1.67.0`: `flint-csi-driver-chart`
+1.67.0, `flint-lite` 0.7.15, `flint-lite-operator` 0.6.15,
+`flint-nfs-client` 0.2.15, `flint-forge` 0.8.13, `flint-lean` 0.14.19,
+`flint-passthrough` 0.5.19 and `flint-s3-csi` 0.5.17. The crates are not
+republished. Every image is built on the Chainguard bases that were
+current on 2026-12-12.
+
+**The restart gate passed on rc2** (`tests/chaos/restart-gate.sh`; the
+record is `tests/chaos/gate-records/flint-csi-driver-chart-1.67.0.txt`).
+It ran on EC2, i4i.2xlarge spot nodes, against a release candidate built
+from this release's source: `flint-driver:1.67.0-rc2` (main at #123 plus
+#124; the published driver differs from it only by the version pins and
+the refreshed bases) with `spdk-tgt:1.11.0-rc1`, the image published as
+1.11.0. Every drill ran on one cluster and passed, 2.8 included: a node
+holding a remote replica was terminated, and the replica was re-placed and
+back in sync in 349 s, live. The run before it, on rc1, failed one check:
+replicas were not in sync five minutes after 2.13, because a hot rejoin
+whose copy had failed waited out the 300 s reconcile grace (fixed in #124;
+see Fixed). A reproduction of that fault on the same cluster demoted the
+replica 296 s after the fault on rc1, and 53 s after it on rc2.
+
+Performance, on the same cluster before the gate (rc1, `bench/run-fio.sh`):
+a 3-replica volume did about 179,000 random-read and 110,000 random-write
+IOPS at queue depth 32 × 4, and a 4 KiB write took about 110 µs at queue
+depth 1 (medians of 3 runs). Against 1.60.0's run of the same harness in
+October, on other nodes, random reads matched (179,168 against 179,327
+IOPS) and random writes were faster (110,130 against 66,149). The
+write figure is the hardware's: 110,000 4 KiB random writes a second is
+the i4i.2xlarge drive's published limit, and each replica writes every
+block to its own drive. October's run also took an epoch snapshot every
+300 s, against every 1800 s since 1.60.2.
+
+Validated 2026-12-12, on the build box, on the release tree (main at #125
+plus this release's pins). The advisory gate is clean across 7 lockfiles;
+every Chainguard pin is current; the lite chart render matches its
+fixture; and `crdgen` reproduces the three CRDs. Every shipped binary
+builds `--locked` for x86_64 and aarch64 musl, and the binaries carry the
+new pins and a marker of each fix that has one (#108, #112, #114, #117,
+#118, #122 and #124), along with the barrier, kube 4.2.1 and rusqlite
+0.43. Only `flint-nfs-server`, `flint-nfs-proxy` and `flint-pnfs-mds`
+link SQLite. The `spdk-csi-driver` lib suite passes 2890 with 0 failed (7
+ignored), and the s3csi tests run as root pass 128. `spdk-tgt` 1.11.0 is
+not rebuilt: it is the image the restart gate ran (image
+`sha256:d796a6d5…`), tagged 1.11.0, and its inputs (`Dockerfile.spdk` and
+the patch series) have not changed since it was built. rust-ci passed on
+main at #124, and system-chainsaw at #125.
+
+### Added
+
+- The README has a quick start for the block driver: prepare each node
+  (hugepages, the NVMe-over-TCP initiator), install the chart from the
+  registry, initialize the disks in the dashboard, and mount a test volume.
+  The chart README's Quick Start now installs the released chart and points
+  to it, instead of a checkout-only install that left out node preparation
+  and disk setup.
+- spdk-tgt can create a raid1 with an empty slot (series patch 0016):
+  `bdev_raid_create` takes `""` for a base bdev of a raid1 without a
+  superblock, the raid comes online with the members it names, and
+  `bdev_raid_add_base_bdev` fills the slot later. This is the groundwork
+  for a replica that is unreachable when its volume is staged: today the
+  volume's raid is built without it and has no slot for it, so the replica
+  rejoins only when the raid is next assembled. The driver now passes it
+  (below). SPDK v26.09 refuses `""`; any request that names every base bdev
+  behaves as before.
+- Chart, kind mode only: `spdkTarget.kindMode.coreByNode` (`node:core;…`)
+  gives each kind node's SPDK target a core of its own, and
+  `tests/system/kind-spdk.sh` sets it (`SPDK_CORES=shared` keeps the old
+  behavior). Without it every node's target polled core 0 of the one host
+  and they shared it: on the test box a 2-replica volume's fsync took
+  66-69 ms (ReadWriteOnce) and 210 ms (ReadWriteMany), against 3.1 and
+  8.8 ms with a core each. Production clusters run one target per host and
+  are not affected.
+
+### Changed
+
+- A replica that is unreachable when its volume is staged rejoins the
+  volume's raid while it serves, once it returns and catches up, instead of
+  waiting until the volume is next staged. NodeStage now creates the raid
+  with an empty slot for each replica it leaves out, which needs an
+  spdk-tgt with series patch 0016. A 2-replica volume staged with one
+  replica reachable is now a raid with one empty slot, not served direct
+  without a raid (`chert.us/degraded-direct`), so it gets its redundancy
+  back the same way. With an spdk-tgt that refuses empty slots the stage
+  assembles as before. The chart value `driver.raidEmptySlots: disabled`
+  turns the empty slots off. While a slot is empty, the volume reads
+  as degraded (`disk.chert.us/replica-health`, `VolumeDegraded` events),
+  as for a raid that lost a replica while serving; before, a raid built
+  without a replica read as healthy.
+- The node agent logs an SPDK lookup or teardown that finds its object
+  already gone at DEBUG instead of ERROR. These answers are routine: a hot
+  rejoin's cleanup deletes its exports on every in-sync node, and probes
+  look up exports that may not exist. They made up most of the driver's
+  ERROR lines (67 of 79 in a restart-gate run) and hid the real ones. Any
+  other failure of those calls, and every failure of any other call, is
+  still an ERROR.
+
+### Fixed
+
+- A replica that hot-rejoined a raid, then lost its leg before its data
+  was copied over (its copy source's spdk-tgt restarted), stayed recorded
+  as a standby for up to five minutes before it was demoted and rebuilt.
+  When the hot rejoin's own copy fails after the leg has joined the raid,
+  the controller now hands the rejoin to the reconciler, which takes it at
+  the next catch-up tick (60 s) instead of after the 300 s grace that
+  guards a rejoin window possibly still live in another controller process.
+  A rejoin window that has not yet joined the raid keeps the grace. Found
+  by the 1.67.0 restart gate on EC2: the leg was lost 24 s after the copy
+  source's restart and demoted 272 s later, so the volume missed the
+  gate's five-minute deadline for all replicas in sync. No data was at
+  risk: the record never called the replica in sync, and the volume served
+  on its other replicas.
+- A volume whose pod moved to another node could not be deleted: its PV
+  stayed `Released`, and every DeleteVolume failed with `guarded_destroy:
+  lvol is namespaced by subsystem … with live controller(s)`. The node
+  agent's export rehydration pass (every 60 s) rebuilds the consumer side
+  of each volume a VolumeAttachment names this node for, and a
+  VolumeAttachment stays attached through NodeUnstage and for seconds
+  after it, until the volume is detached. A pass in that time, for a volume
+  stored on another node, rebuilt what the unstage had torn down: an SPDK
+  initiator connected to the storage node's export, and a loopback export
+  for a kernel that had disconnected. Nothing removed them,
+  and the initiator's live controller kept the lvol from being deleted. The
+  pass now rebuilds a volume's consumer side (its loopback export, its
+  remote initiator chain, its ublk disk, and the detector entries that
+  rebuild them) only when it can take the volume's lock without waiting, so
+  never beside a NodeStage or NodeUnstage, and while a stage of the volume
+  is mounted on the node. After a csi-node pod restart, the case the pass
+  is for, the stage's mount is still there and it rebuilds as before. Found
+  on kind, where the replica-restart test refused to start because the
+  standard suite had left rwo-pvc-migration's volume behind. Without this
+  change the suite left it in 3 of 6 runs; with it, in none of 5.
+
+- A ReadWriteMany claim restored from a snapshot or cloned from another
+  claim is served through an NFS server, as a new ReadWriteMany claim is.
+  It was attached as a block device to every node that mounted it. The
+  first node mounted the volume's ext4 filesystem. The stage on a second
+  node ran `e2fsck -fy` on the same disk, live on the first node, and
+  refused to mount it, so pods there never started; when that stage
+  retried, the first node lost its path to the disk and its filesystem
+  shut down, failing the writes in flight. When the pods were gone, the
+  node's unstage took the volume for NFS-served and left its disk
+  connected, so deleting the claim never finished: the lvol refused to be
+  destroyed under a live controller, and the PV stayed Released. A
+  ReadOnlyMany claim restored or cloned was served over NFS, but the NFS
+  server reconciler, which recreates a dead server for its attached
+  clients, skipped it, and its export root did not get the class's
+  `nfs.chert.us/dirMode`. CreateVolume now records the NFS keys on a
+  restore or clone of a ReadWriteMany or ReadOnlyMany claim, and checks
+  the class's `dirMode` before it creates anything, as for a new claim.
+- A replica on a node whose spdk-tgt restarts keeps its place in the
+  volume's raid instead of dropping out and being rebuilt. The node agent
+  brought a restarted target's disks and local exports back within seconds,
+  but re-exported the replicas it serves to other nodes only on its next
+  60-second pass. A consumer drops a replica it cannot reach for 20 seconds,
+  so about two restarts in three left each such volume degraded until
+  catch-up had rebuilt the replica. The agent now re-exports them as soon as
+  the restarted target's disks are back.
+- A PVC clone of a replicated volume (`numReplicas` > 1) is created instead
+  of refused with FAILED_PRECONDITION. The driver snapshots the source on
+  each in-sync replica, restores the clone from that snapshot with the
+  class's replica count, and then deletes the snapshot, as a user would
+  through a VolumeSnapshot. The copy the clone was made from stays until the
+  clone is deleted, as after a restore.
+- A replicated volume can be expanded before it is first used. The expand
+  waited for the volume's replica sync record, which is written when the
+  volume is first staged, so a resize of a new, unused PVC stayed pending
+  until a pod mounted it. A volume without a record now reads as its
+  initial record (every replica in sync), as everywhere else in the driver.
+- A restore from a snapshot, or a PVC clone, that was interrupted part way
+  is finished by the provisioner's retry instead of failing for good. The
+  retry found the clone the interrupted attempt had made and failed "File
+  exists" on every attempt, and the claim stayed Pending: the orphan sweep
+  never reaps lvols of a claim that is still waiting for its volume. A
+  restore or clone now takes over the clone (and the temporary snapshot a
+  single-replica PVC clone cuts) that an earlier attempt made under the same
+  name. It also runs to the end when the provisioner gives up waiting on it,
+  as a plain create already does, and the provisioner's retry is answered
+  from that run.
+
+- A replica that hot-rejoined a volume's raid from a copy on the consuming
+  node lost its connection to the raid again straight after the rejoin. This
+  is the case when the consumer holds the volume's only in-sync replica, as
+  for a 2-replica volume served where its healthy replica lives. The rejoin's
+  cleanup took the copy source's access off the rejoined replica, and here
+  the copy source was the consumer itself. Writes then waited on the
+  rejoined replica until it dropped out of the raid, and the volume was
+  degraded again. The cleanup now leaves the consumer's access in place.
+
+## [1.66.0] - 2026-12-10
+
+The CSI driver moves, and every image and chart moves with it. An fsync
+on a flint volume now reaches the drive of every replica (series patch
+0015). Hot rejoin no longer pauses a volume's writes for an add that
+cannot succeed, and no longer fails its quiesce window on a scheduler cut
+or on SPDK's examine. A ReadOnlyMany reader on another node no longer cuts
+the volume's NFS server off from its disk. `osv-scanner.toml` now accepts
+three advisories, all unmaintained-crate notices with no fix; the
+GHSA-qwgh-2vcv-g2f7 entry, which matched nothing, is gone. `spdk-tgt`
+moves to **1.10.0**, the first published image with patch 0015. Published
+at `1.66.0` (and `1.66`, `1`, `latest`), multi-arch (amd64 + arm64):
+`flint-driver`, `flint-pnfs`, `flint-lite-operator` (with its
+`flint-lean-operator` alias), `flint-sync`, `flint-passthrough-mounter`,
+`flint-s3-csi`, `flint-s3-worker`, `flint-s3-worker-lean`,
+`flint-forge-operator`, `flint-forge-syncer` and `flint-forge-git`; and
+`spdk-tgt:1.10.0`, amd64 as before. Charts, all at appVersion `1.66.0`:
+`flint-csi-driver-chart` 1.66.0, `flint-lite` 0.7.14,
+`flint-lite-operator` 0.6.14, `flint-nfs-client` 0.2.14, `flint-forge`
+0.8.12, `flint-lean` 0.14.18, `flint-passthrough` 0.5.18 and
+`flint-s3-csi` 0.5.16. The crates are not republished. Every image is
+built on the Chainguard bases that were current on 2026-12-10.
+
+**The restart gate passed, over two runs on one cluster**
+(`tests/chaos/restart-gate.sh`; the record is
+`tests/chaos/gate-records/flint-csi-driver-chart-1.66.0.txt`). It ran on
+EC2, i4i.2xlarge spot nodes, against a release candidate built from this
+release's source: `flint-driver:1.66.0-rc2` (main with #108; the
+published driver differs from it only by the version pins and the
+refreshed bases) with `spdk-tgt:1.10.0-rc1`, the image published as
+1.10.0. The gate now also runs three drills for faults found live after
+earlier releases had passed it (2.12, 2.13 and 2.14), and, with a fourth
+node, 2.8, which terminates the node of one of a volume's remote replicas.
+An earlier run, on rc1, ended in a spot reclaim, but its 2.14 had shown
+hot rejoin pausing a raid that had no slot for the returning replica,
+every ~7 minutes (fixed in #108; see Fixed). On rc2, every drill passed
+but 2.8, which failed one check: its driver-log scan counted the hot
+rejoin's own cleanup, which deletes its temporary exports on every node
+and logs each miss at ERROR. Every product check of that 2.8 passed. With
+the scan fixed, 2.8 ran again on the same cluster after a fresh install,
+and passed: the lost replica was re-placed and back in sync in 275 s,
+live. The record keeps both runs' result lines, the failed 2.8 included.
+Two known-bad configurations failed the drills as they must: 2.14 on the
+rc1 driver, and 2.12 with all three dead-path bounds turned off.
+
+Validated 2026-12-10, on the build box, on the release tree (main at #110
+plus this release's pins). The advisory gate is clean across 7 lockfiles,
+with the three accepted unmaintained-crate notices; every Chainguard pin
+is current; the lite chart render matches its fixture; and `crdgen`
+reproduces the three CRDs. Every shipped binary builds `--locked` for
+x86_64 and aarch64 musl, and the binaries carry the new pins and a
+marker of each fix above (#99, #101, #106 and #108), along with the
+barrier, kube 4.2.1 and rusqlite 0.43. Only `flint-nfs-server`,
+`flint-nfs-proxy` and `flint-pnfs-mds` link SQLite. The `spdk-csi-driver`
+lib suite passes 2871 with 0 failed (7 ignored), and the s3csi tests run
+as root pass 128. `spdk-tgt` 1.10.0 is not rebuilt: it is the image the
+restart gate ran (image `sha256:bb53497d…`), tagged 1.10.0, and its
+inputs (`Dockerfile.spdk` and the patch series) have not changed since it
+was built. rust-ci and system-chainsaw passed on main at #108.
+
+### Fixed
+
+- A replica that came back after dropping out of a 2- or 3-replica volume
+  could take many times longer than it should to rejoin, or not rejoin
+  within 15 minutes. Two things failed the hot rejoin's quiesce window, and
+  each failure sent the replica back through a full catch-up before the next
+  try. First, the epoch scheduler and a hot rejoin could take the same epoch
+  number: the scheduler checked for a hot rejoin, a rejoin claimed the
+  volume a moment later and picked the next epoch for its final snapshot,
+  and the scheduler then cut that epoch first. The window refuses a snapshot
+  name that already exists, so it unwound. Now a hot rejoin waits for a
+  scheduler cut already in flight before it picks. Second, the window cloned
+  the replica's new head from the final snapshot as soon as that snapshot's
+  bdev appeared on the replica's node, while SPDK was still examining it and
+  held it open for writing. SPDK then made the clone degraded, with no bdev,
+  yet reported success, and the window removed the replica export's
+  namespace before it failed to add the missing head. Now the window waits
+  for SPDK's examine, and checks that the head is a bdev before it touches
+  the namespace. No data was at risk: the replica was stale for the whole
+  window. A kind drill that drops one replica of a 3-replica volume found
+  both: after a 90 s network cut, three windows in a row failed (one of
+  each, then the clone again), and the replica was still not back 15
+  minutes later.
+
+- A hot rejoin no longer pauses a volume's writes every few minutes for an
+  add that cannot succeed. When a 3-replica volume's pod moves while one
+  replica is unreachable, the volume's new raid is built from the two
+  replicas it can reach and has no slot for the third. The returning
+  replica is correctly rebuilt and then waits as a standby until the raid
+  is next assembled. Until now, hot rejoin did not check for a free slot.
+  Every ~7 minutes it paused the live raid's I/O (about 0.4 s), snapshotted
+  every replica, and failed the add ("no empty slot found", -22). The
+  failure sent the standby back through catch-up, and the controller the
+  attempt connected was left for catch-up to cut. Now hot rejoin refuses
+  before it pauses anything when the raid has no empty slot, and an attempt
+  that fails detaches the controller it connected. No data was at risk: the
+  add failed before it changed the raid. The restart gate's 2.14 drill on
+  EC2 found it.
+
+- An fsync on a flint volume was acknowledged with the data possibly still
+  in the drive's volatile write cache, so a power loss could take writes an
+  application had been told were durable. Nothing below a volume ever
+  flushed the drive: the io_uring disk bdev took no FLUSH, the blobstore
+  never flushed its device, and a 2- or 3-replica volume's remote legs
+  completed every FLUSH without sending it (SPDK's `bdev_nvme` default
+  `enable_flush = false`). The NVMe-oF target also dropped the FUA bit, which
+  Linux sets on journal commits and `O_DSYNC` writes instead of sending a
+  FLUSH. Now a FLUSH reaches every replica's drive, and a FUA write completes
+  only after a FLUSH that follows it (SPDK patch 0015, and the node agent
+  always sets `enable_flush`). On the box, 200 fsyncs went from 0 drive
+  FLUSHes to 402 on a 1-replica volume and to 804 on a 2-replica volume
+  (both replicas' drives), and 200 `O_DSYNC` writes from 0 to 202 and 404.
+  On a drive with a volatile cache an fsync now waits for that flush, as it
+  does on a local disk. Drives that report no volatile write cache, such as
+  AWS i4i instance storage, are unaffected: the kernel and `bdev_nvme` skip
+  the flush, so it costs nothing there.
+
+- A ReadOnlyMany volume read from a node other than its NFS server's could
+  cut the NFS server off from its own disk. The node agent's export
+  rehydration pass, which runs every 60 s on every node, treated only
+  ReadWriteMany volumes as served through NFS, which it has done since it
+  arrived in 1.16.0; flint serves ROX through NFS too. On the volume's node,
+  the pass took a ROX reader's VolumeAttachment for the volume's block
+  consumer: it rebuilt the volume's NVMe-oF export for the reader's node
+  and removed the NFS server's node from the export's allowed hosts. SPDK
+  drops a removed host's connections, so the NFS server lost its backing
+  disk within a minute of the reader attaching, and its reconnects were
+  refused until a later pass put its node back (60 s later in the run that
+  found it). With the chart's default `nvmeof` backend this includes an NFS
+  server on the volume's own node. Meanwhile the server's I/O stalled and
+  readers' uncached reads hung. On the reader's node the same pass built an
+  NVMe-oF chain to a volume it only mounts over NFS. On a kind cluster the
+  cut never healed (a reconnect there is always refused), so the server's
+  writes were dropped at `ctrl_loss_tmo` and every `sync` on the host hung
+  behind it, which is what failed the `clean-shutdown` system test in the
+  standard suite. The pass now uses the CSI RPCs' own classification:
+  a volume is NFS-served when its access modes include ReadWriteMany or
+  ReadOnlyMany. As a second check, it treats a PV that has an NFS backing
+  PV as NFS-served whatever its access modes say, and logs a warning.
+  Six other places told NFS-served volumes apart with the same RWX-only
+  test, and now use the same classification: replica export
+  reconciliation, lost-data-path detection, hot-rejoin, catch-up, the
+  maintenance roll and the cutover planner's flag clearing. No failure
+  from them was observed: a two-replica ROX volume read from its NFS
+  server's node ran 180 s with no false data-path loss and no server
+  bounce before this change. A new system test in the standard suite,
+  `rox-cross-node-reader`, puts a ROX volume's only reader on a node other
+  than its NFS server's and watches the server node's connection to its
+  disk for two passes. Built from main before this fix, it failed 36 s
+  into the watch, when the pass ran; with the fix the connection stayed
+  live for all 150 s.
+- The `rwx-single-replica` system test (nfs-only and standard suites)
+  appended to one shared file from several NFS clients without a lock and
+  accepted 5 of each writer's 10 lines. NFS has no atomic append, so two
+  clients appending at once can write at the same offset and lose a line.
+  On 2026-12-08 the test failed once on main's CI (its verifier's output
+  was not captured); on a kind cluster on the build box, appends from two
+  nodes lost lines in every round. The Linux kernel NFS server loses these
+  appends too: in 30 rounds of rapid appends from two nodes, knfsd lost
+  119 of 900 and Flint 229 of 900. Each append is now made holding an
+  exclusive `flock` (an NFSv4 LOCK), the writers are spread over the
+  nodes, and the verifier requires all 30 lines. It now waits for the
+  writers to complete instead of sleeping a fixed 15 s, and on failure CI
+  captures the verifier's and the writers' output.
+
+### Known limitations
+
+- **A sudden power loss can damage the volumes on a drive with a volatile
+  write cache.** SPDK's blobstore, which keeps the map of every volume on
+  a disk, assumes the disk keeps writes in the order they complete. A
+  drive with a volatile cache (`write back` in
+  `/sys/block/<disk>/queue/write_cache`, as on most consumer SSDs) can
+  write its cache out in any order, so after a power loss a volume, or
+  every volume on the disk, can fail to open, two volumes can end up
+  sharing space, a deleted volume can come back with its data cleared, and
+  a thin volume can show data from a volume deleted earlier. Data an
+  application flushed is on the drive (the fsync fix above), but cannot be
+  read if its volume no longer opens. Drives that report no volatile cache
+  (many datacenter SSDs with power-loss protection, AWS i4i instance
+  storage, EBS) are not affected, and neither is a crash or restart that
+  keeps the drive powered. The README's "Drives with a volatile write
+  cache" says how to check a disk and what to do. Turning a consumer
+  drive's cache off fixes it but costs almost all of its write speed: on a
+  Crucial P310, random 4 KiB writes to a thick volume dropped from 516,000
+  to 22,500 IOPS. An SPDK patch that orders the blobstore's writes passes
+  SPDK's unit and functional suites but, as written, costs thin volumes
+  82-95% of their first-write speed on such a drive, so it is not shipped.
+
+### Changed
+
+- `osv-scanner.toml` no longer ignores GHSA-qwgh-2vcv-g2f7. On 2026-10-30
+  the advisory narrowed to block-buffer 0.11.0 up to 0.12.1. Flint's
+  lockfiles carry 0.10.4, outside that range, and 0.12.1, which has the fix,
+  so the entry matched nothing and osv-scanner reported it unused. The three
+  unmaintained-crate acceptances stay.
+
+## [1.65.0] - 2026-12-08
+
+The CSI driver moves, and every image and chart moves with it. raid1
+gets a membership barrier: a lost leg is recorded before the writes that
+missed it are acknowledged (series patch 0014; a new chart value,
+`driver.membershipBarrier`, default on, so this is a minor release). A
+restage no longer serves a stale leg beside an in-sync one. kube moves to
+4.2.1 and serde_json to 1.0.157 for three advisories, and rusqlite to 0.43
+(SQLite 3.54.1) for a fourth, which 1.63.0 and 1.64.0 shipped accepted.
+`osv-scanner.toml` accepts three advisories, all unmaintained-crate
+notices with no fix. (Corrected after the release: this line said four,
+counting GHSA-qwgh-2vcv-g2f7, but that entry had matched nothing since the
+advisory narrowed to block-buffer 0.11.0 up to 0.12.1 on 2026-10-30.)
+`spdk-tgt` moves
+to **1.9.0**, the first published image with patch 0014. Published at
+`1.65.0` (and `1.65`, `1`, `latest`), multi-arch (amd64 + arm64):
+`flint-driver`, `flint-pnfs`, `flint-lite-operator` (with its
+`flint-lean-operator` alias), `flint-sync`, `flint-passthrough-mounter`,
+`flint-s3-csi`, `flint-s3-worker`, `flint-s3-worker-lean`,
+`flint-forge-operator`, `flint-forge-syncer` and `flint-forge-git`; and
+`spdk-tgt:1.9.0`, amd64 as before. Charts, all at appVersion `1.65.0`:
+`flint-csi-driver-chart` 1.65.0, `flint-lite` 0.7.13,
+`flint-lite-operator` 0.6.13, `flint-nfs-client` 0.2.13, `flint-forge`
+0.8.11, `flint-lean` 0.14.17, `flint-passthrough` 0.5.17 and
+`flint-s3-csi` 0.5.15. The crates are not republished. Every image is
+built on the Chainguard bases that were current on 2026-12-08.
+
+**The restart gate passed** (`tests/chaos/restart-gate.sh`; the record
+is `tests/chaos/gate-records/flint-csi-driver-chart-1.65.0.txt`) on EC2,
+three i4i.2xlarge spot nodes with the barrier on, against a release
+candidate built from this release's source: `flint-driver:1.65.0-rc4`
+(main with #95, on this release's base images; the published driver
+differs from it only by the version pins) with `spdk-tgt:1.9.0-rc1`, the
+image published as 1.9.0. It took four runs. The first failed five
+checks: a stage that ran before its node's lvstore had loaded left a
+3-replica volume on two legs after drill 2.7 (fixed: see the barrier
+entry), and four drills failed only on the driver-log scan: in 2.2a and
+1.9 it counted SPDK v26.09's "not found" answer to a lookup, and in both
+3.3a runs it counted NVMe re-export and rehydrate retries that succeeded
+on the next tick (both fixed in the scan, and the re-export now logs its
+success). The second run, with the fixes, passed; the third, on kube
+4.2.1, passed again; and the fourth, on a new cluster after the SQLite
+upgrade (SQLite is the NFS state store that the stage-3 drills restart
+and move), passed as well. In it all ten drills passed, a stage waited
+for its lvstore in 2.2a, 1.9 and 1.9-again (1 to 20 s), 2.7's double
+leg kill stalled writes 7 s with all three legs back, and the NFS pod
+deleted in 3.2 was serving again in 30 s with no stale file handle.
+
+Validated 2026-12-08, on the build box, on the release tree (main at #95
+plus this release's pins). The advisory gate is clean across 7 lockfiles,
+every Chainguard pin is current, the lite chart render matches its
+fixture, and `crdgen` reproduces the three CRDs. Every shipped binary
+builds `--locked` for x86_64 and aarch64 musl, and the binaries carry the
+new pins, the barrier, the lvstore wait, kube 4.2.1 and rusqlite 0.43;
+only `flint-nfs-server`, `flint-nfs-proxy` and `flint-pnfs-mds` link
+SQLite. The `spdk-csi-driver` lib suite passes 2862 with 0 failed (7
+ignored), and the s3csi tests run as root pass 128. `spdk-tgt` 1.9.0 is
+not rebuilt: it is the image the restart gate and the barrier drills ran
+(image `sha256:0966cad8…`), tagged 1.9.0, and its inputs (`Dockerfile.spdk`
+and the patch series) have not changed since it was built. rust-ci and
+system-chainsaw (nfs-only, Kerberos) passed on each of #92 to #95.
+
+### Added
+
 - **The raid1 membership barrier: a lost leg is recorded before the
   writes that missed it are acknowledged** (2026-12-05; series patch 0014,
   `membership_barrier.rs`, chart `driver.membershipBarrier`, env
@@ -207,6 +716,26 @@ covered by the stability guarantee.
   `Value`. flint parses JSON from the network (the S3 and lite gateway
   APIs, the node agent's), so these are fixed, not accepted. The driver
   moves from 1.0.140, the other crates from 1.0.151.
+- **rusqlite 0.43 (bundled SQLite 3.54.1), for RUSTSEC-2026-0459; the
+  advisory is fixed, no longer accepted** (2026-12-08;
+  `spdk-csi-driver/Cargo.toml` + `Cargo.lock`, `osv-scanner.toml`). The
+  SQLite bundled before 3.54.0 (CVE-2026-119375) could return stale
+  page-cache memory from a query on a crafted database whose `-wal` file
+  has a mismatched page size. The attacker must plant both files where
+  the process opens its database, so 1.63.0 and 1.64.0 shipped with the
+  advisory accepted. SQLite is the NFSv4 and pNFS state store
+  (`state_backend/sqlite.rs`, `extent_alloc.rs`), linked by the
+  per-volume NFS server, the pNFS server and the lite NFS proxy. rusqlite
+  moves from 0.31.0 to 0.43.0 and libsqlite3-sys from 0.28.0 (SQLite
+  3.45.0) to 0.40.0 (SQLite 3.54.1). The acceptance is removed from
+  `osv-scanner.toml`: the CVE gate passes without it, and fails on this
+  advisory with the old lockfile.
+  - rusqlite is built with only the `cache` default feature
+    (`prepare_cached`). The other default, `ffi-sqlite-wasm-rs`, is for
+    wasm targets and would add two crates to the lockfile.
+  - rusqlite no longer binds a `u64` unless its `fallible_uint` feature is
+    on. The state backend already binds offsets and ids as `i64`; one
+    extent-allocator test bound a `u64` and now casts it the same way.
 
 ## [1.64.0] - 2026-11-24
 
@@ -12533,7 +13062,10 @@ neither tag represents a supported upgrade source.
 
 No security advisories at this release.
 
-[Unreleased]: https://github.com/ddalton/flint/compare/v1.64.0...HEAD
+[Unreleased]: https://github.com/ddalton/flint/compare/v1.67.0...HEAD
+[1.67.0]: https://github.com/ddalton/flint/compare/v1.66.0...v1.67.0
+[1.66.0]: https://github.com/ddalton/flint/compare/v1.65.0...v1.66.0
+[1.65.0]: https://github.com/ddalton/flint/compare/v1.64.0...v1.65.0
 [1.64.0]: https://github.com/ddalton/flint/compare/v1.63.0...v1.64.0
 [1.63.0]: https://github.com/ddalton/flint/compare/v1.62.1...v1.63.0
 [1.62.1]: https://github.com/ddalton/flint/compare/v1.62.0...v1.62.1

@@ -12,8 +12,10 @@
 // driver calls its OWN node agent over HTTP (call_node_agent to self), so
 // an HTTP handler reached from a locked CSI path must NEVER acquire. Lock
 // only at non-nesting entry points: NodeStage/NodeUnstage (main.rs),
-// repair_data_path (the background repair entry), and force_unstage (driven
-// by the controller's DeleteVolume, never from a locked path). The lock is
+// repair_data_path (the background repair entry), force_unstage (driven
+// by the controller's DeleteVolume, never from a locked path), and the
+// export rehydration pass's consumer-side rebuilds (`try_acquire`: a
+// background pass skips a busy volume rather than wait). The lock is
 // NOT reentrant; a nested acquire on the same volume deadlocks until the
 // acquire timeout fires.
 //
@@ -64,13 +66,7 @@ pub async fn acquire(key: &crate::identity::StorageId) -> Result<VolumeGuard, St
     if !enabled() {
         return Ok(VolumeGuard { _guard: None });
     }
-    let entry = {
-        let mut map = registry().lock().expect("volume-lock registry poisoned");
-        map.entry(key.as_str().to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    match tokio::time::timeout(acquire_budget(), entry.lock_owned()).await {
+    match tokio::time::timeout(acquire_budget(), entry(key).lock_owned()).await {
         Ok(guard) => Ok(VolumeGuard { _guard: Some(guard) }),
         Err(_) => Err(format!(
             "volume lock for {} not acquired within {}s — another operation holds it \
@@ -79,6 +75,27 @@ pub async fn acquire(key: &crate::identity::StorageId) -> Result<VolumeGuard, St
             acquire_budget().as_secs()
         )),
     }
+}
+
+/// [`acquire`] without waiting, for a background pass: `None` = a stage,
+/// unstage, repair or force-unstage holds the volume right now, and the
+/// pass leaves it to that operation this tick. A pass must not queue
+/// behind one: what it decided from before the wait (an attached
+/// VolumeAttachment, a snapshot of the target's subsystems) is stale once
+/// the holder is done, and the holder may be an unstage it would undo.
+/// With the lock disabled every call gets a (no-op) guard.
+pub fn try_acquire(key: &crate::identity::StorageId) -> Option<VolumeGuard> {
+    if !enabled() {
+        return Some(VolumeGuard { _guard: None });
+    }
+    entry(key).try_lock_owned().ok().map(|guard| VolumeGuard { _guard: Some(guard) })
+}
+
+fn entry(key: &crate::identity::StorageId) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = registry().lock().expect("volume-lock registry poisoned");
+    map.entry(key.as_str().to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 #[cfg(test)]
@@ -103,6 +120,32 @@ mod tests {
         let g3 = acquire(&crate::identity::StorageId::of_handle("test-vol-serialize")).await;
         assert!(g3.is_ok());
         std::env::remove_var("FLINT_VOLUME_LOCK_ACQUIRE_SECS");
+    }
+
+    #[tokio::test]
+    async fn try_acquire_refuses_a_held_volume_and_takes_a_free_one() {
+        let key = crate::identity::StorageId::of_handle("test-vol-try");
+        let held = acquire(&key).await.expect("acquire");
+        assert!(try_acquire(&key).is_none(), "a held volume is refused without waiting");
+        assert!(
+            try_acquire(&crate::identity::StorageId::of_handle("test-vol-try-other")).is_some(),
+            "another volume is not held"
+        );
+        drop(held);
+        let guard = try_acquire(&key).expect("a released volume is free");
+        assert!(
+            acquire_within_a_second(&key).await.is_err(),
+            "a try_acquire guard holds the volume like an acquire guard"
+        );
+        drop(guard);
+        assert!(try_acquire(&key).is_some());
+    }
+
+    async fn acquire_within_a_second(key: &crate::identity::StorageId) -> Result<VolumeGuard, ()> {
+        tokio::time::timeout(Duration::from_secs(1), entry(key).lock_owned())
+            .await
+            .map(|g| VolumeGuard { _guard: Some(g) })
+            .map_err(|_| ())
     }
 
     #[tokio::test]

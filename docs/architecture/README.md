@@ -208,6 +208,20 @@ and a table whose row heights come from the wrapped text. The grammar is deliber
   advance width and refuses to write a plate whose text overflows a box; `--geometry`
   then measures the real widths in Chrome. Both have caught real clipping.
 
+## The CSI driver's replicated volume
+
+`csi/flint-replicated-volume.svg` (and its 2x PNG) is not part of the deck: it draws the
+block driver's three-replica volume, the shape both the restart gate
+(`tests/chaos/restart-gate.sh`) and the EC2 benchmarks run. It is drawn with this kit,
+imported rather than copied, and it is all neutral, because the CSI driver is not a front
+end. Its type is larger than the plates', because it is read at a page's column width.
+The script's header lists where each box and arrow was checked: the chart, the SPDK
+source, and the counters of the limits1 run (2026-12-12).
+
+```
+python3 csi/replicated-volume.py --png   # writes csi/flint-replicated-volume.svg and .png (Chrome)
+```
+
 ## Two renditions, one source of prose
 
 The **PDF is canonical**: twelve dense A3-landscape plates, for reading and printing.

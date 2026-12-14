@@ -223,6 +223,17 @@ spec:
             - name: VIRTUAL_DISK_LVS_NAME
               value: {{ .Values.spdkTarget.kindMode.virtualDisk.lvsName | quote }}
             {{- end }}
+            {{- if and .Values.spdkTarget.kindMode.enabled .Values.spdkTarget.kindMode.coreByNode }}
+            # This node's reactor core, by NODE_NAME (spdk-csi-start-kind.sh).
+            - name: SPDK_KIND_CORE_BY_NODE
+              value: {{ .Values.spdkTarget.kindMode.coreByNode | quote }}
+            {{- if or (gt (int .Values.spdkTarget.kindMode.virtualDisk.sizeMB) 0) (not .Values.spdkTarget.kindMode.virtualDisk.device) }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            {{- end }}
           securityContext:
             privileged: true
             capabilities:
@@ -453,6 +464,17 @@ spec:
             # creates consumer raids without it
             - name: FLINT_MEMBERSHIP_BARRIER
               value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
+            # empty raid1 slots at NodeStage (series patch 0016): "disabled"
+            # creates raids from the legs reached only, as before
+            - name: FLINT_RAID_EMPTY_SLOTS
+              value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            {{- if eq (toString ((.Values.maintenance).bootRepair).enabled) "true" }}
+            # Boot-time repair of owed raids, complete assemblies only
+            # (docs/roll-consumer-nodes.md). Rendered only when on: adding
+            # an env to this template rolls every csi-node pod.
+            - name: FLINT_DATA_PATH_BOOT_REPAIR
+              value: "enabled"
+            {{- end }}
           securityContext:
             privileged: true
             capabilities:
@@ -539,6 +561,17 @@ spec:
             - name: VIRTUAL_DISK_LVS_NAME
               value: {{ .Values.spdkTarget.kindMode.virtualDisk.lvsName | quote }}
             {{- end }}
+            {{- if and .Values.spdkTarget.kindMode.enabled .Values.spdkTarget.kindMode.coreByNode }}
+            # This node's reactor core, by NODE_NAME (spdk-csi-start-kind.sh).
+            - name: SPDK_KIND_CORE_BY_NODE
+              value: {{ .Values.spdkTarget.kindMode.coreByNode | quote }}
+            {{- if or (gt (int .Values.spdkTarget.kindMode.virtualDisk.sizeMB) 0) (not .Values.spdkTarget.kindMode.virtualDisk.device) }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            {{- end }}
           securityContext:
             privileged: true
             capabilities:
@@ -621,6 +654,17 @@ spec:
             # creates consumer raids without it
             - name: FLINT_MEMBERSHIP_BARRIER
               value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
+            # empty raid1 slots at NodeStage (series patch 0016): "disabled"
+            # creates raids from the legs reached only, as before
+            - name: FLINT_RAID_EMPTY_SLOTS
+              value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            {{- if eq (toString ((.Values.maintenance).bootRepair).enabled) "true" }}
+            # Boot-time repair of owed raids, complete assemblies only
+            # (docs/roll-consumer-nodes.md). Rendered only when on: adding
+            # an env to this template rolls every csi-node pod.
+            - name: FLINT_DATA_PATH_BOOT_REPAIR
+              value: "enabled"
+            {{- end }}
           securityContext:
             runAsUser: 65532
             runAsGroup: 0
@@ -667,6 +711,10 @@ spec:
             # creates consumer raids without it
             - name: FLINT_MEMBERSHIP_BARRIER
               value: "{{ .Values.driver.membershipBarrier | default "enabled" }}"
+            # empty raid1 slots at NodeStage (series patch 0016): "disabled"
+            # creates raids from the legs reached only, as before
+            - name: FLINT_RAID_EMPTY_SLOTS
+              value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
           securityContext:
             privileged: true
             capabilities:

@@ -28,10 +28,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 P=$here/spdk-csi-driver/spdk-patches
 UPSTREAM=${SPDK_UPSTREAM:-https://github.com/spdk/spdk.git}
-# the unit-test suites the series touches (blob, lvol, raid, nvmf ctrlr)
-SUITES="test/unit/lib/blob/blob.c/blob_ut test/unit/lib/lvol/lvol.c/lvol_ut
+# the unit-test suites the series touches (blob, blob_bdev, lvol, raid, nvmf ctrlr and ctrlr_bdev)
+SUITES="test/unit/lib/blob/blob.c/blob_ut test/unit/lib/blob/blob_bdev.c/blob_bdev_ut
+test/unit/lib/lvol/lvol.c/lvol_ut
 test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut test/unit/lib/bdev/raid/bdev_raid.c/bdev_raid_ut
-test/unit/lib/bdev/raid/raid1.c/raid1_ut test/unit/lib/nvmf/ctrlr.c/ctrlr_ut"
+test/unit/lib/bdev/raid/raid1.c/raid1_ut test/unit/lib/nvmf/ctrlr.c/ctrlr_ut
+test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut"
 
 die() { echo "spdk-patches: $*" >&2; exit 1; }
 git_id() {  # committer identity for am/rebase in the scratch clone
@@ -73,6 +75,12 @@ cmd_test() {
         fi
     done
     rm -f "$stamp"
+    # a unit test outside SUITES that no longer builds is a failure too: a
+    # change to a shared file can break a suite that is not listed (and make -k
+    # then skips the directories after it)
+    if grep -E "spdk\.unittest\.mk:[0-9]+: .*\] Error" "$log" >&2; then
+        echo "FAIL a unit test failed to build (build log: $log)"; fails=$((fails + 1))
+    fi
     if [ "$fails" != 0 ]; then
         grep -E "error|Error [0-9]|No module named" "$log" | grep -v "Waiting for" | head -10 >&2 || true
         die "$fails suite(s) failed (build log: $log)"

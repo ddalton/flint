@@ -15,17 +15,41 @@ A flint-csi-driver chart is not pushed without a restart-gate record:
 `RESTART_GATE_WAIVER="<why>"` is set (printed into the release log).
 
 ```sh
-# Flint <version> installed with the candidate images, chaos SCs applied
+# Flint installed at the PREVIOUS release (release "flint-csi", disks initialized),
+# chaos SCs applied. Stage 0 upgrades it to the candidate: by default the chart in
+# this checkout, packaged; GATE_UPGRADE_CHART=<tgz|dir|oci://...> and
+# GATE_UPGRADE_ARGS="--set images.flintCsiDriver.tag=<rc>" pick another.
 KUBECONFIG=~/.kube/<cluster>.yaml AWS_REGION=<region> AWS_PROFILE=rolesanywhere \
-  tests/chaos/restart-gate.sh <version>      # ~45 min; writes the record on PASS
+  tests/chaos/restart-gate.sh <version>      # ~105 min; writes the record on PASS
 ```
 
-It runs `kernel-deadline-test.sh` (a same-node kernel controller waits out a
+It starts with the upgrade drill (`drills/drill-upgrade.sh`, drill U): a real
+`helm upgrade` from the installed release to the candidate, under the Postgres
+ledger. The maintenance roller replaces the csi-node pods one node at a time and
+refuses the node whose spdk-tgt holds the volume's raid; the drill then takes the
+documented operator step (move the consumer off that node) and requires the whole
+fleet on the candidate, never fewer than two of three legs in sync, every acked
+commit present, and no commit pause over 60 s, watched until the I/O is back on a
+whole raid (`GATE_UPGRADE_PAUSE_MAX`). `GATE_UPGRADE=skip` waives it, and the gate record says so.
+If the cluster is not wholly on the candidate afterwards, the gate stops.
+`GATE_UPGRADE_MODE=converge` runs it with the roller rolling the consumer's node
+itself (`maintenance.drainRoll.rollConsumerNodes` and `maintenance.bootRepair.enabled`
+on, `spdk-csi-driver/docs/roll-consumer-nodes.md`): no refusal and no operator step,
+no node rolled twice, the consumer never moved, every copy in sync from that node's
+delete on, the raid rebuilt by the boot repair, and its commit pause within 60 s. The later stages then run with both settings on.
+`UPGRADE_CONTROL=no-boot-repair` (drill U alone) is that mode's control, and
+`UPGRADE_CONTROL=roller-off` the default mode's: each must fail on the pause.
+
+Then it runs `kernel-deadline-test.sh` (a same-node kernel controller waits out a
 target outage; the `ctrl_loss_tmo` backstop fails it; `delete_controller`
-releases a blocked unmount), then RWO r3 2.2a, 1.9 twice, 2.7, 2.11 and RWX
-3.1, 3.2, 3.3a twice, 3.8 — every drill that restarts or kills spdk-tgt or a
-csi-node pod under a mounted volume. Needs 3 storage nodes (the control plane
-may be one) and SSM access for the kill drills.
+releases a blocked unmount), then RWO r3 2.2a, 1.9 twice, 2.7, 2.11, 2.12,
+2.13, 2.14 and RWX 3.1, 3.2, 3.3a twice, 3.8 — every drill that restarts or
+kills spdk-tgt or a csi-node pod under a mounted volume, plus a leg
+black-holed after a restart (2.12), a block-mode volume through a restart
+(2.13) and the consumer partitioned off the network (2.14). Needs 3 storage
+nodes (the control plane may be one) and SSM access for the kill drills.
+`NODE_LOSS=1` adds 2.8 last (a remote-leg node terminated and deleted, the
+leg re-placed and rebuilt): it consumes a node, so it needs a fourth.
 
 **Why it is a gate.** These drills last ran on 2026-07-21. On 2026-08-02 the
 consumer's kernel initiator got a 20 s fail-fast bound; it passed every unit

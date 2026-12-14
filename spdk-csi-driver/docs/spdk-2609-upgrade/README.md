@@ -152,7 +152,7 @@ Consequences on v26.09 without a fix, per flint path:
 
 `write-cache-advertise.patch` sets `write_cache = 1` on lvol bdevs (correct with the flush handler present: an lvol does hold volatile state that FLUSH commits) and derives a raid's `write_cache` from its bases at configure time. With it, v26.09 advertises VWC on every flint export exactly as v26.05 did unconditionally. The upstream unit test `bdev_raid_ut.c:774` still passes because its base bdevs report no cache.
 
-What FLUSH-to-sync_md actually protects is narrower than the F5 write-up implies: the blobstore persists a thin cluster allocation (extent page or md sync) before it completes the write that allocated it (`blob_insert_cluster_msg`), so allocations are durable at IO completion regardless of FLUSH. The chart still calls the F5 fixes a hard dependency for ublk mode, so the property should be preserved, and the fix is ten lines.
+What FLUSH-to-sync_md actually protects is narrower than the F5 write-up implies: the blobstore persists a thin cluster allocation (extent page or md sync) before it completes the write that allocated it (`blob_insert_cluster_msg`), so allocations are durable at IO completion regardless of FLUSH. (Corrected 2026-12-08: *written* at IO completion, not durable. On a drive with a volatile write cache the extent page can still be in the cache, and nothing orders it after the zeroes or data it maps, or after the super block's dirty mark. With 0015 a FLUSH reaches the drive and makes everything before it durable. A drafted patch that orders the blobstore's metadata writes (drafted as 0016, never in the series; the series' 0016 is the raid1 empty slot) passed SPDK's unit and functional suites but cost thin volumes 82-95% of their first-write speed on the box's write-back drive, because upstream serializes the inserts of one extent page and each took a drive flush; it is not shipped. The root README's "Drives with a volatile write cache" documents the exposure for users.) The chart still calls the F5 fixes a hard dependency for ublk mode, so the property should be preserved, and the fix is ten lines.
 
 ### 4.4 RPC decoders are generated (`9c06b926d`, `59392d738`, YAML schema)
 
@@ -218,6 +218,8 @@ Both patch variants carry the change: `spdk-csi-driver/raid-skip-rebuild.patch` 
 ### 6.3 Finding: FLUSH never reaches a remote leg today
 
 `bdev_nvme` completes FLUSH locally unless both `bdev->write_cache` and `g_opts.enable_flush` are set (`bdev_nvme.c:3442`). `enable_flush` defaults to `false` and flint's `bdev_nvme_set_options` call sets only timeouts. So on v26.05 the raid1's FLUSH fan-out reaches the local lvol and is dropped for every remote leg; the peer's lvol FLUSH handler runs only for its own local raid. Whether that matters is bounded by 4.3's last paragraph, but it is not the behaviour the F5 narrative describes. To make it real: pass `enable_flush: true` in `bdev_nvme_set_options`, and on v26.09 also ship `write-cache-advertise.patch` so the peer advertises VWC.
+
+Done 2026-12-08: `nvme_recovery::DeadTargetTimeouts::set_options_params` always sends `enable_flush: true`, from the node agent at bring-up and from a restarted target's first attach (`spdk_native`). Found again by a box run: a 2-replica volume's 201 host FLUSHes reached the drive 0 times. With patch 0015 (the uring bdev and the blobstore flush the drive) a FLUSH now reaches every replica's drive.
 
 ### 6.4 Smaller findings
 

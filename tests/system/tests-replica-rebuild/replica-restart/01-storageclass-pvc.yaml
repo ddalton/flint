@@ -1,0 +1,22 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: flint-restart-2r
+provisioner: disk.csi.chert.us
+parameters:
+  numReplicas: "2"
+  thinProvision: "true"
+allowVolumeExpansion: false
+volumeBindingMode: Immediate
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: restart-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: flint-restart-2r
+  resources:
+    requests:
+      storage: 2Gi

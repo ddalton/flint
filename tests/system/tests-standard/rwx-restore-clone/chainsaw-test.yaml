@@ -1,0 +1,103 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/v0.2.15/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rwx-restore-clone
+spec:
+  steps:
+  - name: 00-source
+    try:
+    - apply:
+        file: 00-source.yaml
+    - assert:
+        file: 00-assert.yaml
+  - name: 01-snapshot
+    try:
+    - apply:
+        file: 01-snapshot.yaml
+    - assert:
+        file: 01-assert.yaml
+  - name: 02-claims
+    try:
+    - apply:
+        file: 02-claims.yaml
+  - name: 03-shared
+    try:
+    - apply:
+        file: 03-pods.yaml
+    # Each pod writes a file and waits for its partner's, on another node:
+    # only one shared filesystem shows it. A pod that fails says which.
+    - script:
+        shell: bash
+        timeout: 600s
+        content: |
+          #!/bin/bash
+          for _ in $(seq 1 270); do
+            for p in rwxr-r1 rwxr-r2 rwxr-c1 rwxr-c2; do
+              if [ "$(kubectl -n $NAMESPACE get pod $p -o jsonpath='{.status.phase}')" = "Failed" ]; then
+                echo "ERROR: $p failed:"; kubectl -n $NAMESPACE logs $p; exit 1
+              fi
+            done
+            n=$(kubectl -n $NAMESPACE get pods rwxr-r1 rwxr-r2 rwxr-c1 rwxr-c2 \
+              -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -c Succeeded)
+            [ "$n" = 4 ] && break
+            sleep 2
+          done
+          for p in rwxr-r1 rwxr-r2 rwxr-c1 rwxr-c2; do kubectl -n $NAMESPACE logs $p; done
+    - assert:
+        file: 03-assert.yaml
+    catch:
+    # How each claim was served: an NFS-shared volume has a flint-nfs
+    # server pod and nfs.chert.us/enabled in its PV's attributes.
+    - script:
+        shell: bash
+        content: |
+          for c in rwxr-restored rwxr-cloned; do
+            pv=$(kubectl -n $NAMESPACE get pvc $c -o jsonpath='{.spec.volumeName}')
+            echo "== $c -> $pv"
+            [ -n "$pv" ] || continue
+            echo "attributes: $(kubectl get pv $pv -o jsonpath='{.spec.csi.volumeAttributes}')"
+            echo "nfs server pod: $(kubectl -n flint-system get pod flint-nfs-$pv -o name 2>&1)"
+            kubectl get volumeattachments -o json | jq -r --arg pv "$pv" \
+              '.items[] | select(.spec.source.persistentVolumeName == $pv or .spec.source.persistentVolumeName == ("flint-nfs-pv-" + $pv))
+               | "VA \(.spec.source.persistentVolumeName) on \(.spec.nodeName) attached=\(.status.attached)"'
+          done
+    - podLogs:
+        name: rwxr-r1
+    - podLogs:
+        name: rwxr-r2
+    - podLogs:
+        name: rwxr-c1
+    - podLogs:
+        name: rwxr-c2
+  - name: 04-delete
+    try:
+    # Deleting the claims must delete their volumes. A claim served as a
+    # block device on several nodes left its disk connected after the pods
+    # went (the node took it for NFS-served), and its lvol refused to be
+    # destroyed: the PV stayed Released.
+    - script:
+        shell: bash
+        timeout: 480s
+        content: |
+          #!/bin/bash
+          PVS=""
+          for c in rwxr-restored rwxr-cloned; do
+            PVS="$PVS $(kubectl -n $NAMESPACE get pvc $c -o jsonpath='{.spec.volumeName}')"
+          done
+          kubectl -n $NAMESPACE delete pod rwxr-r1 rwxr-r2 rwxr-c1 rwxr-c2 --wait=true --timeout=180s
+          kubectl -n $NAMESPACE delete pvc rwxr-restored rwxr-cloned --wait=false
+          left=""
+          for _ in $(seq 1 150); do
+            left=""
+            for pv in $PVS; do kubectl get pv $pv >/dev/null 2>&1 && left="$left $pv"; done
+            if [ -z "$left" ]; then echo "OK: the restored and cloned claims' PVs are deleted:$PVS"; exit 0; fi
+            sleep 2
+          done
+          echo "ERROR: PV(s) still there 300 s after their claims were deleted:$left"
+          for pv in $left; do
+            kubectl get pv $pv -o jsonpath='{.metadata.name}{" "}{.status.phase}{" "}{.metadata.finalizers}{"\n"}'
+            kubectl get events -A --field-selector involvedObject.name=$pv \
+              -o jsonpath='{range .items[*]}{.reason}{": "}{.message}{"\n"}{end}' | tail -3 | cut -c1-400
+          done
+          exit 1

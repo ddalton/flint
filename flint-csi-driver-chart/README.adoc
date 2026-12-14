@@ -31,6 +31,19 @@ these CRDs installed. The chart can also install them for you via
 are already present. Snapshots are optional: all non-snapshot operations
 work without the CRDs.
 
+=== Drives with a volatile write cache
+
+On a drive that acknowledges writes from a volatile cache (`write back` in
+`/sys/block/<disk>/queue/write_cache`, as on most consumer SSDs), a sudden
+power loss can damage the volumes on that node's disks: a volume can fail
+to open, two volumes can end up sharing space, and a deleted volume can
+come back. Drives that report no volatile cache, as many datacenter SSDs
+with power-loss protection, AWS i4i instance storage and EBS do, are not
+affected. Otherwise use a UPS that shuts the nodes down cleanly, or turn
+the drive's cache off at every boot, which costs a consumer drive most of
+its write speed. How to check a disk, and what each option costs:
+https://github.com/ddalton/flint#volatile-write-cache[Drives with a volatile write cache].
+
 === Hugepages Configuration
 
 By default each node running Flint CSI reserves hugepages for SPDK. Configure
@@ -92,20 +105,26 @@ helm install flint-csi ./flint-csi-driver-chart \
 
 == Quick Start
 
+Each node that holds volumes needs hugepages and the NVMe-over-TCP
+initiator before the install, and its spare disk initialized from the
+dashboard after it. The top-level README's
+https://github.com/ddalton/flint#csi-quick-start[quick start] walks through
+all four steps, from an empty cluster to a mounted volume.
+
 [source,bash]
 ----
-# Install prerequisites (Volume Snapshot CRDs - see Prerequisites section)
+helm install flint-csi \
+  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.67.0 \
+  --namespace flint-system --create-namespace
+# or, from a checkout: helm install flint-csi ./flint-csi-driver-chart -n flint-system --create-namespace
 
-# Install Flint CSI driver in the flint-system namespace
-helm install flint-csi ./flint-csi-driver-chart \
-  --namespace flint-system \
-  --create-namespace
-
-# Verify installation
 kubectl get pods -n flint-system
 kubectl get storageclass flint
 kubectl get csidriver disk.csi.chert.us
 ----
+
+Snapshots also need the Volume Snapshot CRDs and controller (see
+Prerequisites); nothing else does.
 
 == Configuration
 

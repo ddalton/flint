@@ -248,8 +248,10 @@ filetime = "0.2.26"
 # Pure-Rust embedded SQLite (no system libsqlite dependency); used by
 # state_backend::sqlite for durable NFSv4/pNFS state persistence.
 # `bundled` ships SQLite 3.45+ so we can rely on UPDATE ... RETURNING
-# for atomic instance-counter increments.
-rusqlite = { version = "0.31", features = ["bundled"] }
+# for atomic instance-counter increments. `cache` is prepare_cached (a
+# default feature since 0.32); the other default, ffi-sqlite-wasm-rs, is for
+# wasm targets only and would add two crates to the lockfile for nothing.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 utoipa = { version = "5.5.0", default-features = false, features = ["macros"] }
 # S3 cold tier (tier::store::s3, design A6/A9/A13): the official SDK is
 # the only client with the full conditional-write surface the design

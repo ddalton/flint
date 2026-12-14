@@ -1,0 +1,227 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwxr-r1
+  labels:
+    rwxr-pair: rwxr-restored
+spec:
+  restartPolicy: Never
+  # REQUIRED: the two pods of a claim on two nodes, so they are two NFS
+  # clients of one share. On one node they would share a mount, and a
+  # claim served as a block device on each node would pass.
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              rwxr-pair: rwxr-restored
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: peer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          me=r1; other=r2
+          echo "$me on $NODE: mount: $(grep ' /data ' /proc/mounts)"
+          if ! grep -q RWXR_SOURCE_DATA /data/source.txt; then
+            echo "FAIL $me: /data/source.txt does not hold the source's data: '$(cat /data/source.txt 2>&1)'"
+            exit 1
+          fi
+          echo "from $me" > /data/from-$me
+          sync
+          # The other pod's file shows only if both pods mount one shared
+          # filesystem. NFS caches a missing name for up to acdirmax (60 s).
+          for i in $(seq 1 90); do
+            if grep -q "from $other" /data/from-$other 2>/dev/null; then
+              echo "OK $me: sees from-$other after $((i * 2)) s; files: $(ls /data | tr '\n' ' ')"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL $me: never saw from-$other in 180 s; files: $(ls /data | tr '\n' ' ')"
+          exit 1
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rwxr-restored
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwxr-r2
+  labels:
+    rwxr-pair: rwxr-restored
+spec:
+  restartPolicy: Never
+  # REQUIRED: the two pods of a claim on two nodes, so they are two NFS
+  # clients of one share. On one node they would share a mount, and a
+  # claim served as a block device on each node would pass.
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              rwxr-pair: rwxr-restored
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: peer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          me=r2; other=r1
+          echo "$me on $NODE: mount: $(grep ' /data ' /proc/mounts)"
+          if ! grep -q RWXR_SOURCE_DATA /data/source.txt; then
+            echo "FAIL $me: /data/source.txt does not hold the source's data: '$(cat /data/source.txt 2>&1)'"
+            exit 1
+          fi
+          echo "from $me" > /data/from-$me
+          sync
+          # The other pod's file shows only if both pods mount one shared
+          # filesystem. NFS caches a missing name for up to acdirmax (60 s).
+          for i in $(seq 1 90); do
+            if grep -q "from $other" /data/from-$other 2>/dev/null; then
+              echo "OK $me: sees from-$other after $((i * 2)) s; files: $(ls /data | tr '\n' ' ')"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL $me: never saw from-$other in 180 s; files: $(ls /data | tr '\n' ' ')"
+          exit 1
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rwxr-restored
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwxr-c1
+  labels:
+    rwxr-pair: rwxr-cloned
+spec:
+  restartPolicy: Never
+  # REQUIRED: the two pods of a claim on two nodes, so they are two NFS
+  # clients of one share. On one node they would share a mount, and a
+  # claim served as a block device on each node would pass.
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              rwxr-pair: rwxr-cloned
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: peer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          me=c1; other=c2
+          echo "$me on $NODE: mount: $(grep ' /data ' /proc/mounts)"
+          if ! grep -q RWXR_SOURCE_DATA /data/source.txt; then
+            echo "FAIL $me: /data/source.txt does not hold the source's data: '$(cat /data/source.txt 2>&1)'"
+            exit 1
+          fi
+          echo "from $me" > /data/from-$me
+          sync
+          # The other pod's file shows only if both pods mount one shared
+          # filesystem. NFS caches a missing name for up to acdirmax (60 s).
+          for i in $(seq 1 90); do
+            if grep -q "from $other" /data/from-$other 2>/dev/null; then
+              echo "OK $me: sees from-$other after $((i * 2)) s; files: $(ls /data | tr '\n' ' ')"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL $me: never saw from-$other in 180 s; files: $(ls /data | tr '\n' ' ')"
+          exit 1
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rwxr-cloned
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rwxr-c2
+  labels:
+    rwxr-pair: rwxr-cloned
+spec:
+  restartPolicy: Never
+  # REQUIRED: the two pods of a claim on two nodes, so they are two NFS
+  # clients of one share. On one node they would share a mount, and a
+  # claim served as a block device on each node would pass.
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              rwxr-pair: rwxr-cloned
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: peer
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          me=c2; other=c1
+          echo "$me on $NODE: mount: $(grep ' /data ' /proc/mounts)"
+          if ! grep -q RWXR_SOURCE_DATA /data/source.txt; then
+            echo "FAIL $me: /data/source.txt does not hold the source's data: '$(cat /data/source.txt 2>&1)'"
+            exit 1
+          fi
+          echo "from $me" > /data/from-$me
+          sync
+          # The other pod's file shows only if both pods mount one shared
+          # filesystem. NFS caches a missing name for up to acdirmax (60 s).
+          for i in $(seq 1 90); do
+            if grep -q "from $other" /data/from-$other 2>/dev/null; then
+              echo "OK $me: sees from-$other after $((i * 2)) s; files: $(ls /data | tr '\n' ' ')"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL $me: never saw from-$other in 180 s; files: $(ls /data | tr '\n' ' ')"
+          exit 1
+      env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rwxr-cloned

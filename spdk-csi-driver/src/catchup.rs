@@ -351,6 +351,21 @@ pub trait CatchupStore: Sync {
         .into())
     }
 
+    /// The window's owner could not localize inline and hands the committed
+    /// rejoin to the reconciler now, not after the F50 grace
+    /// ([`VolumeSyncRecord::hand_off_hot_rejoin`]).
+    async fn record_hot_rejoin_handed_off(
+        &self,
+        volume_id: &str,
+        replica_uuid: &str,
+        ef_epoch: &str,
+    ) -> Result<(), RpcError> {
+        Err(format!(
+            "record_hot_rejoin_handed_off({volume_id}, {replica_uuid}, {ef_epoch}): not implemented by this store"
+        )
+        .into())
+    }
+
     /// Drop the marker without localization: scrub of an uncommitted window
     /// (`demote_to_stale: false`, state untouched) or demotion of a
     /// committed rejoin whose leg/E_f source is gone (`true`).
@@ -607,6 +622,20 @@ impl CatchupStore for KubeStore {
         let now = replica_sync::now_rfc3339();
         replica_sync::update_sync_record(&self.client, volume_id, |r| {
             r.mark_hot_rejoined(&uuid, &ef, &cut, &head, &now);
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn record_hot_rejoin_handed_off(
+        &self,
+        volume_id: &str,
+        replica_uuid: &str,
+        ef_epoch: &str,
+    ) -> Result<(), RpcError> {
+        let (uuid, ef) = (replica_uuid.to_string(), ef_epoch.to_string());
+        replica_sync::update_sync_record(&self.client, volume_id, |r| {
+            r.hand_off_hot_rejoin(&uuid, &ef);
         })
         .await?;
         Ok(())
@@ -3401,12 +3430,12 @@ async fn orchestrator_tick(
         let driver = driver.clone();
         let mut cfg = cfg.clone();
         let replace_cfg = replace_cfg.clone();
-        // The data-path node: the record-home PV's own VA for RWO; for
-        // RWX the raid serves under the synthetic backing PV on the NFS
-        // server's node (the parent PV's VA is the NFS *client*). Used
-        // for fencing-aware source selection and — S2 — the hot-rejoin
-        // reconcile family's raid operations.
-        let consumer = if replica_sync::is_rwx_pv(&pv) {
+        // The data-path node: the record-home PV's own VA for RWO; for an
+        // NFS-shared volume (RWX or ROX) the raid serves under the
+        // synthetic backing PV on the NFS server's node (the parent PV's
+        // VA is an NFS *client*). Used for fencing-aware source selection
+        // and — S2 — the hot-rejoin reconcile family's raid operations.
+        let consumer = if replica_sync::is_nfs_shared_pv(&pv) {
             cfg.staged_domain = crate::identity::StagedDomain::NfsBacking;
             let sid = crate::identity::StorageId::of_handle(&volume_id);
             consumers.get(&crate::identity::backing_pv_name(sid.as_str())).cloned()

@@ -461,6 +461,14 @@ pub fn temp_clone_snapshot_name(new_volume_id: &str) -> String {
     format!("temp_pvc_clone_{}", new_volume_id)
 }
 
+/// CSI snapshot name of the snapshot a replicated PVC clone is restored
+/// from: `clone-<new_volume_id>`. The snapshot itself is a user snapshot of
+/// the SOURCE (`snap_<source>_<suffix>`, the multi-replica path), named
+/// from this, so a provisioner retry of the clone finds the same copies.
+pub fn clone_snapshot_request_name(new_volume_id: &str) -> String {
+    format!("clone-{}", new_volume_id)
+}
+
 /// Consumer/loopback export subsystem NQN: `…:volume:<export_id>`. The
 /// export id is a volume id OR a replica/pad id — same namespace.
 pub fn volume_nqn(export_id: &str) -> String {

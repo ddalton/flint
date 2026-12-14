@@ -79,6 +79,68 @@ pub fn maint_drain_enabled() -> bool {
     maint_drain(std::env::var("FLINT_MAINT_DRAIN").ok().as_deref())
 }
 
+/// Whether the roller rolls a node that hosts a consumer's raid, instead of
+/// refusing it (F62). Pure core, like [`maint_drain`]. Default OFF: only an
+/// explicit enabled/true/1 turns it on. Design and the model's verdict:
+/// `docs/roll-consumer-nodes.md`.
+pub fn roll_consumer_nodes(setting: Option<&str>) -> bool {
+    setting
+        .map(|v| v.eq_ignore_ascii_case("enabled") || v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false)
+}
+
+/// Thin env wrapper over [`roll_consumer_nodes`].
+pub fn roll_consumer_nodes_enabled() -> bool {
+    roll_consumer_nodes(std::env::var("FLINT_MAINT_ROLL_CONSUMER_NODES").ok().as_deref())
+}
+
+/// How many times one campaign may drain a node and abandon it before the
+/// roller stops draining it ([`RollView::abandon_exhausted`]).
+pub const MAX_ABANDONS: u32 = 3;
+
+/// node -> (DaemonSet revision the count belongs to, abandons).
+type Abandons = std::collections::HashMap<String, (String, u32)>;
+
+/// Count one abandon of `node` in the campaign for `revision`; a count kept
+/// for another revision starts again. Pure core of [`note_abandon`].
+fn count_abandon(map: &mut Abandons, node: &str, revision: &str) -> u32 {
+    let e = map
+        .entry(node.to_string())
+        .or_insert_with(|| (revision.to_string(), 0));
+    if e.0 != revision {
+        *e = (revision.to_string(), 0);
+    }
+    e.1 = e.1.saturating_add(1);
+    e.1
+}
+
+/// The nodes abandoned at least `max` times in the campaign for `revision`,
+/// sorted. Pure core of [`abandons_exhausted`].
+fn exhausted_in(map: &Abandons, revision: &str, max: u32) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = map
+        .iter()
+        .filter(|(_, (rev, n))| rev == revision && *n >= max)
+        .map(|(node, (_, n))| (node.clone(), *n))
+        .collect();
+    out.sort();
+    out
+}
+
+fn abandons() -> &'static std::sync::Mutex<Abandons> {
+    static A: std::sync::OnceLock<std::sync::Mutex<Abandons>> = std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+fn note_abandon(node: &str, revision: &str) -> u32 {
+    let mut m = abandons().lock().unwrap_or_else(|e| e.into_inner());
+    count_abandon(&mut m, node, revision)
+}
+
+fn abandons_exhausted(revision: &str) -> Vec<(String, u32)> {
+    let m = abandons().lock().unwrap_or_else(|e| e.into_inner());
+    exhausted_in(&m, revision, MAX_ABANDONS)
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -95,11 +157,15 @@ pub struct MaintRollConfig {
     /// tick by a comfortable margin.
     pub suppress_ttl: Duration,
     pub tick: Duration,
+    /// Roll a node that hosts a consumer's raid, last, instead of refusing
+    /// it (`FLINT_MAINT_ROLL_CONSUMER_NODES`, default off).
+    pub roll_consumer_nodes: bool,
 }
 
 impl Default for MaintRollConfig {
     fn default() -> Self {
         Self {
+            roll_consumer_nodes: false,
             enabled: true,
             namespace: "default".to_string(),
             ds_name: "flint-csi-node".to_string(),
@@ -118,6 +184,7 @@ impl MaintRollConfig {
             ds_name: std::env::var("FLINT_MAINT_DS_NAME").unwrap_or(d.ds_name),
             suppress_ttl: env_secs("FLINT_MAINT_SUPPRESS_TTL_SECS", d.suppress_ttl),
             tick: env_secs("FLINT_MAINT_TICK_SECS", d.tick),
+            roll_consumer_nodes: roll_consumer_nodes_enabled(),
         }
     }
 }
@@ -205,6 +272,34 @@ pub struct RollView {
     /// consuming a volume whose legs are all remote still hosts the raid —
     /// over NVMe-oF — and rolling it destroys that composition just the same.
     pub local_consumer_nodes: Vec<String>,
+    /// The setting (`MaintRollConfig::roll_consumer_nodes`): roll
+    /// `local_consumer_nodes` last instead of refusing them. The node agent
+    /// rebuilds the raids in place once the pod is back, and each consumer
+    /// on the node pauses until then (docs/roll-consumer-nodes.md).
+    pub roll_consumer_nodes: bool,
+    /// `local_consumer_nodes` on which EVERY volume consumed there passes
+    /// the barrier: all replicas in_sync, none mid hot-rejoin, the serving
+    /// raid present with a configured base. Read only under
+    /// `roll_consumer_nodes`, and only for a MARKED node, where the global
+    /// `fully_redundant` cannot be asked: the legs this roller drained on
+    /// the node are stale by its own hand. Two cases look alike there and
+    /// this tells them apart. A node whose mark is for a volume consumed
+    /// ELSEWHERE, and which also hosts another volume's consumer, is in this
+    /// set: delete its pod. A node drained while remotely consumed, onto
+    /// which that same volume's consumer then moved, is not (the volume's
+    /// leg here is stale): abandon it, as F63 does.
+    pub local_consumers_redundant: Vec<String>,
+    /// The loop stop. Nodes this roller has drained and then ABANDONED
+    /// (marks lifted with the pod still on the old revision) at least
+    /// [`MAX_ABANDONS`] times in this campaign, with the count. A node is
+    /// abandoned when a consumer turns up on it between its drain and its
+    /// delete; once is the world moving, and the planner's tests and the
+    /// campaign simulation show the roller does not do it to itself. This
+    /// is for what they did not think of: a node drained and abandoned over
+    /// and over costs a copy's redundancy every time round, so the roller
+    /// stops draining it and names it. Counted in memory, per DaemonSet
+    /// revision; empty unless `roll_consumer_nodes`.
+    pub abandon_exhausted: Vec<(String, u32)>,
     /// Nodes whose spdk-tgt hosts a pnfs-block export with LIVE remote
     /// initiators — the roller's blind spot until now (design §11).
     ///
@@ -257,6 +352,9 @@ pub enum RefusalCause {
     LocalConsumer,
     /// The node's tgt serves a live pnfs-block export.
     BlockInitiators { initiators: usize, volumes: Vec<String> },
+    /// The roller drained this node and had to abandon it `times` times in
+    /// one campaign ([`RollView::abandon_exhausted`]).
+    AbandonedRepeatedly { times: u32 },
 }
 
 impl RefusalCause {
@@ -271,6 +369,12 @@ impl RefusalCause {
                  spdk-tgt would pull the namespace out from under every one of them",
                 initiators,
                 volumes.join(", ")
+            ),
+            Self::AbandonedRepeatedly { times } => format!(
+                "was drained and then abandoned {times} times in this campaign (a consumer \
+                 arrived on it between the drain and the pod delete each time) — the roller \
+                 has stopped draining it so its legs are not taken out of service again. It \
+                 is retried on the next DaemonSet revision or controller restart"
             ),
         }
     }
@@ -303,8 +407,9 @@ pub enum RollStep {
     Blocked { reason: String },
     /// F62: every node this roller CAN roll has been rolled, and these are
     /// the ones it will not touch — each hosts something in its own tgt
-    /// that the pod delete would destroy with nothing left to rebuild it:
-    /// a raid composition it consumes itself, or a live block export.
+    /// that the pod delete would take down: a raid composition it consumes
+    /// itself (the node agent rebuilds it, and the consumer pauses until
+    /// then; refused unless `roll_consumer_nodes`), or a live block export.
     /// A terminal outcome, deliberately distinct from `Idle`: reporting
     /// "done" with nodes still on the old revision is the silent give-up
     /// that F61 was, wearing better manners. The operator clears the
@@ -357,10 +462,35 @@ pub fn plan_roll(view: &RollView) -> RollStep {
             // Found by TLC (FlintReplicationRefusalClears.cfg) within the
             // hour of fix B being live-gated, via MaintenanceEventuallyLifts
             // — the exact converse of how F62 was found.
+            //
+            // Under `roll_consumer_nodes` the same node splits in two, by
+            // what is consumed on it. If every volume consumed here is fully
+            // redundant, the mark is for some OTHER volume's leg and the
+            // node is simply a consumer node whose drain is done: delete the
+            // pod (the consumers pause, the node agent rebuilds). If one is
+            // not, this is F63 proper — the consumer of the very volume
+            // whose leg was drained here has arrived — and the answer is
+            // still to abandon: its pause must not begin with a copy
+            // already out (FlintReplication.tla,
+            // Inv_LocalPauseAtFullRedundancy; RollLocalNoBarrier is the run
+            // that fails without this). Without the split a node hosting
+            // one volume's consumer and another volume's leg would be
+            // drained, abandoned and drained again for ever — the model has
+            // one volume and cannot see that; plan_roll's tests can.
             Some(p) if !p.current_rev
                     && view.local_consumer_nodes.iter().any(|n| n == node) =>
             {
-                RollStep::ClearMarks { node: node.clone() }
+                if view.roll_consumer_nodes
+                    && view.local_consumers_redundant.iter().any(|n| n == node)
+                    && !view.block_busy_nodes.iter().any(|b| &b.node == node)
+                {
+                    RollStep::DeletePod {
+                        pod: p.pod_name.clone(),
+                        node: node.clone(),
+                    }
+                } else {
+                    RollStep::ClearMarks { node: node.clone() }
+                }
             }
             // The same completion-path hole, block edition, and reachable
             // the same way: this node was drained and marked while its
@@ -401,14 +531,27 @@ pub fn plan_roll(view: &RollView) -> RollStep {
     // (rather than blocking on them) is what keeps the campaign converging
     // for every other node — the same requirement that made the model's
     // one-node-in-flight gate count maintSkipped alongside rolled.
+    //
+    // Under `roll_consumer_nodes` they are queued instead, LAST. The order
+    // is the planner's and not a guard at the delete: the roller finishes
+    // one node before it starts the next, so a consumer node taken early
+    // and held would stop the campaign. No model property depends on the
+    // order; its reason is that a release which cannot start shows itself
+    // on a node with no consumer on it, and the barrier stops the campaign
+    // there before any consumer has paused.
+    let is_consumer =
+        |p: &RollPodView| view.local_consumer_nodes.iter().any(|n| n == &p.node_name);
     let mut pending: Vec<&RollPodView> = view
         .pods
         .iter()
         .filter(|p| !p.current_rev)
-        .filter(|p| !view.local_consumer_nodes.iter().any(|n| n == &p.node_name))
+        .filter(|p| view.roll_consumer_nodes || !is_consumer(p))
         .filter(|p| !view.block_busy_nodes.iter().any(|b| b.node == p.node_name))
+        .filter(|p| !view.abandon_exhausted.iter().any(|(n, _)| n == &p.node_name))
         .collect();
-    pending.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+    pending.sort_by(|a, b| {
+        (is_consumer(a), &a.node_name).cmp(&(is_consumer(b), &b.node_name))
+    });
     let Some(next) = pending.first() else {
         // Nothing left that we may roll. If refusals are what remain, SAY SO
         // — an Idle here would read as a converged campaign.
@@ -486,7 +629,15 @@ fn refusals(view: &RollView) -> Vec<RollRefusal> {
                 initiators: b.initiators,
                 volumes: b.volumes.clone(),
             })
-        } else if view.local_consumer_nodes.iter().any(|n| n == &pod.node_name) {
+        } else if let Some((_, times)) = view
+            .abandon_exhausted
+            .iter()
+            .find(|(n, _)| n == &pod.node_name)
+        {
+            Some(RefusalCause::AbandonedRepeatedly { times: *times })
+        } else if !view.roll_consumer_nodes
+            && view.local_consumer_nodes.iter().any(|n| n == &pod.node_name)
+        {
             Some(RefusalCause::LocalConsumer)
         } else {
             None
@@ -923,6 +1074,7 @@ pub async fn run_maint_roll_orchestrator(driver: Arc<SpdkCsiDriver>, cfg: MaintR
         namespace = %cfg.namespace,
         ds = %cfg.ds_name,
         suppress_ttl_secs = cfg.suppress_ttl.as_secs(),
+        roll_consumer_nodes = cfg.roll_consumer_nodes,
         "[MAINT] Maintenance roller started"
     );
     let ops = KubeRollOps {
@@ -952,36 +1104,18 @@ pub async fn run_maint_roll_orchestrator(driver: Arc<SpdkCsiDriver>, cfg: MaintR
     }
 }
 
-pub async fn maint_roll_tick(
-    driver: &SpdkCsiDriver,
-    ops: &dyn RollOps,
-    block: &dyn BlockRollOps,
-    store: &dyn CatchupStore,
-    cfg: &MaintRollConfig,
-) -> Result<(), RpcError> {
-    let Some(ds) = ops.ds_state().await? else {
-        return Ok(()); // no csi-node DS in this namespace
-    };
-    let pods_raw = ops.list_node_pods().await?;
-    let pods: Vec<RollPodView> = pods_raw
-        .iter()
-        .map(|p| RollPodView {
-            pod_name: p.name.clone(),
-            node_name: p.node.clone(),
-            current_rev: match (&ds.latest_revision, &p.revision_hash) {
-                (Some(latest), Some(hash)) => latest == hash,
-                // Unknown revisions read as CURRENT: never roll on
-                // missing evidence.
-                _ => true,
-            },
-            ready: p.ready,
-        })
-        .collect();
-
-    // Nothing pending and nothing marked ⇒ skip the volume scan entirely
-    // (the steady-state cost of the roller is one DS + one pod list).
-    let volumes = gather_volume_maint(driver).await?;
-    let now = replica_sync::now_rfc3339();
+/// Everything the planner reads, derived from one gather. Pure: no clock,
+/// no I/O, nothing remembered between ticks — which is what lets the
+/// campaign simulation in this module's tests drive the same derivation
+/// the live tick uses, and not a copy of it.
+fn build_view(
+    on_delete: bool,
+    pods: Vec<RollPodView>,
+    volumes: &[VolumeMaint],
+    block_busy: Vec<BlockBusyNode>,
+    roll_consumer_nodes: bool,
+    abandon_exhausted: Vec<(String, u32)>,
+) -> RollView {
     let mut marked_nodes: Vec<String> = volumes
         .iter()
         .flat_map(|v| v.marked.iter().map(|(_, node)| node.clone()))
@@ -1054,6 +1188,68 @@ pub async fn maint_roll_tick(
     // outage would quietly let a drained leg's suppression lapse. That
     // it lapses eventually is the LEASE working as designed; that it
     // lapses because we bailed early would be an accident.
+    let local_consumers_redundant: Vec<String> = local_consumer_nodes
+        .iter()
+        .filter(|node| {
+            volumes
+                .iter()
+                .filter(|v| v.consumer.as_deref() == Some(node.as_str()))
+                .all(|v| v.obstruction.is_none())
+        })
+        .cloned()
+        .collect();
+    let obstruction = volumes.iter().find_map(|v| {
+        v.obstruction
+            .as_ref()
+            .map(|o| format!("{}: {}", v.volume_id, o))
+    });
+    RollView {
+        on_delete,
+        pods,
+        marked_nodes,
+        drain_incomplete,
+        nothing_to_drain,
+        local_last_serving,
+        local_consumer_nodes,
+        roll_consumer_nodes,
+        abandon_exhausted,
+        local_consumers_redundant,
+        block_busy_nodes: block_busy,
+        fully_redundant: obstruction.is_none(),
+        barrier_note: obstruction.unwrap_or_default(),
+    }
+}
+
+pub async fn maint_roll_tick(
+    driver: &SpdkCsiDriver,
+    ops: &dyn RollOps,
+    block: &dyn BlockRollOps,
+    store: &dyn CatchupStore,
+    cfg: &MaintRollConfig,
+) -> Result<(), RpcError> {
+    let Some(ds) = ops.ds_state().await? else {
+        return Ok(()); // no csi-node DS in this namespace
+    };
+    let pods_raw = ops.list_node_pods().await?;
+    let pods: Vec<RollPodView> = pods_raw
+        .iter()
+        .map(|p| RollPodView {
+            pod_name: p.name.clone(),
+            node_name: p.node.clone(),
+            current_rev: match (&ds.latest_revision, &p.revision_hash) {
+                (Some(latest), Some(hash)) => latest == hash,
+                // Unknown revisions read as CURRENT: never roll on
+                // missing evidence.
+                _ => true,
+            },
+            ready: p.ready,
+        })
+        .collect();
+
+    // Nothing pending and nothing marked ⇒ skip the volume scan entirely
+    // (the steady-state cost of the roller is one DS + one pod list).
+    let volumes = gather_volume_maint(driver).await?;
+    let now = replica_sync::now_rfc3339();
     let block_busy = match read_block_busy(block).await {
         Ok(b) => b,
         Err(e) => {
@@ -1067,23 +1263,19 @@ pub async fn maint_roll_tick(
             return Ok(());
         }
     };
-    let obstruction = volumes.iter().find_map(|v| {
-        v.obstruction
-            .as_ref()
-            .map(|o| format!("{}: {}", v.volume_id, o))
-    });
-    let view = RollView {
-        on_delete: ds.on_delete,
-        pods,
-        marked_nodes,
-        drain_incomplete,
-        nothing_to_drain,
-        local_last_serving,
-        local_consumer_nodes,
-        block_busy_nodes: block_busy,
-        fully_redundant: obstruction.is_none(),
-        barrier_note: obstruction.unwrap_or_default(),
+    let abandon_exhausted = if cfg.roll_consumer_nodes {
+        abandons_exhausted(ds.latest_revision.as_deref().unwrap_or(""))
+    } else {
+        Vec::new()
     };
+    let view = build_view(
+        ds.on_delete,
+        pods,
+        &volumes,
+        block_busy,
+        cfg.roll_consumer_nodes,
+        abandon_exhausted,
+    );
     let step = plan_roll(&view);
     match &step {
         RollStep::Idle => {}
@@ -1094,7 +1286,15 @@ pub async fn maint_roll_tick(
             renew_marks(store, &volumes, cfg, &now).await;
         }
         RollStep::ClearMarks { node } => {
-            info!(node = %node, "[MAINT] node restart complete — lifting suppression marks (MaintClear)");
+            let abandoned = view
+                .pods
+                .iter()
+                .any(|p| &p.node_name == node && !p.current_rev);
+            if abandoned {
+                warn!(node = %node, "[MAINT] abandoning a drained node — a consumer or block client arrived on it before its pod delete; lifting its marks so its legs are readmitted");
+            } else {
+                info!(node = %node, "[MAINT] node restart complete — lifting suppression marks (MaintClear)");
+            }
             for v in &volumes {
                 for (uuid, mark_node) in &v.marked {
                     if mark_node == node {
@@ -1112,9 +1312,19 @@ pub async fn maint_roll_tick(
                     }
                 }
             }
+            // Counted only once every mark is lifted: a tick that fails
+            // part-way repeats this step, and that is one abandon, not two.
+            if abandoned {
+                let times = note_abandon(node, ds.latest_revision.as_deref().unwrap_or(""));
+                info!(node = %node, times, max = MAX_ABANDONS, "[MAINT] abandon counted for this campaign");
+            }
         }
         RollStep::DeletePod { pod, node } => {
-            info!(pod = %pod, node = %node, "[MAINT] node drained — deleting csi-node pod (RollStart)");
+            if view.local_consumer_nodes.iter().any(|n| n == node) {
+                info!(pod = %pod, node = %node, "[MAINT] rolling a consumer node — its raids go with the pod and the node agent rebuilds them in place; consumers on it pause until then (RollStart)");
+            } else {
+                info!(pod = %pod, node = %node, "[MAINT] node drained — deleting csi-node pod (RollStart)");
+            }
             renew_marks(store, &volumes, cfg, &now).await;
             ops.delete_pod(pod).await?;
         }
@@ -1133,7 +1343,10 @@ pub async fn maint_roll_tick(
             }
             for v in &volumes {
                 let Some(consumer) = v.consumer.as_deref() else { continue };
-                if !nodes.iter().any(|r| r.node == consumer) {
+                if !nodes
+                    .iter()
+                    .any(|r| r.node == consumer && r.cause == RefusalCause::LocalConsumer)
+                {
                     continue;
                 }
                 store
@@ -1144,9 +1357,10 @@ pub async fn maint_roll_tick(
                         &format!(
                             "csi-node roll skipped {consumer}: this volume is consumed on that \
                              node, so its raid bdev lives in that node's spdk-tgt. Rolling the pod \
-                             would destroy the raid with every replica healthy, and no restage \
-                             follows (kubelet still considers the volume staged). Reschedule the \
-                             consumer, then re-run the roll."
+                             takes the raid down with every replica healthy, and the consumer \
+                             pauses until the node agent rebuilds it in place; this roller is set \
+                             not to do that (maintenance.drainRoll.rollConsumerNodes is off). \
+                             Reschedule the consumer and re-run the roll, or turn that setting on."
                         ),
                     )
                     .await;
@@ -1291,8 +1505,9 @@ async fn gather_volume_maint(driver: &SpdkCsiDriver) -> Result<Vec<VolumeMaint>,
         else {
             continue;
         };
-        let rwx = replica_sync::is_rwx_pv(&pv);
-        let (consumer, staged_domain) = if rwx {
+        // NFS-shared (RWX or ROX): the raid serves under the backing PV on
+        // the NFS server's node; this PV's own VAs are NFS clients.
+        let (consumer, staged_domain) = if replica_sync::is_nfs_shared_pv(&pv) {
             let sid = crate::identity::StorageId::of_handle(&volume_id);
             (
                 consumers
@@ -1454,6 +1669,9 @@ mod tests {
             nothing_to_drain: Vec::new(),
             local_last_serving: Vec::new(),
             local_consumer_nodes: Vec::new(),
+            roll_consumer_nodes: false,
+            local_consumers_redundant: Vec::new(),
+            abandon_exhausted: Vec::new(),
             block_busy_nodes: Vec::new(),
             fully_redundant: redundant,
             barrier_note: if redundant { String::new() } else { "vol1: replica x is stale".into() },
@@ -1613,6 +1831,735 @@ mod tests {
             RollStep::Refused { nodes: vec![refused_local("a")] },
             "a node hosting the composition must be refused and NAMED, never rolled"
         );
+    }
+
+    // ---- the loop stop -------------------------------------------------
+
+    #[test]
+    fn abandons_are_counted_per_node_and_per_revision() {
+        let mut m = Abandons::new();
+        assert_eq!(count_abandon(&mut m, "a", "rev1"), 1);
+        assert_eq!(count_abandon(&mut m, "a", "rev1"), 2);
+        assert_eq!(count_abandon(&mut m, "b", "rev1"), 1);
+        assert!(exhausted_in(&m, "rev1", 3).is_empty());
+        assert_eq!(count_abandon(&mut m, "a", "rev1"), 3);
+        assert_eq!(exhausted_in(&m, "rev1", 3), vec![("a".to_string(), 3)]);
+        // A count belongs to its campaign: another revision reads as none,
+        // and counting under it starts again.
+        assert!(exhausted_in(&m, "rev2", 3).is_empty());
+        assert_eq!(count_abandon(&mut m, "a", "rev2"), 1);
+        assert!(exhausted_in(&m, "rev2", 3).is_empty());
+    }
+
+    #[test]
+    fn plan_roll_stops_draining_a_node_abandoned_too_often_and_names_it() {
+        let mut v = view(vec![pod("a", false, true), pod("b", false, true)], &[], true);
+        v.roll_consumer_nodes = true;
+        v.abandon_exhausted = vec![("a".to_string(), 3)];
+        assert_eq!(plan_roll(&v), RollStep::Drain { node: "b".into() });
+        v.pods = vec![pod("a", false, true), pod("b", true, true)];
+        assert_eq!(
+            plan_roll(&v),
+            RollStep::Refused {
+                nodes: vec![RollRefusal {
+                    node: "a".into(),
+                    cause: RefusalCause::AbandonedRepeatedly { times: 3 },
+                }]
+            },
+            "never Idle with a node left behind, and never another drain of it"
+        );
+    }
+
+    // ---- the campaign simulation ---------------------------------------
+    //
+    // plan_roll is level-triggered: every tick it reads the world and takes
+    // one step. A planner like that can go round in circles without any one
+    // step being wrong — drain a node, abandon it, drain it again — and a
+    // test of single steps cannot see it. The formal model can, for ONE
+    // volume (RollProcessedNodeRolls, RollLocalCampaignConverges). This is
+    // the same question for two volumes on three nodes, where a node can
+    // host one volume's consumer and another volume's leg.
+    //
+    // It drives the real `build_view` and the real `plan_roll` over a small
+    // world: every placement of two volumes' legs and consumers, every
+    // interleaving of roller ticks with the world's own moves (a pod turning
+    // Ready, a raid repaired, a stale leg readmitted) and one consumer
+    // rescheduled at any point, twice over. From EVERY state reached it then lets the
+    // world settle with no further reschedule and requires the campaign to
+    // finish: no state seen twice, no step that changes nothing, a bounded
+    // number of ticks. Every pod delete is checked against the fence and,
+    // for a consumer node, against full redundancy of what is consumed there.
+    mod sim {
+        use super::super::*;
+        use std::collections::HashSet;
+
+        pub const NODES: usize = 3;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum Leg {
+            InSync,
+            /// Drained by the roller: stale, under a live mark.
+            Marked,
+            /// Stale with no mark: hot-rejoin may readmit it.
+            Stale,
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        pub struct Vol {
+            pub consumer: Option<usize>,
+            pub legs: Vec<(usize, Leg)>,
+            /// The consumer node's pod was deleted and the raid is not back.
+            pub raid_absent: bool,
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        pub struct World {
+            pub current: Vec<bool>,
+            pub ready: Vec<bool>,
+            pub vols: Vec<Vol>,
+            pub moves_left: u8,
+        }
+
+        fn node(n: usize) -> String {
+            format!("n{n}")
+        }
+        fn index(name: &str) -> usize {
+            name[1..].parse().unwrap()
+        }
+
+        impl World {
+            /// What `gather_volume_maint` would report for this world.
+            fn maint(&self) -> Vec<VolumeMaint> {
+                self.vols
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| {
+                        let mut marked = Vec::new();
+                        let mut obstruction = None;
+                        let mut insync_by_node = std::collections::HashMap::new();
+                        for (i, (n, st)) in v.legs.iter().enumerate() {
+                            let uuid = format!("v{vi}-l{n}");
+                            match st {
+                                Leg::InSync => {
+                                    insync_by_node.insert(node(*n), (uuid.clone(), i, uuid));
+                                }
+                                Leg::Marked => {
+                                    marked.push((uuid.clone(), node(*n)));
+                                    obstruction
+                                        .get_or_insert_with(|| format!("replica {uuid} is stale"));
+                                }
+                                Leg::Stale => {
+                                    obstruction
+                                        .get_or_insert_with(|| format!("replica {uuid} is stale"));
+                                }
+                            }
+                        }
+                        if obstruction.is_none() {
+                            if let Some(c) = v.consumer {
+                                if !self.ready[c] {
+                                    obstruction = Some("cannot probe the serving raid".into());
+                                } else if v.raid_absent {
+                                    obstruction = Some("serving raid is ABSENT".into());
+                                }
+                            }
+                        }
+                        VolumeMaint {
+                            volume_id: format!("v{vi}"),
+                            marked,
+                            obstruction,
+                            insync_by_node,
+                            consumer: v.consumer.map(node),
+                            raid_name: format!("raid_v{vi}"),
+                        }
+                    })
+                    .collect()
+            }
+
+            pub fn view(&self, setting: bool) -> RollView {
+                let pods = (0..NODES)
+                    .map(|n| RollPodView {
+                        pod_name: format!("flint-csi-node-n{n}"),
+                        node_name: node(n),
+                        current_rev: self.current[n],
+                        ready: self.ready[n],
+                    })
+                    .collect();
+                build_view(true, pods, &self.maint(), Vec::new(), setting, Vec::new())
+            }
+
+            /// Each thing the world can do for itself, one at a time.
+            fn heals(&self) -> Vec<World> {
+                let mut out = Vec::new();
+                for n in 0..NODES {
+                    if !self.ready[n] {
+                        let mut w = self.clone();
+                        w.ready[n] = true;
+                        out.push(w);
+                    }
+                }
+                for (vi, v) in self.vols.iter().enumerate() {
+                    let consumer_up = v.consumer.map(|c| self.ready[c]).unwrap_or(true);
+                    // The node agent rebuilds the raid once its pod is back
+                    // and every in-sync leg answers.
+                    if v.raid_absent
+                        && v.consumer.is_some()
+                        && consumer_up
+                        && v.legs
+                            .iter()
+                            .all(|(n, st)| *st != Leg::InSync || self.ready[*n])
+                    {
+                        let mut w = self.clone();
+                        w.vols[vi].raid_absent = false;
+                        out.push(w);
+                    }
+                    // Hot-rejoin readmits an unmarked stale leg into a raid
+                    // that is there (or heals it by catch-up when unattached).
+                    for (li, (n, st)) in v.legs.iter().enumerate() {
+                        if *st == Leg::Stale && self.ready[*n] && consumer_up && !v.raid_absent {
+                            let mut w = self.clone();
+                            w.vols[vi].legs[li].1 = Leg::InSync;
+                            out.push(w);
+                        }
+                    }
+                }
+                out
+            }
+
+            fn settled(&self) -> World {
+                let mut w = self.clone();
+                while let Some(next) = w.heals().into_iter().next() {
+                    w = next;
+                }
+                w
+            }
+
+            /// A consumer rescheduled: onto another node, or away altogether.
+            fn reschedules(&self) -> Vec<World> {
+                let mut out = Vec::new();
+                if self.moves_left == 0 {
+                    return out;
+                }
+                for vi in 0..self.vols.len() {
+                    let dests = (0..NODES).map(Some).chain(std::iter::once(None));
+                    for dest in dests {
+                        if dest == self.vols[vi].consumer {
+                            continue;
+                        }
+                        if dest.map(|d| !self.ready[d]).unwrap_or(false) {
+                            continue; // kubelet cannot stage on a node whose csi pod is down
+                        }
+                        let mut w = self.clone();
+                        w.moves_left -= 1;
+                        w.vols[vi].consumer = dest;
+                        w.vols[vi].raid_absent = false; // NodeStage builds it there
+                        out.push(w);
+                    }
+                }
+                out
+            }
+
+            /// One roller tick: plan, check the step, apply it. `tweak`
+            /// edits the view first; the control test uses it to take a
+            /// piece of the planner's input away.
+            fn tick(
+                &self,
+                setting: bool,
+                tweak: &dyn Fn(&mut RollView),
+            ) -> Result<(RollStep, World), String> {
+                let mut view = self.view(setting);
+                tweak(&mut view);
+                let step = plan_roll(&view);
+                let mut w = self.clone();
+                match &step {
+                    RollStep::Idle | RollStep::Blocked { .. } | RollStep::Refused { .. } => {}
+                    RollStep::Drain { node } => {
+                        let n = index(node);
+                        for v in w.vols.iter_mut() {
+                            let Some(c) = v.consumer else { continue };
+                            if c == n || v.raid_absent || !self.ready[c] {
+                                continue; // local half, or no raid to drain from
+                            }
+                            let insync = v.legs.iter().filter(|(_, s)| *s == Leg::InSync).count();
+                            for (ln, st) in v.legs.iter_mut() {
+                                // drain_leg's belt: never the last serving member
+                                if *ln == n && *st == Leg::InSync && insync > 1 {
+                                    *st = Leg::Marked;
+                                }
+                            }
+                        }
+                    }
+                    RollStep::ClearMarks { node } => {
+                        let n = index(node);
+                        for v in w.vols.iter_mut() {
+                            for (ln, st) in v.legs.iter_mut() {
+                                if *ln == n && *st == Leg::Marked {
+                                    *st = Leg::Stale;
+                                }
+                            }
+                        }
+                    }
+                    RollStep::DeletePod { node, .. } => {
+                        let n = index(node);
+                        if self.current[n] {
+                            return Err(format!("deletes {node}'s pod, which is already current"));
+                        }
+                        for (vi, v) in self.vols.iter().enumerate() {
+                            let here = v.legs.iter().find(|(ln, _)| *ln == n).map(|(_, s)| *s);
+                            let insync = v.legs.iter().filter(|(_, s)| *s == Leg::InSync).count();
+                            match v.consumer {
+                                // THE FENCE: a leg serving a raid on another
+                                // node is drained before its tgt goes down.
+                                Some(c) if c != n => {
+                                    if here == Some(Leg::InSync) {
+                                        return Err(format!(
+                                            "deletes {node}'s pod under v{vi}'s serving leg (consumer n{c})"
+                                        ));
+                                    }
+                                }
+                                // A CONSUMER NODE: only when set to, and its
+                                // pause begins with every copy in sync.
+                                Some(_) => {
+                                    if !setting {
+                                        return Err(format!(
+                                            "deletes {node}'s pod, which hosts v{vi}'s raid, with the setting off"
+                                        ));
+                                    }
+                                    if insync != v.legs.len() || v.raid_absent {
+                                        return Err(format!(
+                                            "deletes consumer node {node}'s pod with v{vi} not fully redundant: {v:?}"
+                                        ));
+                                    }
+                                }
+                                None => {}
+                            }
+                            if here == Some(Leg::InSync) && insync <= 1 {
+                                return Err(format!(
+                                    "deletes {node}'s pod, the last in-sync member of v{vi}"
+                                ));
+                            }
+                        }
+                        w.current[n] = true;
+                        w.ready[n] = false;
+                        for v in w.vols.iter_mut() {
+                            if v.consumer == Some(n) {
+                                v.raid_absent = true;
+                            }
+                        }
+                    }
+                }
+                Ok((step, w))
+            }
+
+            fn converged(&self) -> bool {
+                self.current.iter().all(|c| *c)
+                    && self.ready.iter().all(|r| *r)
+                    && self.vols.iter().all(|v| {
+                        !v.raid_absent && v.legs.iter().all(|(_, s)| *s == Leg::InSync)
+                    })
+            }
+        }
+
+        /// From `start`, with no further reschedule and the world healing as
+        /// fast as it can: does the campaign finish? `done` remembers states
+        /// already shown to (the run is deterministic, so every state on a
+        /// finishing run finishes).
+        pub fn finishes(
+            start: &World,
+            setting: bool,
+            tweak: &dyn Fn(&mut RollView),
+            done: &mut HashSet<World>,
+        ) -> Result<(), String> {
+            const BOUND: usize = 64;
+            let mut w = start.settled();
+            let mut path: Vec<World> = Vec::new();
+            let mut abandons = 0usize;
+            for _ in 0..BOUND {
+                if done.contains(&w) {
+                    done.extend(path);
+                    return Ok(());
+                }
+                if path.contains(&w) {
+                    return Err(format!("LOOP: the campaign returns to {w:?}"));
+                }
+                path.push(w.clone());
+                let (step, next) = w.tick(setting, tweak)?;
+                match &step {
+                    RollStep::Idle => {
+                        if !w.converged() {
+                            return Err(format!("reports Idle unconverged: {w:?}"));
+                        }
+                        done.extend(path);
+                        return Ok(());
+                    }
+                    RollStep::Refused { nodes } => {
+                        if setting {
+                            return Err(format!("refuses {nodes:?} with the setting on: {w:?}"));
+                        }
+                        // Setting off: the refusal is terminal, names exactly
+                        // the consumer nodes left behind, and parks nothing.
+                        let left: Vec<String> =
+                            (0..NODES).filter(|n| !w.current[*n]).map(node).collect();
+                        let named: Vec<String> = nodes.iter().map(|r| r.node.clone()).collect();
+                        let parked = w
+                            .vols
+                            .iter()
+                            .any(|v| v.legs.iter().any(|(_, s)| *s != Leg::InSync));
+                        if left != named || parked {
+                            return Err(format!(
+                                "terminal refusal of {named:?} leaves {left:?} stale, parked={parked}: {w:?}"
+                            ));
+                        }
+                        done.extend(path);
+                        return Ok(());
+                    }
+                    RollStep::ClearMarks { node } if !w.current[index(node)] => {
+                        // Once the consumers stop moving, a node is abandoned
+                        // at most once: the runtime stop (MAX_ABANDONS) is
+                        // never what ends a campaign here.
+                        abandons += 1;
+                        if abandons > NODES {
+                            return Err(format!("{abandons} abandons in one settled run from {start:?}"));
+                        }
+                    }
+                    _ => {}
+                }
+                if next == w {
+                    return Err(format!("STALL: {step:?} changes nothing at {w:?}"));
+                }
+                w = next.settled();
+            }
+            Err(format!("no end within {BOUND} ticks from {start:?}"))
+        }
+
+        /// Every state reachable from `init`, each checked with `finishes`.
+        /// Returns how many states were visited.
+        pub fn sweep(
+            init: World,
+            setting: bool,
+            tweak: &dyn Fn(&mut RollView),
+            done: &mut HashSet<World>,
+        ) -> Result<usize, String> {
+            let mut seen: HashSet<World> = HashSet::new();
+            let mut stack = vec![init.clone()];
+            seen.insert(init);
+            while let Some(w) = stack.pop() {
+                finishes(&w, setting, tweak, done)?;
+                let (_, ticked) = w.tick(setting, tweak)?;
+                let mut next = vec![ticked];
+                next.extend(w.heals());
+                next.extend(w.reschedules());
+                for n in next {
+                    if seen.insert(n.clone()) {
+                        stack.push(n);
+                    }
+                }
+            }
+            Ok(seen.len())
+        }
+
+        /// Two volumes on three nodes: legs on two or three nodes each, the
+        /// consumer on any node or nowhere, every pod on the old revision.
+        pub fn initial_worlds(moves: u8) -> Vec<World> {
+            let placements: Vec<Vec<usize>> = vec![vec![0, 1], vec![0, 2], vec![1, 2], vec![0, 1, 2]];
+            let consumers: Vec<Option<usize>> =
+                (0..NODES).map(Some).chain(std::iter::once(None)).collect();
+            let mut out = Vec::new();
+            for pa in &placements {
+                for ca in &consumers {
+                    for pb in &placements {
+                        for cb in &consumers {
+                            let vol = |p: &Vec<usize>, c: &Option<usize>| Vol {
+                                consumer: *c,
+                                legs: p.iter().map(|n| (*n, Leg::InSync)).collect(),
+                                raid_absent: false,
+                            };
+                            out.push(World {
+                                current: vec![false; NODES],
+                                ready: vec![true; NODES],
+                                vols: vec![vol(pa, ca), vol(pb, cb)],
+                                moves_left: moves,
+                            });
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// The whole sweep: every initial world, two reschedules allowed at any
+    /// points. `Ok(states visited)`, or the first failure with its world.
+    fn run_campaign_simulation(
+        setting: bool,
+        tweak: &dyn Fn(&mut RollView),
+    ) -> Result<usize, String> {
+        let mut done = std::collections::HashSet::new();
+        let mut states = 0usize;
+        for w in sim::initial_worlds(2) {
+            states += sim::sweep(w.clone(), setting, tweak, &mut done)
+                .map_err(|e| format!("from {w:?}:\n{e}"))?;
+        }
+        Ok(states)
+    }
+
+    #[test]
+    fn campaign_simulation_today_no_loop_no_stall_no_unsafe_delete() {
+        // The shipped planner: consumer nodes refused. The baseline the
+        // setting is measured against, and a check that the simulation's
+        // own world is not what produces a failure.
+        let states = run_campaign_simulation(false, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        println!("campaign simulation, consumer nodes refused: {states} states");
+        assert!(states > 10_000, "the sweep visited only {states} states — it is not exploring");
+    }
+
+    #[test]
+    fn campaign_simulation_rolling_consumer_nodes_no_loop_no_stall_no_unsafe_delete() {
+        let states = run_campaign_simulation(true, &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        println!("campaign simulation, consumer nodes rolled: {states} states");
+        assert!(states > 10_000, "the sweep visited only {states} states — it is not exploring");
+    }
+
+    #[test]
+    fn campaign_simulation_catches_a_consumer_node_deleted_short_of_full_redundancy() {
+        // The control for the safety half. Blind the planner's two
+        // redundancy inputs — the barrier always reads satisfied and every
+        // consumer node reads redundant — and the sweep must come back with
+        // a consumer node's pod deleted while a volume consumed there has a
+        // copy out. If it came back clean, the check in `tick` could not fire.
+        let blind = |v: &mut RollView| {
+            v.fully_redundant = true;
+            v.local_consumers_redundant = v.local_consumer_nodes.clone();
+        };
+        let verdict = run_campaign_simulation(true, &blind);
+        assert!(
+            matches!(&verdict, Err(e) if e.contains("not fully redundant")),
+            "a blinded planner must be caught deleting a consumer node short of full \
+             redundancy, got {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn campaign_simulation_catches_a_consumer_node_rolled_with_the_setting_off() {
+        // ...and the control for the baseline: let the planner think the
+        // setting is on while the world checks it as off.
+        let lie = |v: &mut RollView| v.roll_consumer_nodes = true;
+        let verdict = run_campaign_simulation(false, &lie);
+        assert!(
+            matches!(&verdict, Err(e) if e.contains("with the setting off")),
+            "got {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn campaign_simulation_finds_the_drain_and_abandon_loop_without_the_split() {
+        // The control. Take away `local_consumers_redundant` — every
+        // consumer node reads as not redundant, so a marked one is always
+        // abandoned, which is the F63 arm applied unchanged with the
+        // setting on — and the simulation must find the loop. If this
+        // passed, the two tests above would be proving nothing.
+        use sim::*;
+        let w = World {
+            current: vec![false; NODES],
+            ready: vec![true; NODES],
+            vols: vec![
+                // v0: consumed on n0, legs on n0 and n1.
+                Vol {
+                    consumer: Some(0),
+                    legs: vec![(0, Leg::InSync), (1, Leg::InSync)],
+                    raid_absent: false,
+                },
+                // v1: consumed on n1, with a leg on n0 — so n0, a consumer
+                // node, also has something to drain.
+                Vol {
+                    consumer: Some(1),
+                    legs: vec![(0, Leg::InSync), (1, Leg::InSync)],
+                    raid_absent: false,
+                },
+            ],
+            moves_left: 0,
+        };
+        let mut done = std::collections::HashSet::new();
+        let without_the_split = |v: &mut RollView| v.local_consumers_redundant.clear();
+        let verdict = finishes(&w, true, &without_the_split, &mut done);
+        assert!(
+            matches!(&verdict, Err(e) if e.starts_with("LOOP")),
+            "without the split the campaign must go round in circles, got {verdict:?}"
+        );
+        // ...and the same world, with it, finishes.
+        let mut done = std::collections::HashSet::new();
+        assert_eq!(finishes(&w, true, &|_| {}, &mut done), Ok(()));
+    }
+
+    // ---- roll_consumer_nodes: the refusal lifted (docs/roll-consumer-nodes.md)
+
+    #[test]
+    fn roll_consumer_nodes_setting_is_off_unless_asked_for() {
+        assert!(!roll_consumer_nodes(None));
+        assert!(!roll_consumer_nodes(Some("")));
+        assert!(!roll_consumer_nodes(Some("disabled")));
+        assert!(!roll_consumer_nodes(Some("false")));
+        assert!(roll_consumer_nodes(Some("enabled")));
+        assert!(roll_consumer_nodes(Some("TRUE")));
+        assert!(roll_consumer_nodes(Some("1")));
+        assert!(!MaintRollConfig::default().roll_consumer_nodes);
+    }
+
+    #[test]
+    fn plan_roll_rolls_a_consumer_node_when_set_to() {
+        // The same view plan_roll_refuses_a_local_consumer_node_instead_of_
+        // rolling_it refuses, with the setting on.
+        let mut v = view(vec![pod("a", false, true)], &[], true);
+        v.nothing_to_drain = vec!["a".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(
+            plan_roll(&v),
+            RollStep::DeletePod { pod: "flint-csi-node-a".into(), node: "a".into() }
+        );
+    }
+
+    #[test]
+    fn plan_roll_takes_a_consumer_node_last() {
+        // "a" sorts first by name and hosts a consumer; "b" does not. The
+        // campaign starts with "b": a release that cannot start shows
+        // itself there, before any consumer has paused.
+        let mut v = view(vec![pod("a", false, true), pod("b", false, true)], &[], true);
+        v.nothing_to_drain = vec!["a".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(plan_roll(&v), RollStep::Drain { node: "b".into() });
+        // ...and reaches "a" once "b" is current.
+        v.pods = vec![pod("a", false, true), pod("b", true, true)];
+        assert_eq!(
+            plan_roll(&v),
+            RollStep::DeletePod { pod: "flint-csi-node-a".into(), node: "a".into() }
+        );
+    }
+
+    #[test]
+    fn plan_roll_orders_several_consumer_nodes_by_name_after_the_rest() {
+        let mut v = view(
+            vec![pod("a", false, true), pod("b", false, true), pod("c", false, true)],
+            &[],
+            true,
+        );
+        v.nothing_to_drain = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string(), "b".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(
+            plan_roll(&v),
+            RollStep::DeletePod { pod: "flint-csi-node-c".into(), node: "c".into() }
+        );
+        v.pods = vec![pod("a", false, true), pod("b", false, true), pod("c", true, true)];
+        assert_eq!(
+            plan_roll(&v),
+            RollStep::DeletePod { pod: "flint-csi-node-a".into(), node: "a".into() }
+        );
+    }
+
+    #[test]
+    fn plan_roll_holds_a_consumer_node_behind_the_barrier() {
+        // The delete is the step that takes every leg of the consumed
+        // volume out of service: it waits for full redundancy like a drain.
+        let mut v = view(vec![pod("a", false, true)], &[], false);
+        v.nothing_to_drain = vec!["a".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert!(matches!(plan_roll(&v), RollStep::Blocked { .. }));
+    }
+
+    #[test]
+    fn plan_roll_never_rolls_a_consumer_node_that_is_the_last_serving_member() {
+        let mut v = view(vec![pod("a", false, true)], &[], true);
+        v.nothing_to_drain = vec!["a".to_string()];
+        v.local_last_serving = vec!["a".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert!(matches!(plan_roll(&v), RollStep::Blocked { .. }));
+    }
+
+    #[test]
+    fn plan_roll_drains_a_consumer_node_that_also_serves_other_volumes() {
+        // "a" hosts one volume's consumer and another volume's leg, consumed
+        // elsewhere. That leg is drained like any other before the delete.
+        let mut v = view(vec![pod("a", false, true)], &[], true);
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(plan_roll(&v), RollStep::Drain { node: "a".into() });
+    }
+
+    #[test]
+    fn plan_roll_deletes_a_marked_consumer_node_whose_own_volumes_are_redundant() {
+        // The tick after the test above: "a" is marked for the OTHER
+        // volume's leg, and the volume consumed on "a" is fully redundant.
+        // The F63 arm alone would lift the marks here, the next tick would
+        // drain again, and the campaign would never leave this node. The
+        // model has one volume and cannot produce this state.
+        let mut v = view(vec![pod("a", false, true)], &["a"], false);
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.local_consumers_redundant = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(
+            plan_roll(&v),
+            RollStep::DeletePod { pod: "flint-csi-node-a".into(), node: "a".into() }
+        );
+    }
+
+    #[test]
+    fn plan_roll_still_abandons_a_marked_node_its_own_volumes_consumer_moved_onto() {
+        // F63 proper, setting on: the volume whose leg was drained on "a" is
+        // now consumed on "a", so a volume consumed here has a copy out by
+        // the roller's own hand. Its consumer's pause must not begin like
+        // that (FlintReplication.tla, Inv_LocalPauseAtFullRedundancy): lift
+        // the marks, let the leg be readmitted, and take the node last.
+        let mut v = view(vec![pod("a", false, true)], &["a"], false);
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(plan_roll(&v), RollStep::ClearMarks { node: "a".into() });
+    }
+
+    #[test]
+    fn plan_roll_finishes_a_half_drained_consumer_node_before_its_delete() {
+        let mut v = view(vec![pod("a", false, true)], &["a"], false);
+        v.drain_incomplete = vec!["a".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.local_consumers_redundant = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert_eq!(plan_roll(&v), RollStep::Drain { node: "a".into() });
+    }
+
+    #[test]
+    fn plan_roll_reports_no_consumer_refusal_when_set_to_roll_them() {
+        // Converged except for nothing: with the setting on a consumer node
+        // is work to do, never a terminal refusal.
+        let mut v = view(vec![pod("a", false, true)], &[], false);
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        assert!(
+            !matches!(plan_roll(&v), RollStep::Refused { .. } | RollStep::Idle),
+            "behind the barrier it waits; it neither refuses nor reports done"
+        );
+    }
+
+    #[test]
+    fn plan_roll_still_refuses_block_initiators_when_set_to_roll_consumers() {
+        let mut v = view(vec![pod("a", false, true)], &[], true);
+        v.nothing_to_drain = vec!["a".to_string()];
+        v.local_consumer_nodes = vec!["a".to_string()];
+        v.roll_consumer_nodes = true;
+        v.block_busy_nodes = vec![BlockBusyNode {
+            node: "a".to_string(),
+            initiators: 2,
+            volumes: vec!["pvc-x".to_string()],
+        }];
+        assert!(matches!(plan_roll(&v), RollStep::Refused { .. }));
+        // ...and a marked one is abandoned, not deleted.
+        let mut m = view(vec![pod("a", false, true)], &["a"], false);
+        m.local_consumer_nodes = vec!["a".to_string()];
+        m.local_consumers_redundant = vec!["a".to_string()];
+        m.roll_consumer_nodes = true;
+        m.block_busy_nodes = v.block_busy_nodes.clone();
+        assert_eq!(plan_roll(&m), RollStep::ClearMarks { node: "a".into() });
     }
 
     #[test]

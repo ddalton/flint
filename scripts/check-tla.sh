@@ -3,7 +3,7 @@
 # replica-lifecycle / writer-set machine; formal/FlintSnapshots.tla — the
 # epoch-chain / delta-copy protocol at block-content level).
 #
-# Two hundred and ninety-five runs, ALL required.
+# Three hundred and thirteen runs, ALL required.
 #
 # (Counted as invocations — `grep -c '^strict_run \|^mutation_run \|^liveness_mutation_run '`
 # with the trailing spaces, so the three function DEFINITIONS don't inflate
@@ -17,13 +17,13 @@
 #   awk '/^(strict_run|mutation_run|liveness_mutation_run)[ ]/ {print $2}' \
 #     scripts/check-tla.sh | sort | uniq -c | sort -rn
 #
-#   98 FlintReplication    34 ForgeSync           33 FlintComposition
+#  107 FlintReplication    33 FlintComposition    31 ForgeSync
 #   15 FlintExtents        15 FlintClientIdentity  12 FlintCsiMount
 #   12 FlintCatchup        11 FlintExtentsProbe    11 FlintDelegRecall
-#    8 FlintTierEpoch       7 FlintTruncate         7 FlintTierSession
-#    7 FlintTierMarker      7 FlintShareDisk        5 FlintAdmission
-#    4 FlintSnapshots       3 FlintClaims           3 FlintA2Probe
-#    3 ForgeMergeChain)
+#    9 FlintLocalLeg        8 FlintTierEpoch        7 FlintTruncate
+#    7 FlintTierSession     7 FlintTierMarker       7 FlintShareDisk
+#    6 FlintClaims          5 FlintAdmission        4 FlintSnapshots
+#    3 ForgeMergeChain      3 FlintA2Probe)
 #
 # FlintTruncate.tla — the pNFS truncate gate; the tranche is documented at the
 # bottom of this file, next to its runs.
@@ -316,6 +316,21 @@
 #      ON) — strict, must HOLD: safety never depended on the process
 #      singleton (the record CAS + grace carry it); the Lease buys
 #      ownership determinism and churn-freedom, not safety.
+#   Since 2026-12-12 the module carries the POST-FLIP phase (standby +
+#   marker, inline localization, defer, LegLoss, resume_standby's
+#   localize/demote/promote) and the v1.67.0 hand-off (HandOff = "on" in
+#   5k-5m); Inv adds Inv_NoReconcileUnderLiveOwner, the liveness adds
+#   LostLegResolves.
+#   5r. FlintClaimsNoHandOff.cfg  HandOff="off" (the pre-fix world) —
+#      strict, must HOLD: the gate167 defect is a TIME bound (296 s, not
+#      the next tick), which TLA does not express; same 404 states as 5k.
+#   5s. FlintClaimsHandOffAtIntent.cfg  HandOff="atIntent" (the clock
+#      dropped from a live pre-flip stale+marker) — TLC must FIND
+#      Inv_NoColdAdmission violated (F50's scrub-then-blind-flip).
+#   5t. FlintClaimsHandOffLive.cfg  HandOff="whileLocalizing" (the clock
+#      dropped while the owner keeps localizing) — TLC must FIND
+#      Inv_NoReconcileUnderLiveOwner violated (another process's resume
+#      arm acts under the live owner).
 #
 # Raid-composition lifetime tranche (F62, found LIVE on runao 2026-07-30 in
 # the very roll the F61 fix enabled).  The module had only `serving`, whose
@@ -743,6 +758,82 @@ mutation_run FlintReplication FlintReplicationUncontrolledA2.cfg "uncontrolled t
 mutation_run FlintReplication FlintReplicationUncontrolledStrike.cfg "the SHIPPED periodic repair suffices — the run that corrected this tranche (A1 off, A2 off, zero bounces: detect_lost_data_paths -> repair_data_path needs NO seeded state, so UncontrolledBlind's green scopes to the COLLAPSE-DETECTOR path only and never to the shipped world; note repair_data_path already carries the is_staged_here belt this tranche derived for A2 from first principles)" "Inv_RaidRecoveryUnreachable"
 
 # ---------------------------------------------------------------------------
+# THE ROLL-LOCAL TRANCHE (2026-12-12) — the roller rolls the consumer's node.
+#
+# The F62 refusal lifted on purpose: a node hosting a composition is rolled
+# LAST, its pod delete re-reads the barrier, and the shipped in-place repair
+# re-creates the composition when the pod is back.  Model before code.
+#
+# What the theorem set gives up, stated here and not left to be found:
+# Inv_PlannedRollNeverCausesOutage is FALSE under this arm — the composition
+# is gone from the pod delete to the repair — and no run below carries it.
+# In its place: Inv_PlannedOutageOnlyLocalPause (that pause is the only
+# planned outage), Inv_LocalPauseAtFullRedundancy (it begins with every copy
+# in sync), Inv_LocalRollRebuildsFull, Inv_PlannedRollBoundedImpactLocal,
+# RaidEventuallyReassembled (the pause ends) and RollLocalCampaignConverges
+# (every node rolled, full redundancy, no operator step).
+#
+# WHAT NO RUN HERE CAN SAY: how long the pause lasts.  The module has no
+# clock, and the consumer's kernel fails I/O at ctrl_loss_tmo (300 s).  That
+# bound is a drill oracle (tests/chaos/drills/drill-upgrade.sh), not a theorem.
+#
+# Four things these runs changed, each found by a run and none by review:
+#
+# 1. THE BARRIER AT THE DELETE NEEDS F63'S ABANDON.  First draft: demand
+#    full redundancy at the consumer node's pod delete.  Both checkers
+#    returned the wedge — the roller drains l1, the consumer is rescheduled
+#    ONTO l1 before its pod is deleted, and the node now hosts the
+#    composition with its own leg stale by the roller's hand and suppressed,
+#    so full redundancy can never return.  The answer is the arm
+#    maint_roll.rs already has for that state (ClearMarks), kept as it is:
+#    lift the marks, readmit the leg, roll the node last.  MaintClear's
+#    third disjunct, and the un-processing beside it.
+# 2. THE MODEL LATCHED WHAT THE CODE RECOMPUTES.  `processed` is a set the
+#    model remembers; plan_roll reads the world every tick.  A node
+#    processed by a no-op pass whose consumer then left was wedged in the
+#    model and is simply drained by the code.  Under the refusal the same
+#    node sits in maintSkipped, which is why no earlier run met it.
+# 3. THE REPAIR HAD NO FAIRNESS AND THE WRONG BODY.  StrikeRepair carried no
+#    WF, so no run could say the shipped repair RECOVERS anything
+#    (FlintReplicationRaidReconcile.cfg's green is WF(Assemble) under a
+#    relaxed guard).  And it composed from whatever answered, recording
+#    nothing — where the code calls create_raid_from_replicas, NodeStage's
+#    own assembly.  With zero failures the two are indistinguishable, and
+#    zero failures was the only world it had been run in.  With one, the
+#    shortcut serves a stale leg silently (RollLocalShortcut, 17 states).
+#    RepairThroughGate = TRUE is the code; FALSE is kept as the mutation, and
+#    as the exact graph UncontrolledStrike has always run.
+# 4. UNDER A DEFER GATE AN EAGER REPAIR IS HARMLESS — AND THE SHIPPED GATE IS
+#    NOT A DEFER GATE HERE.  RollLocalEager was written as a mutation and
+#    came back green: a recorded writer that is not answering and not known
+#    dead makes this module's assembly defer, and the hazard belongs to the
+#    shortcut (RollLocalEagerShortcut).  But under the membership barrier
+#    (series patch 0014) the shipped assembly does not defer once one
+#    in-sync leg attaches: it composes without the missing leg and records
+#    it stale (freshness_gate::defer_dropped_by_barrier).  That arm is not
+#    modelled in this module (its safety is FlintCatchup's result).  So
+#    RollLocalEager licenses nothing in the code: a boot-time attempt has to
+#    be a complete assembly or nothing.  Also not covered: the deadline arm
+#    (GateDeadline = FALSE in all of these).
+#
+# Every verdict below was returned by TLC and by tla-mc 0.4.2 (compiled),
+# with the same distinct-state count on every run that explores its whole
+# space: 91 / 139,243 / 91 / 6,543,126.
+# ---------------------------------------------------------------------------
+strict_run FlintReplication FlintReplicationRollLocal.cfg "roll-local strict (the roller rolls the consumer's node LAST, behind the barrier; the in-place repair rebuilds every leg; the campaign converges with every node rolled and no operator step)"
+strict_run FlintReplication FlintReplicationRollLocalMobile.cfg "roll-local strict, mobile consumer + lagging attacher (the consumer may be rescheduled at any point, the pause included; the abandon arm and the repair's is_staged_here belt carry it)"
+strict_run FlintReplication FlintReplicationRollLocalEager.cfg "roll-local strict, EAGER repair under this module's DEFER gate (the repair fires before its own node's leg answers and the assembly defers — written as a mutation, came back green; the shipped membership barrier drops that defer and is NOT modelled here)"
+strict_run FlintReplication FlintReplicationRollLocalCrash.cfg "roll-local strict with ONE real failure, mobile consumer (a leg may fail at any point, the pause included, when nothing is there to notice it; safety only)"
+
+mutation_run FlintReplication FlintReplicationRollLocalUnguarded.cfg "roll-local control (RollLocalArm=FALSE: the post-F61 roller has no excuse for the outage — if this were green the pause invariant could not fail)" "Inv_PlannedOutageOnlyLocalPause"
+mutation_run FlintReplication FlintReplicationRollLocalNoBarrier.cfg "roll-local without the barrier, mobile consumer (MaintBarrier=FALSE: the roller deletes the pod of a node it had drained and the consumer then moved onto — the pause begins with one copy already stale)" "Inv_LocalPauseAtFullRedundancy"
+mutation_run FlintReplication FlintReplicationRollLocalNoBelt.cfg "repair without is_staged_here (RepairStagingBelt=FALSE: the VA lags a relocation and the repair re-creates the composition on the node the consumer LEFT)" "Inv_(A2AssemblesOnlyAtTruth|SingleComposition)"
+mutation_run FlintReplication FlintReplicationRollLocalEagerShortcut.cfg "eager repair through the shortcut (RepairThroughGate=FALSE: the composition comes back WITHOUT the local copy, zero failures)" "Inv_LocalRollRebuildsFull"
+mutation_run FlintReplication FlintReplicationRollLocalShortcut.cfg "repair through the shortcut with one failure (RepairThroughGate=FALSE: a leg that blackholes during the pause is left out unrecorded, misses a write, and the next NodeStage assembles it as current)" "Inv"
+
+liveness_mutation_run FlintReplication FlintReplicationRollLocalNoRepair.cfg "roll-local without the repair's obligation (SpecRollLocalNoRepair: the composition stays absent forever — attributes the recovery to the in-place repair and to nothing else)"
+
+# ---------------------------------------------------------------------------
 # THE ADOPT (2026-07-29, added on the question "does the fix cause flapping?").
 # `ensure_raid1_bdev` (driver.rs:3105) REUSES any raid of this name in state
 # "online" without comparing its base set to the one NodeStage intended. That
@@ -1013,6 +1104,12 @@ strict_run FlintLocalLeg FlintLocalLegFixed3.cfg "local stale leg fixed, 3 legs 
 mutation_run FlintClaims FlintClaimsNoGrace.cfg "F50 mutation (MarkerGrace=FALSE: scrub under a live window, cold admission)" "Inv_NoColdAdmission"
 
 strict_run FlintClaims FlintClaimsNoLeader.cfg "no-leader strict (F53 world: safety never depended on the singleton)"
+
+strict_run FlintClaims FlintClaimsNoHandOff.cfg "pre-hand-off strict (HandOff=off: a deferred post-flip marker ages out the grace; safe and convergent, the fix is a time bound)"
+
+mutation_run FlintClaims FlintClaimsHandOffAtIntent.cfg "hand-off pre-flip mutation (HandOff=atIntent: a clockless live stale+marker is scrubbed, cold admission)" "Inv_NoColdAdmission"
+
+mutation_run FlintClaims FlintClaimsHandOffLive.cfg "hand-off while localizing mutation (HandOff=whileLocalizing: the resume arm acts under a live owner)" "Inv_NoReconcileUnderLiveOwner"
 
 strict_run FlintSnapshots FlintSnapshots.cfg "snapshots strict (full ordered walk, blobstore relink)"
 

@@ -316,6 +316,90 @@ CONSTANTS
                \* debounce against an in-flight NodeStage, not a safety guard,
                \* and every question asked here is about reachability or safety
                \* rather than latency.
+  RollLocalArm, \* TRUE = THE ROLLER ROLLS A CONSUMER NODE (2026-12-12): the
+               \* F62 refusal lifted on purpose.  Read with MaintLocalRefuse =
+               \* FALSE and StrikeRepairArm = TRUE.  What changes:
+               \*   LAST    — a node hosting the composition is PROCESSED only
+               \*             after every other node has rolled (MaintDrainSkip).
+               \*             In the planner's ORDER, not at the pod delete: the
+               \*             roller finishes one node before it starts the
+               \*             next, so a consumer node processed early and held
+               \*             at the delete would wedge the campaign (F61).
+               \*             NO THEOREM HERE DEPENDS ON IT: with this conjunct
+               \*             deleted RollLocal, RollLocalMobile and
+               \*             RollLocalCrash are all still green (2026-12-13,
+               \*             tla-mc: 170 / 217,697 / 10,750,991 states).  It is
+               \*             the planner's order, modelled so the model and
+               \*             the code agree, and its reason is outside this
+               \*             module: a release that cannot start shows itself
+               \*             on a drained node with no consumer on it, and the
+               \*             barrier stops the campaign there.
+               \*   BARRIER — the pod delete itself re-reads the barrier
+               \*             (RollStart), because this node's drain is a no-op
+               \*             and nothing else stands between "processed" and
+               \*             "composition destroyed".
+               \*   ABANDON — a node drained while remotely consumed, onto
+               \*             which the consumer then moves, is un-processed
+               \*             (MaintClear): marks lifted, leg readmitted, and
+               \*             it is rolled last like any consumer node.  F63's
+               \*             arm in maint_roll.rs, kept as it is.
+               \*   REPAIR  — the shipped in-place repair (StrikeRepair)
+               \*             re-creates the composition once the pod is back.
+               \* What it costs is stated, not hidden: the composition is GONE
+               \* from the pod delete to the repair, so
+               \* Inv_PlannedRollNeverCausesOutage cannot hold and is replaced
+               \* by Inv_PlannedOutageOnlyLocalPause (the ONLY planned outage is
+               \* that pause) plus RaidEventuallyReassembled (it ends).  How
+               \* LONG it lasts is not a question this module can answer — time
+               \* is abstracted — and the consumer's kernel fails I/O at
+               \* ctrl_loss_tmo (300 s).  That bound is a drill oracle.
+               \* FALSE = every pre-2026-12-12 behavior graph, exactly.
+  RepairAwaitsLocalLeg, \* TRUE = the repair does not run until its own
+               \* node's leg answers.  `rolling` here stands for "this node's
+               \* tgt is not yet answering for its local leg", which outlives
+               \* the pod start by the lvstore load.  FALSE = the EAGER repair:
+               \* the agent is up, the local lvol is not, and the repair runs.
+               \* A boot-time trigger makes that reachable — at two 60 s
+               \* strikes the lvstore has long since loaded (gate 1.67.0 rc2,
+               \* drill 2.11: repair at +130 s); at zero strikes it may not
+               \* have.  WHAT THE RUNS SAY (2026-12-13), and what they do
+               \* NOT: under THIS MODULE'S gate eager is harmless
+               \* (RollLocalEager, green — a recorded writer that is not
+               \* answering and not known dead makes the assembly DEFER) and
+               \* through the shortcut it is not (RollLocalEagerShortcut —
+               \* the composition comes back without the local copy).
+               \* THIS MODULE'S GATE IS NOT THE SHIPPED ONE ON THIS POINT.
+               \* Under the membership barrier (series patch 0014,
+               \* freshness_gate::defer_dropped_by_barrier) an assembly that
+               \* attaches one in-sync leg does not defer: it composes
+               \* without the missing leg and records it stale, and catch-up
+               \* heals it.  Safe for data by the barrier's own argument
+               \* (docs/incremental-replica-rebuild.md section 5,
+               \* FlintCatchup) — and exactly the composition-without-a-copy
+               \* this constant is about.  The code waits for the local
+               \* lvstore before it judges a local leg (LOCAL_LVSTORE_WAIT,
+               \* after gate1650); nothing waits for a remote one.  So what
+               \* the code needs is this constant's TRUE position made
+               \* general: a boot-time attempt is a COMPLETE assembly or
+               \* nothing.  The barrier's defer-drop is not modelled in this
+               \* module; RollLocalEager is a statement about the defer
+               \* gate and no licence for an eager repair.  Only read under
+               \* RollLocalArm.
+  RepairThroughGate, \* TRUE = the repair assembles through NodeStage's own
+               \* assembly (AssembleCore): the freshness gate, the writer-set
+               \* prune, a new generation.  That is what the code does —
+               \* repair_data_path calls create_raid_from_replicas.  FALSE =
+               \* the shortcut this module modelled until 2026-12-12: compose
+               \* from whatever answers and record nothing.  FALSE in every
+               \* earlier cfg, so each keeps its exact graph; the roll-local
+               \* runs are TRUE, and the Shortcut run is the mutation.
+  RepairStagingBelt, \* TRUE = the shipped repair's `is_staged_here` guard
+               \* (stagedAt = vaNode).  It was UNCONDITIONAL here until
+               \* 2026-12-12 because the shipped code has no unbelted variant.
+               \* It gets a FALSE position now because the trigger is about to
+               \* change: whoever makes the repair fire at boot must not drop
+               \* this guard with the strikes, and a guard with no mutation is
+               \* a guard nothing would notice the loss of.
   A2LocalStagingBelt, \* TRUE = A2 assembles only where kubelet still
                \* believes the volume staged (stagedAt = vaNode).  The
                \* candidate that discriminates a class-3 death (staged left
@@ -2119,34 +2203,19 @@ Admit(l) ==
 NoEnforce == StageEnforceNeedsEpoch /\ EpochHistory /\ ~hasEpoch
 AttachAll == {l \in Legs : /\ Responsive(l)
                            /\ ~(ExcludeSeededStale /\ l \in SeededStale /\ state[l] = "stale")}
-
-Assemble ==
-  /\ serving = {}
-  \* No consumer, no NodeStage: the gone-node tranche's detached volume.
-  /\ ~DetachedVolume
-  \* A reassembly happens because a POD is scheduled and NodeStage runs.
-  /\ (PodLayer => podUp)
-  \* ...AND NodeStage runs only for a volume kubelet believes UNSTAGED.  This
-  \* one conjunct is the whole of F62a.  Class-1 and class-2 destroyers (see
-  \* `staged`) clear the flag, so this action is their inverse and the volume
-  \* comes back.  A tgt that dies under a still-staged volume clears nothing,
-  \* so the sole creator of the composition is DISABLED exactly when the
-  \* composition is missing — a permanent outage with every leg healthy, on
-  \* disk, and recorded in_sync.  RaidReconcileArm is repair A2: the node
-  \* agent re-creates the composition for volumes ITS OWN records say are
-  \* staged here, needing no stage event and no superblock.
-  /\ (RaidLifetimeArm => (~staged \/ RaidReconcileArm))
-  \* StaleFloor (2026-07-29 audit): below 2 attached in-sync bases the
-  \* shipped NodeStage AUTOMATICALLY admits record-Stale replicas (in
-  \* replica-index order — TLC's free choice of A covers every order).
-  \* An admitted stale leg keeps its content (no rebuild: the raid is a
-  \* fresh superblock:false create), keeps record-state "stale", joins
-  \* the writer set, and serves reads — StaleServed is the escape the
-  \* content theorems take while it does.  NOTE a wave-2 code gap,
-  \* modeled faithfully by its ABSENCE: the code's forced-stale loop
-  \* consults neither maintenance suppression marks nor hot-rejoin
-  \* markers (driver.rs admits even a marked replica, contradicting its
-  \* own exclusion-phase comment).
+(***************************************************************************)
+(* THE ASSEMBLY ITSELF, shared (2026-12-12).  What                          *)
+(* `create_raid_from_replicas` does once something has decided an assembly  *)
+(* is due: choose from what answers, pass the freshness gate or defer,      *)
+(* prune the writer set to what was assembled, and open a new generation.   *)
+(* Lifted out of Assemble WORD FOR WORD so that a second caller can use the *)
+(* same text and not a paraphrase of it — NodeStage (Assemble) and the      *)
+(* in-place repair (StrikeRepair under RepairThroughGate) call the same     *)
+(* function in the code, node_agent.rs repair_data_path ->                  *)
+(* driver.create_raid_from_replicas.  Assemble's behavior graph is          *)
+(* unchanged: a definition is a macro.                                      *)
+(***************************************************************************)
+AssembleCore ==
   /\ LET StalePool == IF StaleFloor
                       THEN {l \in Legs : /\ state[l] = "stale" /\ Responsive(l)
                                          \* the empty-head fix: never a virgin head
@@ -2236,6 +2305,36 @@ Assemble ==
   /\ UNCHANGED hasEpoch
   /\ UNCHANGED virgin
   /\ UNCHANGED placeVars
+
+
+Assemble ==
+  /\ serving = {}
+  \* No consumer, no NodeStage: the gone-node tranche's detached volume.
+  /\ ~DetachedVolume
+  \* A reassembly happens because a POD is scheduled and NodeStage runs.
+  /\ (PodLayer => podUp)
+  \* ...AND NodeStage runs only for a volume kubelet believes UNSTAGED.  This
+  \* one conjunct is the whole of F62a.  Class-1 and class-2 destroyers (see
+  \* `staged`) clear the flag, so this action is their inverse and the volume
+  \* comes back.  A tgt that dies under a still-staged volume clears nothing,
+  \* so the sole creator of the composition is DISABLED exactly when the
+  \* composition is missing — a permanent outage with every leg healthy, on
+  \* disk, and recorded in_sync.  RaidReconcileArm is repair A2: the node
+  \* agent re-creates the composition for volumes ITS OWN records say are
+  \* staged here, needing no stage event and no superblock.
+  /\ (RaidLifetimeArm => (~staged \/ RaidReconcileArm))
+  \* StaleFloor (2026-07-29 audit): below 2 attached in-sync bases the
+  \* shipped NodeStage AUTOMATICALLY admits record-Stale replicas (in
+  \* replica-index order — TLC's free choice of A covers every order).
+  \* An admitted stale leg keeps its content (no rebuild: the raid is a
+  \* fresh superblock:false create), keeps record-state "stale", joins
+  \* the writer set, and serves reads — StaleServed is the escape the
+  \* content theorems take while it does.  NOTE a wave-2 code gap,
+  \* modeled faithfully by its ABSENCE: the code's forced-stale loop
+  \* consults neither maintenance suppression marks nor hot-rejoin
+  \* markers (driver.rs admits even a marked replica, contradicting its
+  \* own exclusion-phase comment).
+  /\ AssembleCore
   \* THE CREATOR.  All three assignments are no-ops in arm-off worlds (Init
   \* pins exactly these values there), so the 50 pre-F62 runs are untouched.
   \* raidSeen' = TRUE because the process that just built the raid has, by
@@ -2468,6 +2567,7 @@ FullRedundancy ==
 \* member failing and its stale-mark landing.
 RecordRedundancy == \A m \in Legs : state[m] = "insync"
 
+
 MaintDrain(l) ==
   /\ MaintEnabled /\ MaintFence
   /\ ~rollerDead
@@ -2483,7 +2583,16 @@ MaintDrain(l) ==
   \* interleaves two in-flight nodes — a state plan_roll cannot produce.
   \* F62: ...or REFUSED (fix B).  Without maintSkipped here a refused node
   \* would block every later node — F61's livelock rebuilt out of its own fix.
-  /\ processed \subseteq (rolled \cup maintSkipped)
+  \* ROLL-LOCAL: ...or THIS node, processed by a no-op pass (MaintDrainSkip)
+  \* while it hosted the consumer, the consumer since gone.  plan_roll keeps
+  \* no "processed" latch: it reads the world every tick, sees a pending node
+  \* with a remotely-consumed serving leg, and drains it.  With the latch
+  \* closed on the node's own entry the model wedged where the code does not
+  \* (FlintReplicationRollLocalMobile.cfg, third run, 2026-12-12:
+  \* RollProcessedNodeRolls for l2).  Under the refusal the same node sits in
+  \* maintSkipped, which is why no earlier run met this.
+  /\ (IF RollLocalArm THEN processed \ {l} ELSE processed)
+        \subseteq (rolled \cup maintSkipped)
   /\ rolling = {} /\ suppress = {}        \* k8s pod-level serialization
   \* DATA-PLANE BELT: never drain the last serving member.  Found by the
   \* RecordBarrier run: with a record-only barrier, a deconfigured-but-
@@ -2675,8 +2784,15 @@ StrikeRepair ==
   /\ vaNode \in Legs \cup {"remote"}
   \* !raid_present, for the raid name derived from this volume's handle.
   /\ vaNode \notin raidHosts
-  \* is_staged_here — the belt, unconditional in the shipped code.
-  /\ stagedAt = vaNode
+  \* is_staged_here — the belt, unconditional in the shipped code.  The
+  \* FALSE position exists only for the RollLocalNoBelt mutation.
+  /\ (RepairStagingBelt => stagedAt = vaNode)
+  \* ROLL-LOCAL: the repair runs in the pod being rolled, and composes from
+  \* what ANSWERS (serving' = UpInSync below).  A rolling node's own leg is
+  \* not Responsive, so a repair that fires before it answers builds the
+  \* composition without the local copy.  Arm-gated: every legacy graph is
+  \* untouched.
+  /\ ((RollLocalArm /\ RepairAwaitsLocalLeg) => vaNode \notin rolling)
   \* The repair runs INSIDE the node agent process, so it cannot run on a
   \* node whose pod is gone.  Without this the kube-DS tranche would let a
   \* deleted node repair itself and every barrier run would be green for a
@@ -2685,7 +2801,6 @@ StrikeRepair ==
   \* Something the records vouch for to rebuild from.
   /\ UpInSync # {}
   /\ raidHosts' = raidHosts \cup {vaNode}
-  /\ serving' = UpInSync
   /\ raidSeen' = TRUE
   /\ relocating' = FALSE
   \* Provenance stamped like A2's: this is a non-NodeStage creator, so if the
@@ -2696,13 +2811,37 @@ StrikeRepair ==
   /\ flapped' = (flapped \/ vaNode \in validateRemoved)
   /\ UNCHANGED <<staged, stagedAt, raidLostOnce, localLegs, vaNode,
                  adoptedA2, validateRemoved>>
-  /\ UNCHANGED <<zombie, legData, legUp, raidGen, legGen, acked,
-                 nextWrite, lineage, riskSurfaced, state, writerSet,
-                 epochCut, claim, deemedDead, falseRisk, crashes>>
-  /\ UNCHANGED maintVars
-  /\ UNCHANGED expandVars
-  /\ UNCHANGED gateVars
-  /\ UNCHANGED bounceVars
+  \* WHAT IT BUILDS.  The comment above this action has always said the
+  \* repair "reassembles exactly as NodeStage would", and until 2026-12-12
+  \* the action did not: it set serving to whatever answered and touched
+  \* nothing else — no gate, no writer-set prune, no new generation.  With
+  \* zero failures (the only world it had been run in) the two cannot be
+  \* told apart.  With one they can: a leg unreachable at the repair is left
+  \* out, stays recorded in-sync at the CURRENT generation, misses the next
+  \* write, and is assembled as current by the next NodeStage
+  \* (FlintReplicationRollLocalShortcut.cfg — Inv, 17 states).  The code is
+  \* on the right side of this: repair_data_path calls
+  \* create_raid_from_replicas, the same function NodeStage calls.  So the
+  \* TRUE branch is that function, and the FALSE branch is kept as the
+  \* mutation it turned out to be — and as the exact graph
+  \* FlintReplicationUncontrolledStrike.cfg has always run.
+  /\ IF RepairThroughGate
+       THEN /\ serving = {}
+            /\ AssembleCore
+            /\ UNCHANGED <<legData, legUp, acked, nextWrite, epochCut, claim,
+                           deemedDead, crashes>>
+            /\ UNCHANGED maintVars
+            /\ UNCHANGED expandVars
+            /\ UNCHANGED <<bouncePlan, consecutiveBounces, dpFlag, podUp,
+                           bounceDoomed>>
+       ELSE /\ serving' = UpInSync
+            /\ UNCHANGED <<zombie, legData, legUp, raidGen, legGen, acked,
+                           nextWrite, lineage, riskSurfaced, state, writerSet,
+                           epochCut, claim, deemedDead, falseRisk, crashes>>
+            /\ UNCHANGED maintVars
+            /\ UNCHANGED expandVars
+            /\ UNCHANGED gateVars
+            /\ UNCHANGED bounceVars
 
 (***************************************************************************)
 (* THE ADOPT — what NodeStage does when it finds a raid of this name        *)
@@ -2965,6 +3104,11 @@ MaintDrainSkip(l) ==
   /\ rolling = {} /\ suppress = {}
   /\ (MaintBarrier =>
         IF BarrierRaidAware THEN FullRedundancy ELSE RecordRedundancy)
+  \* ROLL-LOCAL, the ORDER: a consumer node is processed LAST.  Stated on
+  \* the live localLegs (the planner rebuilds local_consumer_nodes every
+  \* tick), so a consumer that moves re-sorts the campaign.  Fidelity, not
+  \* safety: no run fails without this line (see RollLocalArm).
+  /\ (RollLocalArm => (Legs \ localLegs) \subseteq (rolled \cup maintSkipped))
   /\ processed' = processed \cup {l}
   \* F62 FIX B.  The pass ran and marked nothing — but the ROLL is what
   \* would break this volume, not the drain.  So refuse the node, record it
@@ -3027,6 +3171,25 @@ RollStart(l) ==
   /\ (MaintLocalRefuse =>
         IF RefusalSticky THEN l \notin maintSkipped   \* the bug
                          ELSE l \notin localLegs)     \* shipped
+  \* ROLL-LOCAL, the BARRIER at the delete.  MaintDrainSkip read it when the
+  \* node was processed; this node's drain is a no-op, so the delete is the
+  \* step that takes every leg out of service at once and it reads the
+  \* barrier again (plan_roll's `fully_redundant` check sits directly above
+  \* its DeletePod on the unmarked path).  FULL redundancy, this node's own
+  \* leg included: a consumer's pause begins only with every copy in sync.
+  \*
+  \* That strength needs MaintClear's abandon arm, and the first run said so:
+  \* the roller drains l1, the consumer is rescheduled ONTO l1 before its pod
+  \* is deleted, and the node now hosts the composition with its own leg
+  \* stale by the roller's hand and suppressed.  It can never be readmitted
+  \* before the roll, so this guard is never met and the campaign stops
+  \* (FlintReplicationRollLocalMobile.cfg, 2026-12-12, RollProcessedNodeRolls
+  \* for l1, both checkers).  The answer is F63's, unchanged: lift the marks,
+  \* let hot-rejoin readmit the leg, and roll the node LAST like any other
+  \* consumer node.
+  /\ ((RollLocalArm /\ l \in localLegs) =>
+        (MaintBarrier =>
+           (IF BarrierRaidAware THEN FullRedundancy ELSE RecordRedundancy)))
   /\ rolling' = {l}
   \* ===================================================================
   \* THE F62 DESTROYER (class 3).  Deleting this node's csi-node pod kills
@@ -3101,12 +3264,22 @@ MaintClear(l) ==
   \* Abandoning the node — lift the suppression, let hot-rejoin readmit, let
   \* the standing refusal report name it — is the only step that is neither.
   \* maint_roll.rs's marked-node branch returns ClearMarks for exactly this.
-  /\ (l \in rolled \/ (MaintLocalRefuse /\ l \in localLegs))
+  \* ROLL-LOCAL: the same abandon, without the refusal.  The node is not
+  \* reported and skipped — it goes back to plain PENDING (un-processed
+  \* below), so once its leg is readmitted it is processed again, last, as
+  \* the consumer node it now is.  Under the refusal `maintSkipped` did that
+  \* job (it is what lets the one-in-flight gate pass an abandoned node);
+  \* here nothing is skipped, so the latch itself has to open.
+  /\ \/ l \in rolled
+     \/ (MaintLocalRefuse /\ l \in localLegs)
+     \/ (RollLocalArm /\ l \in localLegs /\ l \notin rolling)
   /\ suppress' = suppress \ {l}
+  /\ processed' = (IF RollLocalArm /\ l \notin rolled THEN processed \ {l}
+                                                     ELSE processed)
   /\ UNCHANGED <<serving, zombie, legData, legUp, raidGen, legGen, acked,
                  nextWrite, lineage, riskSurfaced, state, writerSet,
                  epochCut, claim, deemedDead, falseRisk, crashes,
-                 rolling, rolled, processed, maintSkipped, rollerDead, stalePlan, leaderMoved>>
+                 rolling, rolled, maintSkipped, rollerDead, stalePlan, leaderMoved>>
   /\ UNCHANGED expandVars
   /\ UNCHANGED raidVars
   /\ UNCHANGED gateVars
@@ -4405,6 +4578,55 @@ SpecRaidRepair ==
 SpecConsumerMobile ==
   Init /\ [][Next]_vars /\ Fairness /\ FairnessMaintDrain
 
+\* THE REPAIR IS A PERSISTENT RETRIER (2026-12-12).  detect_lost_data_paths
+\* is its own task on a 60 s interval with its own budget; once the strikes
+\* are in, it calls repair_data_path on every pass until the raid is back.
+\* StrikeRepair carried NO fairness until now, which was right for the one
+\* question it had been asked (UncontrolledStrike: is recovery REACHABLE?)
+\* and is why no run could say the shipped repair RECOVERS anything:
+\* FlintReplicationRaidReconcile.cfg's green came from WF(Assemble) under
+\* RaidReconcileArm's relaxed guard, not from a repair.  Split out, so only
+\* the roll-local runs carry it and no legacy behavior graph moves.
+FairnessRepair == WF_vars(StrikeRepair)
+FairnessAttacher == WF_vars(VaCatchUp)
+
+\* The roll-local world: the roller finishes nodes it has started and the
+\* agent's repair is a persistent retrier.  Drop FairnessRepair
+\* (SpecRollLocalNoRepair) and RaidEventuallyReassembled must FAIL — the run
+\* that attributes the recovery to the repair and to nothing else.
+\*
+\* FairnessExpand rides along for its SF on CatchUp/Scrub, not for expansion
+\* (ExpandEnabled is FALSE in these runs).  The barrier holds the consumer
+\* node back until the node rolled before it is READMITTED, and readmission
+\* runs through the claim: under weak fairness alone the claim is taken and
+\* released forever without the catch-up it was taken for (TLC and tla-mc
+\* both returned that lasso on the first RollLocal run, 2026-12-12 — the
+\* no-op claim cycle FairnessExpand's own comment describes).  "The holder
+\* performs its dispatch" is the assumption; without it the campaign never
+\* reaches the consumer node and every roll-local property is vacuous.
+\*
+\* FairnessAttacher: a VolumeAttachment's lag is FINITE.  VaCatchUp had no
+\* fairness, which is right for the safety questions the A2 tranche asks (a
+\* hazard must be shown under ANY lag) and makes every recovery property
+\* unprovable in a lagging world: the repair reads "attached here", so a VA
+\* that never catches up after a relocation disables it forever
+\* (FlintReplicationRollLocalMobile.cfg, second run, 2026-12-12 —
+\* RaidEventuallyReassembled, the consumer on l1 and the VA still naming
+\* l2).  The attach-detach controller is a persistent reconciler.  Safety
+\* is unaffected: invariants do not read fairness.  With VaCanLag = FALSE
+\* the action is never enabled and this conjunct is inert.
+SpecRollLocal ==
+  Init /\ [][Next]_vars /\ Fairness /\ FairnessMaintDrain /\ FairnessRepair
+       /\ FairnessExpand /\ FairnessAttacher
+
+\* SpecRollLocal minus FairnessRepair and NOTHING else — the liveness
+\* mutation's world.  A separate definition rather than SpecConsumerMobile,
+\* which also lacks FairnessExpand: a mutation that moves two assumptions at
+\* once attributes its lasso to neither.
+SpecRollLocalNoRepair ==
+  Init /\ [][Next]_vars /\ Fairness /\ FairnessMaintDrain /\ FairnessExpand
+       /\ FairnessAttacher
+
 \* The pre-P4 world: nothing bounds detection.  A blackholed serving leg
 \* may sit in the raid forever, stalling every write — the 150-177s
 \* ledger stalls, unbounded.  FlintReplicationP4.cfg checks
@@ -4771,6 +4993,66 @@ Inv_MaintFenceHolds ==
 \* exemption would otherwise drop.
 Inv_PlannedRollBoundedImpact ==
   (crashes = 0 /\ ~relocating) => Cardinality(Legs \ serving) <= 1
+
+(***************************************************************************)
+(* THE ROLL-LOCAL THEOREMS (2026-12-12).  What replaces "a planned roll     *)
+(* never causes an outage" once the roller rolls a consumer node.           *)
+(*                                                                         *)
+(* The old theorem is not weakened quietly: under RollLocalArm it is FALSE, *)
+(* and the runs that carry these three do not carry it.  The composition    *)
+(* is gone from the pod delete until the repair; the consumer's kernel      *)
+(* holds I/O across that (same-node controllers: fast_io_fail off,          *)
+(* ctrl_loss_tmo 300), so what an application sees is a PAUSE.  Whether the *)
+(* pause is short enough is a drill oracle — this module has no clock.      *)
+(***************************************************************************)
+
+\* 1. THE ONLY PLANNED OUTAGE IS THAT PAUSE.  With zero failures and no
+\* relocation in flight, the volume is down only while the composition is
+\* absent on the consumer's own node, and that node is being rolled or has
+\* been.  Stated UNCONDITIONALLY on the arm's consequence, not behind
+\* `RollLocalArm =>` — the arm appears in the EXCUSE, so with the arm off the
+\* excuse is unavailable and this is the old theorem (the RollLocalUnguarded
+\* run: the post-F61 roller, arm off, must violate it).
+\* Open-ended on purpose: `rolled` is monotone, so this alone would excuse a
+\* pause that never ends.  RaidEventuallyReassembled is the other half.
+Inv_PlannedOutageOnlyLocalPause ==
+  (crashes = 0 /\ ~relocating /\ ~VolumeUp)
+    => /\ RollLocalArm
+       /\ ~RaidPresent
+       /\ stagedAt \in localLegs
+       /\ stagedAt \in (rolling \cup rolled)
+
+\* 2. THE REPAIR REBUILDS ALL OF IT.  With zero failures, a present
+\* composition always includes the consumer node's own leg once that node is
+\* not mid-roll.  No drain removes a local leg (MaintDrain excludes
+\* localLegs) and no failure exists to, so the only way to violate this is a
+\* repair that composed without it — the RollLocalEager mutation.
+\* Carried only where the consumer is immobile: a consumer that lands on a
+\* node whose leg was already drained violates it for a reason that is not
+\* the repair's.
+Inv_LocalRollRebuildsFull ==
+  (crashes = 0 /\ ~relocating /\ RaidPresent)
+    => (localLegs \ rolling) \subseteq serving
+
+\* 2b. THE PAUSE BEGINS AT FULL REDUNDANCY.  While the composition is absent
+\* for a planned roll of the consumer's node, the record reads every leg in
+\* sync: no leg was already out when the roller took the rest away.  A state
+\* invariant can say this because nothing moves a leg's state during the
+\* pause with zero failures (no composition, so no drain, no admit, no
+\* deconfigure).  The delete-time barrier is what makes it true, and it is
+\* the abandon arm that keeps the barrier from wedging: without the barrier
+\* (RollLocalNoBarrier) the roller deletes the pod of a node it had already
+\* drained and the consumer then moved onto — a pause with one copy stale.
+Inv_LocalPauseAtFullRedundancy ==
+  (crashes = 0 /\ ~relocating /\ ~RaidPresent
+     /\ stagedAt \in localLegs /\ stagedAt \in (rolling \cup rolled))
+    => \A m \in Legs : state[m] = "insync"
+
+\* 3. OUTSIDE THE PAUSE, the old bound stands: at most one leg out of
+\* service.  Inv_PlannedRollBoundedImpact with the pause carved out by
+\* VolumeUp — and (1) is what stops that carve-out from being a licence.
+Inv_PlannedRollBoundedImpactLocal ==
+  (crashes = 0 /\ ~relocating /\ VolumeUp) => Cardinality(Legs \ serving) <= 1
 
 \* THE SIZE-SAFETY THEOREM (F43 item #8's contract): once the
 \* consumer-visible device grew, no serving leg is ever shorter than it —
@@ -5149,6 +5431,17 @@ RelocationWindowCloses ==
 RaidEventuallyReassembled ==
   [](staged /\ ~RaidPresent /\ UpInSync # {} /\ writerSet \subseteq UpInSync
        => <>RaidPresent)
+
+(***************************************************************************)
+(* THE ROLL-LOCAL CAMPAIGN CONVERGES (2026-12-12).  The hands-off claim, as *)
+(* one statement: with zero failures and an immobile consumer the campaign  *)
+(* ends with EVERY node rolled — the consumer's included, nothing refused,  *)
+(* no operator step — and the volume back at full redundancy, for good.     *)
+(* RollProcessedNodeRolls cannot say this: it is satisfied by a campaign    *)
+(* that never processes the consumer node at all.                          *)
+(***************************************************************************)
+RollLocalCampaignConverges ==
+  <>[](rolled = Legs /\ VolumeUp /\ serving = Legs)
 
 (***************************************************************************)
 (* THE PARKING THEOREM (2026-07-29 audit).  A warm, responsive standby    *)

@@ -12,14 +12,17 @@ Tests ReadWriteMany (RWX) volume support with a single-replica volume using NFS.
    - Should trigger NFS server pod creation
 
 2. **Deploy 3 Writer Pods** (`01-pods.yaml`)
-   - All pods mount the same RWX PVC simultaneously
+   - All pods mount the same RWX PVC simultaneously, spread over the
+     nodes (preferred anti-affinity), so more than one NFS client writes
    - Each pod writes to:
-     - Shared file: `/data/shared.log` (concurrent writes)
+     - Shared file: `/data/shared.log`, one line a second, each append made
+       holding an exclusive lock on `/data/shared.lock` (see below)
      - Individual file: `/data/writer-N.log` (per-pod file)
-   - Tests concurrent write capability
+   - Tests concurrent writes and NFSv4 byte-range locking
 
 3. **Verify Data Integrity** (`02-verify.yaml`)
-   - Checks that `shared.log` contains writes from all 3 pods
+   - Waits until all 3 writers have logged `Completed` (at most 120 s)
+   - Checks that `shared.log` holds exactly 10 lines from each writer
    - Verifies individual logs exist and show completion
    - Confirms RWX volume is truly shared
 
@@ -44,9 +47,29 @@ Tests ReadWriteMany (RWX) volume support with a single-replica volume using NFS.
 
 ### Data Verification
 
-- `shared.log` contains interleaved messages from all 3 writers
+- `shared.log` contains interleaved messages from all 3 writers, all 30
 - Each writer's individual log shows completion
 - Verifier pod can read all files
+
+## Why the appends to `shared.log` are locked
+
+NFS has no atomic append. A client appending with `O_APPEND` writes at the
+file size it last saw, so when two clients append at nearly the same moment
+both lines land at the same offset and one is lost (open(2): "O_APPEND may
+lead to corrupted files on NFS filesystems if more than one process appends
+data to a file at once"). This test used to append without a lock and
+accept 5 of each writer's 10 lines. On 2026-12-08 it failed once on main's
+CI (the verifier's output was not captured); on a kind cluster on the build
+box, appends from two nodes lost lines in every round. The Linux kernel NFS
+server loses
+these appends the same way: in 30 rounds of rapid appends from two nodes,
+knfsd lost 119 of 900 and Flint 229 of 900.
+
+Each writer now takes an exclusive lock (`flock`, which the Linux NFS client
+sends as an NFSv4 LOCK) on `shared.lock` around every append. Holding it,
+the append's open sees every earlier line and its close flushes the new
+line before the lock is released, so no line may be lost, and the verifier
+requires all 30. A shortfall now means the lock or the server failed.
 
 ## Prerequisites
 
@@ -66,7 +89,7 @@ chainsaw test --config chainsaw-standard.yaml --test-dir tests-standard/rwx-sing
 - ✅ PVC bound successfully
 - ✅ NFS server pod created and running
 - ✅ All 3 writer pods running simultaneously  
-- ✅ Shared log contains messages from all writers
+- ✅ Shared log contains all 10 messages from each writer
 - ✅ Verifier pod succeeds
 - ✅ Cleanup completes without errors
 

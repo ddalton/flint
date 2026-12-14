@@ -8,7 +8,10 @@ set -uo pipefail
 cd "$(dirname "$0")"
 . ./lib.sh
 
-BDIR="$CHAOS_DIR/baseline"
+# BASELINE_DIR, when set, holds the snapshots: restart-gate.sh sets it to its run's output
+# directory. Without it the default is this tree's baseline/, which has tracked files: a
+# capture there leaves the tree dirty for the next commit.
+BDIR="${BASELINE_DIR:-$CHAOS_DIR/baseline}"
 
 snap_node() { # <node> <outfile>
   {

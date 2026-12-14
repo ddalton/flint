@@ -217,6 +217,49 @@ pub fn is_nfs_enabled() -> bool {
     NfsConfig::from_env().is_some()
 }
 
+/// The volume_context key that marks an SPDK volume as NFS-served.
+/// ControllerPublish routes on it (a ReadWriteMany publish carries no other
+/// sign: ROX also routes on its access mode), and the NFS server reconciler
+/// and the dashboard find NFS volumes by it in the PV's attributes.
+pub const NFS_ENABLED_KEY: &str = "nfs.chert.us/enabled";
+
+/// The PVC name the external-provisioner passes in CreateVolume's
+/// parameters (`--extra-create-metadata`), recorded for the NFS server pod.
+const PVC_NAME_KEY: &str = "csi.storage.k8s.io/pvc/name";
+
+/// Stamp the keys every NFS-served SPDK volume carries in its
+/// volume_context, whatever made it: a plain create, a restore from a
+/// snapshot or a PVC clone. `role` is the claim's
+/// ([`crate::identity::role_from_csi_capabilities`]); only an NFS-shared one
+/// (ReadWriteMany or ReadOnlyMany) is stamped. Returns whether it was.
+///
+/// Until 2026-12-11 only a plain create stamped them. A ReadWriteMany
+/// claim restored or cloned had no `nfs.chert.us/enabled`, so
+/// ControllerPublish sent it down the block path to every node that
+/// mounted it, while the node side and the background loops, which
+/// classify by the PV's access modes, took it for NFS-served.
+pub fn stamp_nfs_shared_context(
+    ctx: &mut HashMap<String, String>,
+    role: crate::identity::Role,
+    dir_mode: Option<u32>,
+    params: &HashMap<String, String>,
+) -> bool {
+    if !matches!(role, crate::identity::Role::NfsShared { .. }) {
+        return false;
+    }
+    ctx.insert(NFS_ENABLED_KEY.to_string(), "true".to_string());
+    if let Some(mode) = dir_mode {
+        ctx.insert(
+            crate::nfs_dir_mode::KEY.to_string(),
+            crate::nfs_dir_mode::context_value(mode),
+        );
+    }
+    if let Some(pvc_name) = params.get(PVC_NAME_KEY) {
+        ctx.insert(PVC_NAME_KEY.to_string(), pvc_name.clone());
+    }
+    true
+}
+
 /// Parse replica nodes from volume_context comma-separated string
 pub fn parse_replica_nodes(volume_context: &HashMap<String, String>) -> Result<Vec<String>, Status> {
     let nodes_str = volume_context
@@ -1132,7 +1175,7 @@ pub async fn nfs_reconciler_pass(kube_client: &Client, source_node: &str) -> usi
         }
         let attrs = csi.volume_attributes.as_ref();
         let nfs_enabled = attrs
-            .and_then(|a| a.get("nfs.chert.us/enabled"))
+            .and_then(|a| a.get(NFS_ENABLED_KEY))
             .map(|v| v == "true")
             .unwrap_or(false);
         if !nfs_enabled {
@@ -1370,6 +1413,80 @@ pub async fn run_nfs_server_reconciler(kube_client: Client, source_node: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn leg(node: &str, uuid: &str) -> crate::minimal_models::ReplicaInfo {
+        crate::minimal_models::ReplicaInfo {
+            node_name: node.to_string(),
+            node_uid: String::new(),
+            disk_pci_address: String::new(),
+            lvol_uuid: uuid.to_string(),
+            lvol_name: format!("vol_{uuid}"),
+            lvs_name: "lvs0".to_string(),
+            nqn: None,
+            target_ip: None,
+            target_port: None,
+            health: "online".to_string(),
+        }
+    }
+
+    fn role_of(mode: crate::csi::volume_capability::access_mode::Mode) -> crate::identity::Role {
+        crate::identity::role_from_csi_capabilities(&[crate::csi::VolumeCapability {
+            access_mode: Some(crate::csi::volume_capability::AccessMode { mode: mode as i32 }),
+            ..Default::default()
+        }])
+    }
+
+    /// A ReadWriteMany or ReadOnlyMany claim restored from a snapshot (a
+    /// replicated clone takes the same path) gets the keys a plain create
+    /// stamps: the one ControllerPublish routes an RWX publish on, the
+    /// class's dirMode and the PVC name. The restore's own context has none
+    /// of them (2026-12-11: an RWX restore was served as a block device).
+    #[test]
+    fn a_shared_restore_is_stamped_nfs_served() {
+        use crate::csi::volume_capability::access_mode::Mode;
+        let params: HashMap<String, String> =
+            [(PVC_NAME_KEY.to_string(), "claim-a".to_string())].into();
+        for mode in [Mode::MultiNodeMultiWriter, Mode::MultiNodeReaderOnly] {
+            for legs in [vec![leg("n1", "u1")], vec![leg("n1", "u1"), leg("n2", "u2")]] {
+                let mut ctx =
+                    crate::snapshot::restore::restore_volume_context("snap-1", 1 << 30, &legs, None)
+                        .unwrap();
+                assert!(!ctx.contains_key(NFS_ENABLED_KEY), "the restore context alone");
+                assert!(stamp_nfs_shared_context(&mut ctx, role_of(mode), Some(0o777), &params));
+                assert_eq!(ctx.get(NFS_ENABLED_KEY).map(String::as_str), Some("true"), "{mode:?}");
+                assert_eq!(
+                    crate::nfs_dir_mode::from_context(&ctx).unwrap(),
+                    Some(0o777),
+                    "{mode:?}"
+                );
+                assert_eq!(ctx.get(PVC_NAME_KEY).map(String::as_str), Some("claim-a"));
+                // The NFS server pod is placed by these, which the restore
+                // context already carries.
+                assert_eq!(parse_replica_nodes(&ctx).unwrap().len(), legs.len());
+            }
+        }
+    }
+
+    /// A block claim (ReadWriteOnce, ReadWriteOncePod) is left as it is,
+    /// dirMode and PVC name included: it has no export root.
+    #[test]
+    fn a_block_claim_is_not_stamped() {
+        use crate::csi::volume_capability::access_mode::Mode;
+        let params: HashMap<String, String> =
+            [(PVC_NAME_KEY.to_string(), "claim-b".to_string())].into();
+        for mode in [Mode::SingleNodeWriter, Mode::SingleNodeSingleWriter, Mode::SingleNodeMultiWriter] {
+            let mut ctx = crate::snapshot::restore::restore_volume_context(
+                "snap-1",
+                1 << 30,
+                &[leg("n1", "u1")],
+                None,
+            )
+            .unwrap();
+            let before = ctx.clone();
+            assert!(!stamp_nfs_shared_context(&mut ctx, role_of(mode), Some(0o777), &params));
+            assert_eq!(ctx, before, "{mode:?}");
+        }
+    }
 
     /// The reconciler acts on exactly one state: pvc-backed, PV alive,
     /// clients attached, server pod Absent. Everything else is a Skip —

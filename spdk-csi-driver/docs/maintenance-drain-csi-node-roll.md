@@ -1,5 +1,11 @@
 # Maintenance drain — the csi-node roll landmine fix (model-first design)
 
+> **2026-12-12: lifting the F62 refusal is MODELLED, NOT CODED.** The roller
+> rolling a consumer's node itself — last, behind the barrier, with the
+> in-place repair fired at boot — is designed and checked in
+> `docs/roll-consumer-nodes.md` (roll-local tranche, gate 303 → 313 runs).
+> Everything below describes the shipped roller, which still refuses.
+
 Status: **ORCHESTRATION HALF IMPLEMENTED + SIM-SWEPT 2026-07-28** (same
 day as the formal gate); live gate = drill 3.14, **RUN 2026-07-30 on
 runao — the three guards PASSED live, and it found F61.**

@@ -124,11 +124,58 @@ impl Verdict {
 /// restart. Everything else is transport/unknown → Defer.
 pub fn probe_error_is_missing(msg: &str) -> bool {
     msg.contains("No such device")
-        || msg.contains("Code=-19")
+        || rpc_code_is(msg, -19)
         || msg.contains("No such file or directory")
         || msg.contains("does not exist")
         || msg.contains("not found")
-        || msg.contains("Code=-2")
+        || rpc_code_is(msg, -2)
+}
+
+/// Whether an SPDK RPC error (`Code=<n> Msg=...`, spdk_native.rs) carries
+/// exactly `code`. A bare `contains("Code=-2")` also matched -22 (EINVAL)
+/// and -28 (ENOSPC), and so read them as "missing".
+fn rpc_code_is(msg: &str, code: i32) -> bool {
+    let needle = format!("Code={code}");
+    msg.match_indices(needle.as_str())
+        .any(|(i, _)| !msg[i + needle.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// SPDK methods that only read state, or only take an object down. For
+/// these, a "missing" answer is the object's absence, and every caller
+/// reads it as its own outcome: a lookup's "absent", a teardown's
+/// idempotent no-op (hot rejoin's cleanup deletes its exports on EVERY
+/// in-sync node and ignores the answer). Construction methods are not
+/// here: a missing base under bdev_raid_create is a real failure.
+const ABSENCE_ANSWERS_METHODS: &[&str] = &[
+    // lookups
+    "bdev_get_bdevs",
+    "bdev_lvol_get_lvols",
+    "bdev_lvol_get_lvstores",
+    "bdev_nvme_get_controllers",
+    "bdev_raid_get_bdevs",
+    "nvmf_get_subsystems",
+    "nvmf_subsystem_get_controllers",
+    "nvmf_subsystem_get_listeners",
+    "nvmf_subsystem_get_qpairs",
+    "ublk_get_disks",
+    // teardowns
+    "bdev_lvol_delete",
+    "bdev_nvme_detach_controller",
+    "bdev_raid_delete",
+    "bdev_raid_remove_base_bdev",
+    "nvmf_delete_subsystem",
+    "nvmf_subsystem_remove_host",
+    "nvmf_subsystem_remove_listener",
+    "nvmf_subsystem_remove_ns",
+    "ublk_stop_disk",
+];
+
+/// Whether a failed proxied RPC only found its object absent, which the
+/// node agent logs at DEBUG instead of ERROR: the caller gets the same
+/// answer either way and decides what it means. Every other failure of
+/// these methods, and every failure of any other method, stays an ERROR.
+pub fn rpc_failure_is_absence(method: &str, msg: &str) -> bool {
+    ABSENCE_ANSWERS_METHODS.contains(&method) && probe_error_is_missing(msg)
 }
 
 /// Operation-scoped object shapes exempt from the volume-class boundary
@@ -516,11 +563,15 @@ pub async fn construction_boundary_verdict_gated(
     }
     match method {
         m if m == RPC_BDEV_RAID_CREATE => {
+            // An empty name is an empty raid1 slot (series patch 0016,
+            // `raid_empty_slot`): it names no bdev, so there is nothing to
+            // probe. Asked for by name, SPDK answers "" as missing, which
+            // skipped it too, but only through that error's wording.
             let bases: Vec<String> = params
                 .get("base_bdevs")?
                 .as_array()?
                 .iter()
-                .filter_map(|b| b.as_str().map(str::to_string))
+                .filter_map(|b| b.as_str().filter(|n| !n.is_empty()).map(str::to_string))
                 .collect();
             let mut sized: Vec<(String, u64)> = Vec::new();
             for base in &bases {
@@ -955,6 +1006,53 @@ mod tests {
     const OWN: &str = "nqn.2024-11.com.flint:node:self-node";
     const OTHER: &str = "nqn.2024-11.com.flint:node:other-node";
 
+    // ---- error classing: an RPC code matches whole, absence is per method ----
+
+    #[test]
+    fn missing_matches_whole_codes_only() {
+        assert!(probe_error_is_missing("SPDK RPC error: Code=-19 Msg=No such device"));
+        assert!(probe_error_is_missing("SPDK RPC error: Code=-2 Msg=No such file or directory"));
+        assert!(probe_error_is_missing("Code=-2"));
+        // -22 and -28 start with "Code=-2": they are not "missing".
+        assert!(!probe_error_is_missing("SPDK RPC error: Code=-22 Msg=Invalid argument"));
+        assert!(!probe_error_is_missing("SPDK RPC error: Code=-28 Msg=No space left on device"));
+        assert!(!probe_error_is_missing("SPDK RPC error: Code=-190 Msg=x"));
+    }
+
+    #[test]
+    fn absence_is_quiet_only_for_lookups_and_teardowns() {
+        // Answers as the node agent logged them (gate166b, 2026-12-09).
+        let hr_delete = "SPDK RPC call 'nvmf_delete_subsystem' failed: SPDK RPC error: \
+            Code=-32602 Msg=Subsystem with NQN \
+            'nqn.2024-11.com.flint:hotrejoin:pvc-f97c56cd-b8c8-4ca8-afc3-47b48194f93f' not found";
+        let lookup = "SPDK RPC call 'nvmf_get_subsystems' failed: SPDK RPC error: \
+            Code=-32602 Msg=Subsystem with NQN \
+            'nqn.2024-11.com.flint:volume:pvc-aa87d188-15b8-4a9e-86dc-a0a7c88871f0_1' not found";
+        let enodev = "SPDK RPC call 'bdev_nvme_detach_controller' failed: SPDK RPC error: \
+            Code=-19 Msg=No such device";
+        assert!(rpc_failure_is_absence("nvmf_delete_subsystem", hr_delete));
+        assert!(rpc_failure_is_absence("nvmf_get_subsystems", lookup));
+        assert!(rpc_failure_is_absence("bdev_nvme_detach_controller", enodev));
+        assert!(rpc_failure_is_absence("bdev_get_bdevs", enodev));
+        assert!(rpc_failure_is_absence("bdev_lvol_delete", "SPDK RPC error: Code=-19 Msg=No such device"));
+        // Construction with a missing base is a real failure.
+        assert!(!rpc_failure_is_absence("bdev_raid_create", enodev));
+        assert!(!rpc_failure_is_absence("bdev_nvme_attach_controller", enodev));
+        // A teardown or lookup that failed for any other reason stays loud.
+        assert!(!rpc_failure_is_absence(
+            "nvmf_delete_subsystem",
+            "SPDK RPC error: Code=-16 Msg=Device or resource busy"
+        ));
+        assert!(!rpc_failure_is_absence(
+            "bdev_get_bdevs",
+            "SPDK RPC error: Code=-22 Msg=Invalid argument"
+        ));
+        assert!(!rpc_failure_is_absence(
+            "bdev_nvme_detach_controller",
+            "Failed to connect to SPDK socket: Connection refused"
+        ));
+    }
+
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
     }
@@ -1203,6 +1301,54 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(v, Verdict::Allow);
+    }
+
+    #[tokio::test]
+    async fn construction_probes_no_bdev_for_an_empty_raid1_slot() {
+        // Series patch 0016: "" in base_bdevs is an empty slot, not a bdev. This probe answers
+        // a lookup of "" as if it listed every bdev, the first one served by ublk disk 9: a
+        // guard that probed "" would refuse a create whose named legs are clean.
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let probe = move |req: Value| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                match method {
+                    "bdev_get_bdevs" => {
+                        let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                        seen.lock().unwrap().push(name.clone());
+                        let row = |n: &str, u: &str| {
+                            json!({ "name": n, "uuid": u, "num_blocks": 262144, "block_size": 4096 })
+                        };
+                        Ok(match name.as_str() {
+                            "lvs/leg1" => json!({ "result": [row("lvs/leg1", "uuid-leg1")] }),
+                            "" => json!({ "result": [row("lvs/other", "uuid-other"),
+                                                     row("lvs/leg1", "uuid-leg1")] }),
+                            _ => json!({ "result": [] }),
+                        })
+                    }
+                    "ublk_get_disks" => {
+                        Ok(json!({ "result": [ { "id": 9, "bdev_name": "uuid-other" } ] }))
+                    }
+                    _ => Err(format!("SPDK RPC error: Code=-32601 Msg=Method not found: {method}")
+                        .into()),
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = SpdkResult> + Send>>
+        };
+        for bases in [json!(["lvs/leg1", ""]), json!(["", "lvs/leg1", ""])] {
+            let v = construction_boundary_verdict_gated(
+                &probe,
+                RPC_BDEV_RAID_CREATE,
+                &json!({ "name": "raid_v", "base_bdevs": bases }),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(v, Verdict::Allow, "{bases}");
+        }
+        assert!(asked.lock().unwrap().iter().all(|n| n == "lvs/leg1"), "{:?}", asked.lock().unwrap());
     }
 
     #[tokio::test]

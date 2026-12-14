@@ -32,7 +32,7 @@ FlintCsiMount	360	# NOT MEASURED — never reached before the 120-min timeout; 1
 FlintDelegRecall	330	# NOT MEASURED — never reached before the 120-min timeout; 11 runs at 30s
 FlintExtents	1174	# measured 15/15 runs
 FlintExtentsProbe	47	# measured 11/11 runs
-FlintReplication	4175	# measured 2685 s for 71/71 runs; + 1490 s for the 25 runs of 2026-10-27, TLC on the box at 2 workers, NOT MEASURED on a runner
+FlintReplication	3450	# measured on a runner: 2931 s for 97/97 runs (main, run 48914181825, 2026-12); + the 10 roll-local runs of 2026-12-13, 819 s on a runner that ran the other 97 1.6x slower (PR #131: 107 runs, 5497 s, 92 min of the job's 120), so ~510 s at the first runner's speed. RollLocalMobile is 541 s of the 819 and RollLocalCrash 238 s
 FlintShareDisk	6	# measured 7/7 runs
 FlintSnapshots	4	# measured 4/4 runs
 FlintTierEpoch	159	# measured 8/8 runs

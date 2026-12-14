@@ -37,6 +37,7 @@ Flint is storage for Kubernetes, in two families:
 * **Block storage on node NVMe.** `flint-csi-driver` is a CSI driver that
   serves replicated block volumes from an SPDK target on every node, with
   snapshots, clones, online expansion, RWX over NFS and opt-in pNFS.
+  New to it? Start with the <<csi-quick-start,quick start>>.
 * **S3-backed storage.** Four front ends put an S3 bucket behind a
   workload, each in a different way: **flint-lite** (NFS),
   **flint-lean** (sync), **flint-passthrough** (FUSE) and **flint-forge**
@@ -144,7 +145,7 @@ TIP: Charts are published to `oci://registry-1.docker.io/dilipdalton/<chart>`.
 Always pass `--version`: each chart shares its Docker Hub repository with an
 image of the same name, so an unpinned `helm install` can pick up an image
 tag and fail with `manifest does not contain minimum number of descriptors`.
-The versions below are the ones released with v1.64.0. A local checkout works too: use `./<chart-dir>` instead of the OCI URL.
+The versions below are the ones released with v1.67.0. A local checkout works too: use `./<chart-dir>` instead of the OCI URL.
 
 [[flint-lite-a-shared-nfs-hub]]
 === flint-lite: a shared NFS hub
@@ -158,7 +159,7 @@ ConfigMap, an RWO PVC, a Service and a one-replica Deployment) and no CRDs.
 [source,bash]
 ----
 helm install flint-lite \
-  oci://registry-1.docker.io/dilipdalton/flint-lite --version 0.7.12 \
+  oci://registry-1.docker.io/dilipdalton/flint-lite --version 0.7.15 \
   -n flint-lite --create-namespace \
   --set tier.enabled=true --set tier.bucket=my-team-flint \
   --set tier.keyPrefix=vol1/ --set tier.credentialsSecret=flint-tier-s3
@@ -171,7 +172,7 @@ prefix: a second hub on the same prefix is fenced off rather than allowed to
 split the tree.
 
 For a fleet of hubs (for example, a bucket per tenant), the
-`flint-lite-operator` chart (`--version 0.6.12`) manages each one as a
+`flint-lite-operator` chart (`--version 0.6.15`) manages each one as a
 `FlintShare` resource, and can run `flint-hub-gateway`: one HTTP endpoint
 that resolves a project to its share, wakes it if parked, and proxies the
 file API. See link:docs/flint-lite-operator.md[docs/flint-lite-operator.md]
@@ -197,10 +198,10 @@ kubectl -n flint-system create secret generic s3 \
   --from-literal=AWS_REGION=us-west-1
 
 helm install flint-lean \
-  oci://registry-1.docker.io/dilipdalton/flint-lean --version 0.14.16 \
+  oci://registry-1.docker.io/dilipdalton/flint-lean --version 0.14.19 \
   -n flint-system --set operatorCredentialsSecret=s3
 helm install flint-s3-csi \
-  oci://registry-1.docker.io/dilipdalton/flint-s3-csi --version 0.5.14 \
+  oci://registry-1.docker.io/dilipdalton/flint-s3-csi --version 0.5.17 \
   -n flint-system --set broker.static.secretRef=s3 --set node.region=us-west-1
 ----
 
@@ -248,7 +249,7 @@ prefix that other tools already own.
 ----
 # flint-s3-csi as above, then the CRD:
 helm install flint-passthrough \
-  oci://registry-1.docker.io/dilipdalton/flint-passthrough --version 0.5.16 \
+  oci://registry-1.docker.io/dilipdalton/flint-passthrough --version 0.5.19 \
   -n flint-system
 ----
 
@@ -297,7 +298,7 @@ request.
 # a forge-only cluster renders its own door; with flint-lite present,
 # share that chart's gateway instead
 helm install flint-forge \
-  oci://registry-1.docker.io/dilipdalton/flint-forge --version 0.8.10 \
+  oci://registry-1.docker.io/dilipdalton/flint-forge --version 0.8.13 \
   -n flint-system --set door.deploy=true --set door.namespace=flint-system
 ----
 
@@ -317,6 +318,107 @@ default) or ublk. A volume with several replicas is an SPDK RAID1 that
 mirrors writes to lvols on other nodes over NVMe-oF/TCP.
 
 image::docs/images/flint-csi-architecture.svg["flint-csi-driver architecture: controller, dashboard and per-node SPDK target, with the volume data path and the three setup steps",align="center"]
+
+[[csi-quick-start]]
+=== Quick start
+
+From an empty cluster to a mounted volume in four steps. You need Helm 3,
+`kubectl` access to the cluster, and, on each node that will hold volumes,
+a spare NVMe or SSD disk that nothing else uses: step 3 erases it. The
+sections after this one explain each step and its options.
+
+. **Prepare each storage node.** As root on the node: reserve 8 GiB of
+  hugepages for `spdk-tgt`, load the NVMe-over-TCP initiator, and restart
+  kubelet so the node advertises the hugepages.
++
+[source,bash]
+----
+echo 4096 | sudo tee /proc/sys/vm/nr_hugepages           # 4096 x 2Mi = 8Gi
+echo 'vm.nr_hugepages = 4096' | sudo tee /etc/sysctl.d/90-flint-hugepages.conf
+sudo modprobe nvme_tcp nvme_fabrics
+printf 'nvme_tcp\nnvme_fabrics\n' | sudo tee /etc/modules-load.d/flint-nvme.conf
+sudo systemctl restart kubelet
+----
++
+On a managed node group, put these lines in the nodes' bootstrap script
+(user data) instead.
+
+. **Install the chart** and wait until every pod is `Running`:
++
+[source,bash]
+----
+helm install flint-csi \
+  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.67.0 \
+  --namespace flint-system --create-namespace
+kubectl -n flint-system get pods --watch
+----
+
+. **Initialize the disks.** Forward the dashboard's port, open
+  http://localhost:3000, go to **Disk Setup**, select each node's spare
+  disk and click **Initialize**. Initializing erases the disk.
++
+[source,bash]
+----
+kubectl port-forward -n flint-system svc/flint-dashboard 3000:3000
+----
+
+. **Use a volume.** The chart's `flint` StorageClass binds a claim when a
+  pod first uses it, so create both:
++
+[source,bash]
+----
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: flint-test
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: flint
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: flint-test
+spec:
+  containers:
+  - name: app
+    image: busybox
+    command: ["sh", "-c", "date > /data/hello && sleep 3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: flint-test
+EOF
+kubectl get pvc,pod flint-test         # Bound, then Running
+kubectl exec flint-test -- cat /data/hello
+----
++
+Remove the test with `kubectl delete pod/flint-test pvc/flint-test`.
+
+The `flint` class keeps one copy of each volume. For a replicated volume,
+create a class with `numReplicas: "3"`; it needs three nodes with
+initialized disks:
+
+[source,yaml]
+----
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: flint-r3
+provisioner: disk.csi.chert.us
+parameters:
+  numReplicas: "3"
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+----
 
 === Prerequisites
 
@@ -344,6 +446,79 @@ Or turn them off with `spdkTarget.hugepages.enabled: false`. Read the
 comment on that key in `values.yaml` before you do.
 
 ⚠️ **IMPORTANT**: The root filesystem disk cannot be used by SPDK. You must have at least one additional disk per node.
+
+[[volatile-write-cache]]
+==== Drives with a volatile write cache
+
+⚠️ Read this if your nodes use consumer NVMe or SATA SSDs.
+
+Many drives, most consumer SSDs among them, acknowledge a write while it
+is still in a volatile cache, and can write that cache out to flash in any
+order. Flint passes an application's flushes (`fsync`, `O_DSYNC` writes,
+file system journal commits) through to the drive, so data an application
+flushed is on the flash. But SPDK's blobstore, which keeps the map of
+every volume on a disk, assumes the disk keeps writes in the order they
+complete, and flint does not yet order them itself. On a drive with a
+volatile cache, a sudden power loss can therefore damage the volumes on
+that node's disks, not only lose their unflushed writes. When the node
+comes back:
+
+* a volume, or every volume on the disk, can fail to open;
+* two volumes can end up sharing space, so writes to one show up in the
+  other;
+* a deleted volume can come back, with its data cleared;
+* a thin-provisioned volume (the default) can show data from a volume
+  deleted earlier.
+
+Data an application flushed is on the drive, but cannot be read if its
+volume no longer opens. A power loss that takes every node holding a
+volume's replicas, such as a rack or a site outage, can damage all of
+them.
+
+Not affected:
+
+* drives that report no volatile write cache. Many datacenter SSDs with
+  power-loss protection report none, and so do AWS i4i instance storage
+  and EBS; check yours.
+* a crash or restart of `spdk-tgt`, and a clean reboot of the node: the
+  drive stays powered and writes its cache out.
+
+Check each disk you give to flint:
+
+[source,bash]
+----
+cat /sys/block/nvme1n1/queue/write_cache   # "write back": the drive has a volatile cache
+sudo nvme id-ctrl /dev/nvme1 -H | grep -i "volatile write cache"
+----
+
+If a disk reports `write back`, use drives with power-loss protection,
+put the nodes on a UPS that shuts them down cleanly, or turn the drive's
+cache off:
+
+[source,bash]
+----
+sudo nvme set-feature /dev/nvme1 --feature-id=6 --value=0
+sudo nvme get-feature /dev/nvme1 --feature-id=6 -H   # Volatile Write Cache Enable (WCE): Disabled
+----
+
+Spell out `--value`: in nvme-cli 2.x, `-v` means `--verbose`. For a SATA
+drive, `sudo hdparm -W 0 /dev/sdX` turns its cache off.
+
+With the cache off, a write is on the flash when it completes, so the
+blobstore's order holds. It costs write speed, and on a consumer drive it
+can cost almost all of it. On a Crucial P310, sequential 128 KiB writes
+into a new thin volume dropped from 2,557 to 146 MiB/s, and random 4 KiB
+writes to a thick volume from 516,000 to 22,500 IOPS. A drive may turn
+its cache back on at power-up, and may refuse to save the setting (the
+P310 refuses `--save` for it), so run the command at every boot before
+kubelet starts, for example from a systemd unit ordered
+`Before=kubelet.service`.
+`/sys/block/.../queue/write_cache` still says `write back` afterwards:
+check with `nvme get-feature`.
+
+Do not write `write through` into `/sys/block/.../queue/write_cache`. That
+only stops the kernel from sending flushes. The drive keeps its cache on,
+and flushed data is no longer safe either.
 
 ==== Software Requirements
 
@@ -454,7 +629,7 @@ helm install flint-csi ./flint-csi-driver-chart \
 
 # or, without a checkout, the released chart:
 helm install flint-csi \
-  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.64.0 \
+  oci://registry-1.docker.io/dilipdalton/flint-csi-driver-chart --version 1.67.0 \
   --namespace flint-system --create-namespace
 ----
 

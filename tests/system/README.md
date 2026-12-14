@@ -38,8 +38,9 @@ tests/system/
 │   │   ├── chainsaw-test.yaml      # the steps, in order
 │   │   ├── 01-pvc.yaml  01-assert.yaml  02-writer-pod.yaml  02-assert.yaml
 │   │   └── 04-reader-pod.yaml  04-assert.yaml
-│   ├── ephemeral-inline/  multi-replica/  pvc-clone/  rox-multi-pod/
-│   └── rwx-single-replica/  snapshot-restore/  volume-expansion/
+│   ├── ephemeral-inline/  multi-replica/  pvc-clone/  pvc-clone-replicated/
+│   ├── rox-cross-node-reader/  rox-multi-pod/  rwx-replicated/  rwx-restore-clone/
+│   └── rwx-single-replica/  snapshot-restore/  snapshot-restore-retry/  volume-expansion/
 ├── tests-nfs-only/                 # no-SPDK suite (StorageClass `flint-nfs`)
 │   └── ephemeral-inline/  rwo-pvc-migration/  rwx-single-replica/  volume-expansion/
 ├── tests-nfs-krb5/rwx-krb5/        # Kerberos RWX (KRB5=1)
@@ -99,11 +100,13 @@ loads `nfs_layout_nfsv41_files`. With `KRB5=1` it sets
 `pnfs.kerberos.enabled` and leaves `nfs.kerberos.enabled` off, so the
 node keys come from the pNFS side of the chart.
 
-The replica-rebuild test kills a replica leg's spdk-tgt under active writes
+The replica-rebuild suite runs two tests under active writes, each with
+zero acked-write loss. `replica-rebuild` freezes a replica leg's spdk_tgt
 and asserts the incremental heal pipeline (stale → catch-up → hot rejoin →
-in_sync) with zero acked-write loss — see
-`tests-replica-rebuild/replica-rebuild/README.md` for requirements and
-isolation rules.
+in_sync). `replica-restart` restarts it and asserts the opposite: the leg
+stays in the raid and the replica in_sync. See each test's README
+(`tests-replica-rebuild/<test>/README.md`) for requirements and isolation
+rules.
 
 ### SPDK on kind (`kind-spdk.sh`), and its single-host limits
 
@@ -143,6 +146,18 @@ held (`agentrestart`), a pod deleted while writeback is held (`unstage`),
 and an online resize (`resize`). `CONTROL=1` with the barrier disabled is
 the control, as on kind. Its header lists what it needs and how it reaches
 a node.
+
+`SUITES=replica-drop` runs `kind-replica-drop-drill.sh`: one leg of a
+three-replica block volume drops out under a one-at-a-time writer (its
+NVMe-oF port cut for 8 s, cut for 90 s, or its spdk_tgt killed) and comes
+back through catch-up and hot rejoin. Each leg is then read ON ITS OWN: a
+snapshot of its lvol, exported over NVMe-oF and read from the host. A read
+through the volume can be served by any in-sync leg, so it cannot show that
+one leg lacks a write. The dropped leg must hold a gap-free prefix at the
+drop, and every leg must hold every acknowledged write once it is back. The
+90 s cut is its own control: it must drop the leg, and the leg must then lack
+acknowledged writes. It needs nvme-cli on the host and the host's
+`nvme_core` `io_timeout` at 300 s or more (tests/nightly raises it to 600).
 
 ### Pre-requisites
 

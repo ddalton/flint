@@ -24,8 +24,17 @@
 # (`losetup -f --show <file>`); CONFIRM_WIPE is then the backing file's
 # path, and the loop device is the caller's to detach. On a host shared
 # with other work, NODE_MEMORY caps each kind node's container and
-# NODE_CPU_SHARES weights its CPU (`docker update`). Not a cpuset: spdk_tgt
-# takes SPDK's default reactor mask, CPU 0, and fails outside it.
+# NODE_CPU_SHARES weights its CPU (`docker update`). Not a cpuset: each
+# node's spdk_tgt is pinned to a core of its own (below), and fails
+# outside it.
+#
+# One core per SPDK target (SPDK_CORES=own, the default): node i's reactor
+# polls core i+1 (wrapping over the host's cores, never core 0). With
+# SPDK's default mask every node's target busy-polled core 0 and the three
+# time-shared it, so a remote replica leg waited on two of them in turn:
+# 2026-12-11 on the box, a 2-replica volume's fsync took 66-69 ms (RWO)
+# and 210 ms (RWX), 3.1 and 8.8 ms with a core each. SPDK_CORES=shared
+# keeps the default mask.
 #
 # Env: DISK (required, e.g. /dev/nvme1n1)  CONFIRM_WIPE (required: the
 #      disk's serial, from `lsblk -dno SERIAL $DISK`; a loop device's
@@ -33,10 +42,13 @@
 #      CLUSTER (flint-chainsaw-spdk)  REG_PORT (5002)  TAG (git short sha)
 #      BUILD (1; 0 = both images already exist locally)  KEEP (0)
 #      SUITES ("standard clean-shutdown replica-rebuild"; "barrier" runs
-#      kind-barrier-drill.sh, which needs SPDK_BASE built with series 0014)
+#      kind-barrier-drill.sh, which needs SPDK_BASE built with series 0014;
+#      "replica-drop" runs kind-replica-drop-drill.sh, which needs nvme-cli)
 #      SPDK_BASE (dilipdalton/spdk-tgt:<the chart's pinned tag>)
 #      KIND_NODE_IMAGE (kindest/node:v1.34.0)  REPORT_DIR (unset)
 #      NODE_MEMORY (unset, e.g. 8g)  NODE_CPU_SHARES (unset, e.g. 205)
+#      SYS_RW (0; 1 = each node's /sys read-write, see the node loop)
+#      SPDK_CORES (own; shared = every target on SPDK's default core 0)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -59,9 +71,10 @@ export KUBECONFIG="${KUBECONFIG_PRIVATE:-$(mktemp -d)/kubeconfig}"
 step() { printf '\n▶ %s\n' "$*" >&2; }
 fail() { printf '\n✗ %s\n' "$*" >&2; exit 1; }
 
-chainsaw_suite=$(printf '%s\n' $SUITES | grep -vx barrier || true)
+chainsaw_suite=$(printf '%s\n' $SUITES | grep -vx -e barrier -e replica-drop || true)
 for t in docker kind kubectl helm wipefs $( [ -n "$chainsaw_suite" ] && echo chainsaw ) \
-    $( [ "$BUILD" = 1 ] && echo cargo-zigbuild ); do
+    $( [ "$BUILD" = 1 ] && echo cargo-zigbuild ) \
+    $( printf '%s\n' $SUITES | grep -qx replica-drop && echo nvme jq ); do
   command -v "$t" >/dev/null || fail "$t not found in PATH"
 done
 
@@ -194,13 +207,33 @@ for n in $(kind get nodes --name "$CLUSTER"); do
     docker update ${NODE_MEMORY:+--memory "$NODE_MEMORY" --memory-swap "$NODE_MEMORY"} \
       ${NODE_CPU_SHARES:+--cpu-shares "$NODE_CPU_SHARES"} "$n" >/dev/null
   fi
+  # SYS_RW=1: /sys read-write in the node, as a real node's privileged pod
+  # has it, so an unstage's `nvme disconnect` removes its kernel controller
+  # (tests/sanity/kind-sanity.sh does the same). Read-only, the disconnect
+  # fails silently and the controller retries until ctrl_loss_tmo; the next
+  # stage of that volume from another node is then refused, which fails the
+  # second pod of snapshot-restore, pvc-clone and volume-expansion and the
+  # clean-shutdown remount. Off by default: the barrier drill was checked
+  # with /sys read-only.
+  if [ "${SYS_RW:-0}" = 1 ]; then docker exec "$n" mount -o remount,rw /sys; fi
   docker exec "$n" mkdir -p "/etc/containerd/certs.d/localhost:${REG_PORT}"
   printf '[host."http://%s:5000"]\n' "$REG_NAME" |
     docker exec -i "$n" cp /dev/stdin "/etc/containerd/certs.d/localhost:${REG_PORT}/hosts.toml"
   docker exec "$n" test -b "/dev/$VG/$n" || fail "$n does not see /dev/$VG/$n"
 done
 
-step "helm install flint-csi (SPDK kindMode on /dev/$VG/<node>, image tag $TAG)"
+# node:core for each node's SPDK reactor; cores 1..(nproc-1), wrapping.
+CORE_MAP=""
+if [ "${SPDK_CORES:-own}" = own ]; then
+  NCPU=$(nproc)
+  [ "$NCPU" -ge 2 ] || fail "SPDK_CORES=own needs at least 2 CPUs (have $NCPU); set SPDK_CORES=shared"
+  i=0
+  for n in $NODE_NAMES; do
+    CORE_MAP="${CORE_MAP:+$CORE_MAP;}$n:$((1 + i % (NCPU - 1)))"
+    i=$((i + 1))
+  done
+fi
+step "helm install flint-csi (SPDK kindMode on /dev/$VG/<node>, image tag $TAG, reactor cores: ${CORE_MAP:-shared, default core 0})"
 helm upgrade --install flint-csi "$ROOT/flint-csi-driver-chart" \
   --namespace flint-system --create-namespace \
   --set images.registry="localhost:${REG_PORT}" \
@@ -209,6 +242,7 @@ helm upgrade --install flint-csi "$ROOT/flint-csi-driver-chart" \
   --set spdkTarget.kindMode.image.tag="$TAG" \
   --set spdkTarget.kindMode.virtualDisk.device="/dev/$VG/%NODE%" \
   --set spdkTarget.kindMode.interruptMode=false \
+  --set-string "spdkTarget.kindMode.coreByNode=$CORE_MAP" \
   --set spdkTarget.hugepages.enabled=false \
   --set dashboard.enabled=false \
   --set storageClass.parameters.nfsEmptyDir=false \
@@ -217,10 +251,16 @@ helm upgrade --install flint-csi "$ROOT/flint-csi-driver-chart" \
 kubectl -n flint-system wait --for=condition=Ready pod -l app=flint-csi-node --timeout=300s
 kubectl -n flint-system wait --for=condition=Ready pod -l app=flint-csi-controller --timeout=180s
 
-step "every SPDK target opened its volume"
+step "every SPDK target opened its volume${CORE_MAP:+ and polls its own core}"
 for p in $(kubectl -n flint-system get pods -l app=flint-csi-node -o name); do
   kubectl -n flint-system logs "$p" -c spdk-tgt | grep -E "Disk ready: .*device-backed" ||
     fail "$p: no device-backed disk in its spdk-tgt log"
+  if [ -n "$CORE_MAP" ]; then
+    node=$(kubectl -n flint-system get "$p" -o jsonpath='{.spec.nodeName}')
+    want=$(echo "$CORE_MAP" | tr ';' '\n' | awk -F: -v n="$node" '$1 == n {print $2}')
+    kubectl -n flint-system logs "$p" -c spdk-tgt | grep -E "Reactor started on core $want\b" ||
+      fail "$p ($node): its reactor is not on core $want"
+  fi
 done
 
 step "pods run the images under test"
@@ -234,6 +274,11 @@ for s in $SUITES; do
   if [ "$s" = barrier ]; then
     step "barrier drill (kind-barrier-drill.sh)"
     CLUSTER="$CLUSTER" "$HERE/kind-barrier-drill.sh" || rc=1
+    continue
+  fi
+  if [ "$s" = replica-drop ]; then
+    step "replica drop drill (kind-replica-drop-drill.sh)"
+    CLUSTER="$CLUSTER" "$HERE/kind-replica-drop-drill.sh" || rc=1
     continue
   fi
   case "$s" in

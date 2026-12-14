@@ -1,0 +1,951 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dilip Dalton <ddalton@cloudera.com>
+Date: Tue, 8 Dec 2026 21:58:01 +0000
+Subject: [PATCH] bdev/uring, blob, nvmf: a FLUSH or a FUA write reaches the
+ drive
+
+Nothing below an lvol flushed the drive. The uring bdev did not take FLUSH,
+and the blobstore never called its device's flush: struct spdk_bs_dev has
+the op, but blob_bdev did not set it and nothing called it. An initiator's
+FLUSH (an application's fsync) reached the lvol, whose FLUSH syncs the
+blob's metadata (0002), and completed with the data and that metadata
+possibly still in the drive's volatile write cache. A power loss could take
+writes the application had been told were durable.
+
+The target also dropped the FUA bit. A host that sees a volatile write
+cache writes a journal commit or an O_DSYNC write with FUA and sends no
+FLUSH after it (Linux sets BLK_FEAT_FUA with the write cache; NVMe has no
+way to say FUA is unsupported). The bdev layer has no FUA, so such a write
+completed with its data possibly in a volatile cache, even with the FLUSH
+path above.
+
+- bdev/uring: FLUSH is IORING_OP_FSYNC with IORING_FSYNC_DATASYNC, run in a
+  kernel worker. On a block device that is blkdev_issue_flush(): the drive's
+  FLUSH when the queue's write cache is "write back", an immediate
+  completion when it is write-through. The bdev reports write_cache from the
+  queue and logs it at create.
+- blob: the bdev wrapper implements the flush op (a base bdev without FLUSH
+  completes at once), and spdk_bs_io_flush() flushes the blobstore's device
+  on a channel (bs_sequence_flush_dev; a device without the op completes at
+  once).
+- bdev/lvol: FLUSH syncs the blob's metadata, then flushes the device from
+  the submitting thread. A failed sync skips the flush; -ENOMEM completes
+  NOMEM, so the bdev layer resubmits.
+- nvmf: a Write or Write Zeroes with FUA, to a namespace bdev that reports a
+  write cache and takes FLUSH, completes only after a FLUSH of the bdev that
+  follows it: the Linux block layer's emulation of FUA for a device without
+  it, and what QEMU's block layer does. A write that fails completes with
+  its own status and no flush; a flush that cannot be submitted fails the
+  command; -ENOMEM waits for a bdev_io and retries the flush. A bdev without
+  a write cache completes FUA writes as before.
+
+Unit tests: blob_ut blob_bs_io_flush (the device's flush is called, and a
+device without one completes at once); blob_bdev_ut bs_dev_flush (the whole
+base bdev is flushed, a base without FLUSH completes at once, a submit
+error completes with it); vbdev_lvol_ut ut_lvol_flush (sync
+before flush, the error paths, a read-only lvol); ctrlr_bdev_ut
+test_nvmf_bdev_ctrlr_fua (which writes take the flush, completion waits for
+it, the ENOMEM and error paths).
+
+Flint-only for now; an upstream candidate.
+---
+ include/spdk/blob.h                           | 12 +++
+ lib/blob/blobstore.c                          | 29 ++++++
+ lib/blob/request.c                            | 19 ++++
+ lib/blob/request.h                            |  3 +
+ lib/blob/spdk_blob.map                        |  1 +
+ lib/nvmf/ctrlr_bdev.c                         | 66 ++++++++++++-
+ module/bdev/lvol/vbdev_lvol.c                 | 58 +++++++++---
+ module/bdev/uring/bdev_uring.c                | 71 +++++++++++++-
+ module/blob/bdev/blob_bdev.c                  | 28 ++++++
+ .../lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c     | 84 ++++++++++++++++-
+ test/unit/lib/blob/blob.c/blob_ut.c           | 36 +++++++
+ test/unit/lib/blob/blob_bdev.c/blob_bdev_ut.c | 77 +++++++++++++++
+ test/unit/lib/blob/bs_dev_common.c            |  3 +
+ .../lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c     | 93 +++++++++++++++++++
+ 14 files changed, 562 insertions(+), 18 deletions(-)
+
+diff --git a/include/spdk/blob.h b/include/spdk/blob.h
+index fe982157b..6bc415163 100644
+--- a/include/spdk/blob.h
++++ b/include/spdk/blob.h
+@@ -1078,6 +1078,18 @@ void spdk_blob_io_readv_ext(struct spdk_blob *blob, struct spdk_io_channel *chan
+ 			    spdk_blob_op_complete cb_fn, void *cb_arg,
+ 			    struct spdk_blob_ext_io_opts *io_opts);
+ 
++/**
++ * Flush the blobstore's device: make every write to it that has completed,
++ * data and metadata alike, durable. On a device with a volatile write cache
++ * this is the device's FLUSH; a device without the flush op completes at
++ * once.
++ *
++ * \param channel Blobstore I/O channel (spdk_bs_alloc_io_channel) to submit on.
++ * \param cb_fn Called when the flush is complete.
++ * \param cb_arg Argument passed to function cb_fn.
++ */
++void spdk_bs_io_flush(struct spdk_io_channel *channel, spdk_blob_op_complete cb_fn, void *cb_arg);
++
+ /**
+  * Unmap 'length' io_units beginning at 'offset' io_units on the blob as unused. Unmapped
+  * io_units may allow the underlying storage media to behave more efficiently.
+diff --git a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+index 18742eaa2..566a3fb5f 100644
+--- a/lib/blob/blobstore.c
++++ b/lib/blob/blobstore.c
+@@ -10049,6 +10049,35 @@ spdk_bs_free_io_channel(struct spdk_io_channel *channel)
+ 	spdk_put_io_channel(channel);
+ }
+ 
++static void
++bs_io_flush_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	bs_sequence_finish(seq, bserrno);
++}
++
++/* Flint 2026-12-08: the blobstore never called its device's flush, so nothing
++ * below an lvol made a completed write durable on a drive with a volatile
++ * write cache. vbdev_lvol's FLUSH calls this after it syncs the blob's
++ * metadata. */
++void
++spdk_bs_io_flush(struct spdk_io_channel *channel, spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	struct spdk_bs_cpl	cpl;
++	spdk_bs_sequence_t	*seq;
++
++	cpl.type = SPDK_BS_CPL_TYPE_BLOB_BASIC;
++	cpl.u.blob_basic.cb_fn = cb_fn;
++	cpl.u.blob_basic.cb_arg = cb_arg;
++
++	seq = bs_sequence_start_bs(channel, &cpl);
++	if (!seq) {
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
++
++	bs_sequence_flush_dev(seq, bs_io_flush_cpl, NULL);
++}
++
+ void
+ spdk_blob_io_unmap(struct spdk_blob *blob, struct spdk_io_channel *channel,
+ 		   uint64_t offset, uint64_t length, spdk_blob_op_complete cb_fn, void *cb_arg)
+diff --git a/lib/blob/request.c b/lib/blob/request.c
+index 07774c475..ff09c6b32 100644
+--- a/lib/blob/request.c
++++ b/lib/blob/request.c
+@@ -278,6 +278,25 @@ bs_sequence_write_zeroes_dev(spdk_bs_sequence_t *seq,
+ 				   &set->cb_args);
+ }
+ 
++void
++bs_sequence_flush_dev(spdk_bs_sequence_t *seq, spdk_bs_sequence_cpl cb_fn, void *cb_arg)
++{
++	struct spdk_bs_request_set *set = (struct spdk_bs_request_set *)seq;
++	struct spdk_bs_channel     *channel = set->channel;
++
++	SPDK_DEBUGLOG(blob_rw, "Flushing the device\n");
++
++	set->u.sequence.cb_fn = cb_fn;
++	set->u.sequence.cb_arg = cb_arg;
++
++	if (channel->dev->flush == NULL) {
++		/* a device without the op has nothing volatile to flush */
++		set->cb_args.cb_fn(set->cb_args.channel, set->cb_args.cb_arg, 0);
++		return;
++	}
++	channel->dev->flush(channel->dev, channel->dev_channel, &set->cb_args);
++}
++
+ void
+ bs_sequence_copy_dev(spdk_bs_sequence_t *seq, uint64_t dst_lba, uint64_t src_lba,
+ 		     uint64_t lba_count, spdk_bs_sequence_cpl cb_fn, void *cb_arg)
+diff --git a/lib/blob/request.h b/lib/blob/request.h
+index c1204fd88..2f976c457 100644
+--- a/lib/blob/request.h
++++ b/lib/blob/request.h
+@@ -166,6 +166,9 @@ void bs_sequence_write_zeroes_dev(spdk_bs_sequence_t *seq,
+ 				  uint64_t lba, uint64_t lba_count,
+ 				  spdk_bs_sequence_cpl cb_fn, void *cb_arg);
+ 
++void bs_sequence_flush_dev(spdk_bs_sequence_t *seq,
++			   spdk_bs_sequence_cpl cb_fn, void *cb_arg);
++
+ void bs_sequence_copy_dev(spdk_bs_sequence_t *seq,
+ 			  uint64_t dst_lba, uint64_t src_lba, uint64_t lba_count,
+ 			  spdk_bs_sequence_cpl cb_fn, void *cb_arg);
+diff --git a/lib/blob/spdk_blob.map b/lib/blob/spdk_blob.map
+index d4d85c2b6..f98ace5f3 100644
+--- a/lib/blob/spdk_blob.map
++++ b/lib/blob/spdk_blob.map
+@@ -60,6 +60,7 @@
+ 	spdk_blob_io_writev_ext;
+ 	spdk_blob_io_unmap;
+ 	spdk_blob_io_write_zeroes;
++	spdk_bs_io_flush;
+ 	spdk_bs_iter_first;
+ 	spdk_bs_iter_next;
+ 	spdk_blob_set_xattr;
+diff --git a/lib/nvmf/ctrlr_bdev.c b/lib/nvmf/ctrlr_bdev.c
+index 3a14536d0..dac4d4bc2 100644
+--- a/lib/nvmf/ctrlr_bdev.c
++++ b/lib/nvmf/ctrlr_bdev.c
+@@ -478,6 +478,68 @@ nvmf_bdev_ctrlr_read_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	return SPDK_NVMF_REQUEST_EXEC_STATUS_ASYNCHRONOUS;
+ }
+ 
++/* FUA (Flint 2026-12-08). A host that sees a volatile write cache uses FUA
++ * writes: Linux sets BLK_FEAT_FUA along with the write cache, and a journal
++ * commit or an O_DSYNC write is then durable when it completes, with no FLUSH
++ * after it. The bdev layer has no FUA, so the target dropped the bit and
++ * acknowledged the write with its data possibly still in a volatile cache. On
++ * a namespace bdev that reports a write cache, a FUA write now completes only
++ * after a FLUSH of the bdev that follows it: the Linux block layer's emulation
++ * for a device without native FUA. A bdev without a write cache has nothing
++ * to flush, and its writes complete as before. */
++static void nvmf_bdev_ctrlr_fua_flush(void *arg);
++
++static void
++nvmf_bdev_ctrlr_fua_write_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
++{
++	struct spdk_nvmf_request *req = cb_arg;
++
++	if (spdk_unlikely(!success || req->first_fused)) {
++		/* a failed write completes with its own status; no flush follows it */
++		nvmf_bdev_ctrlr_complete_cmd(bdev_io, success, cb_arg);
++		return;
++	}
++	spdk_bdev_free_io(bdev_io);
++	nvmf_bdev_ctrlr_fua_flush(req);
++}
++
++static void
++nvmf_bdev_ctrlr_fua_flush(void *arg)
++{
++	struct spdk_nvmf_request *req = arg;
++	struct spdk_nvme_cpl *rsp = &req->rsp->nvme_cpl;
++	struct spdk_bdev *bdev;
++	struct spdk_bdev_desc *desc;
++	struct spdk_io_channel *ch;
++	int rc;
++
++	rc = spdk_nvmf_request_get_bdev(req->cmd->nvme_cmd.nsid, req, &bdev, &desc, &ch);
++	if (spdk_likely(rc == 0)) {
++		rc = spdk_bdev_flush_blocks(desc, ch, 0, spdk_bdev_get_num_blocks(bdev),
++					    nvmf_bdev_ctrlr_complete_cmd, req);
++		if (rc == -ENOMEM) {
++			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_bdev_ctrlr_fua_flush, req);
++			return;
++		}
++	}
++	if (spdk_unlikely(rc != 0)) {
++		rsp->status.sct = SPDK_NVME_SCT_GENERIC;
++		rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
++		spdk_nvmf_request_complete(req);
++	}
++}
++
++static spdk_bdev_io_completion_cb
++nvmf_bdev_ctrlr_write_cpl(struct spdk_bdev *bdev, const struct spdk_nvme_cmd *cmd)
++{
++	if ((cmd->cdw12 & SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS) &&
++	    spdk_bdev_has_write_cache(bdev) &&
++	    spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_FLUSH)) {
++		return nvmf_bdev_ctrlr_fua_write_done;
++	}
++	return nvmf_bdev_ctrlr_complete_cmd;
++}
++
+ int
+ nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 			  struct spdk_io_channel *ch, struct spdk_nvmf_request *req)
+@@ -518,7 +580,7 @@ nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
+ 	assert(!spdk_nvmf_request_using_zcopy(req));
+ 
+ 	rc = spdk_bdev_writev_blocks_ext(desc, ch, req->iov, req->iovcnt, start_lba, num_blocks,
+-					 nvmf_bdev_ctrlr_complete_cmd, req, &opts);
++					 nvmf_bdev_ctrlr_write_cpl(bdev, cmd), req, &opts);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+@@ -681,7 +743,7 @@ nvmf_bdev_ctrlr_write_zeroes_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *
+ 	}
+ 
+ 	rc = spdk_bdev_write_zeroes_blocks(desc, ch, start_lba, num_blocks,
+-					   nvmf_bdev_ctrlr_complete_cmd, req);
++					   nvmf_bdev_ctrlr_write_cpl(bdev, cmd), req);
+ 	if (spdk_unlikely(rc)) {
+ 		if (rc == -ENOMEM) {
+ 			nvmf_bdev_ctrl_queue_io(req, bdev, ch, nvmf_ctrlr_process_io_cmd_resubmit, req);
+diff --git a/module/bdev/lvol/vbdev_lvol.c b/module/bdev/lvol/vbdev_lvol.c
+index 4cd6b1833..e635b1642 100644
+--- a/module/bdev/lvol/vbdev_lvol.c
++++ b/module/bdev/lvol/vbdev_lvol.c
+@@ -907,17 +907,24 @@ lvol_seek_hole(struct spdk_lvol *lvol, struct spdk_bdev_io *bdev_io)
+ 	spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+ }
+ 
+-/* FLUSH: persist any unsynced blob metadata (thin-provision cluster
+- * allocations, size changes).  Data writes complete against the base bdev
+- * before the initiator issues FLUSH; what a target-process crash would lose
+- * is the blob metadata that maps them.  spdk_blob_sync_md() completes
+- * immediately when the blob is already clean, so steady-state flushes are
+- * cheap.  It must run on the lvolstore's md thread; the bdev completion must
+- * happen back on the submitting thread.
++/* FLUSH: make what the initiator has written durable.
++ *
++ * 1. Persist any unsynced blob metadata (thin-provision cluster allocations,
++ *    size changes) with spdk_blob_sync_md() on the lvolstore's md thread: a
++ *    hard spdk-tgt death otherwise lost it (Flint F5). It completes at once
++ *    when the blob is already clean.
++ * 2. Back on the submitting thread, flush the lvolstore's device
++ *    (spdk_bs_io_flush). The data writes the initiator saw complete before it
++ *    sent FLUSH, and the metadata step 1 wrote, can still be in the drive's
++ *    volatile write cache, where a power loss takes them (Flint 2026-12-08:
++ *    until then nothing below an lvol flushed the drive).
++ *
++ * The bdev completion happens on the submitting thread.
+  */
+ struct vbdev_lvol_flush_ctx {
+ 	struct spdk_lvol	*lvol;
+ 	struct spdk_bdev_io	*bdev_io;
++	struct spdk_io_channel	*ch;
+ 	struct spdk_thread	*orig_thread;
+ 	int			rc;
+ };
+@@ -926,19 +933,45 @@ static void
+ lvol_flush_io_complete(void *arg)
+ {
+ 	struct vbdev_lvol_flush_ctx *fctx = arg;
++	enum spdk_bdev_io_status status = SPDK_BDEV_IO_STATUS_SUCCESS;
+ 
+-	spdk_bdev_io_complete(fctx->bdev_io,
+-			      fctx->rc == 0 ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
++	if (fctx->rc == -ENOMEM) {
++		status = SPDK_BDEV_IO_STATUS_NOMEM;
++	} else if (fctx->rc != 0) {
++		status = SPDK_BDEV_IO_STATUS_FAILED;
++	}
++	spdk_bdev_io_complete(fctx->bdev_io, status);
+ 	free(fctx);
+ }
+ 
++static void
++lvol_flush_dev_cb(void *cb_arg, int bserrno)
++{
++	struct vbdev_lvol_flush_ctx *fctx = cb_arg;
++
++	fctx->rc = bserrno;
++	lvol_flush_io_complete(fctx);
++}
++
++static void
++lvol_flush_dev(void *arg)
++{
++	struct vbdev_lvol_flush_ctx *fctx = arg;
++
++	if (fctx->rc != 0) {
++		lvol_flush_io_complete(fctx);
++		return;
++	}
++	spdk_bs_io_flush(fctx->ch, lvol_flush_dev_cb, fctx);
++}
++
+ static void
+ lvol_flush_sync_md_cb(void *cb_arg, int lvolerrno)
+ {
+ 	struct vbdev_lvol_flush_ctx *fctx = cb_arg;
+ 
+ 	fctx->rc = lvolerrno;
+-	spdk_thread_send_msg(fctx->orig_thread, lvol_flush_io_complete, fctx);
++	spdk_thread_send_msg(fctx->orig_thread, lvol_flush_dev, fctx);
+ }
+ 
+ static void
+@@ -955,7 +988,7 @@ lvol_flush_on_md_thread(void *arg)
+ }
+ 
+ static void
+-lvol_flush(struct spdk_lvol *lvol, struct spdk_bdev_io *bdev_io)
++lvol_flush(struct spdk_lvol *lvol, struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
+ {
+ 	struct vbdev_lvol_flush_ctx *fctx;
+ 
+@@ -966,6 +999,7 @@ lvol_flush(struct spdk_lvol *lvol, struct spdk_bdev_io *bdev_io)
+ 	}
+ 	fctx->lvol = lvol;
+ 	fctx->bdev_io = bdev_io;
++	fctx->ch = ch;
+ 	fctx->orig_thread = spdk_get_thread();
+ 
+ 	if (fctx->orig_thread == lvol->lvol_store->thread) {
+@@ -1072,7 +1106,7 @@ vbdev_lvol_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_
+ 		lvol_seek_hole(lvol, bdev_io);
+ 		break;
+ 	case SPDK_BDEV_IO_TYPE_FLUSH:
+-		lvol_flush(lvol, bdev_io);
++		lvol_flush(lvol, ch, bdev_io);
+ 		break;
+ 	default:
+ 		SPDK_INFOLOG(vbdev_lvol, "lvol: unsupported I/O type %d\n", bdev_io->type);
+diff --git a/module/bdev/uring/bdev_uring.c b/module/bdev/uring/bdev_uring.c
+index 4d419bb66..ee4248317 100644
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -327,6 +327,65 @@ bdev_uring_detect_write_zeroes(struct bdev_uring *uring)
+ 	return max_bytes > 0;
+ }
+ 
++/* FLUSH (2026-12-08). Nothing below an lvol flushed the drive: the blobstore
++ * never called its device's flush and this bdev did not take FLUSH, so a FLUSH
++ * an initiator sent (an application's fsync) completed while the data could
++ * still be in the drive's volatile write cache, where a power loss takes it.
++ * fdatasync() on a block device is blkdev_issue_flush(): the drive's FLUSH
++ * command when the queue has a volatile write cache ("write back"), and an
++ * immediate completion when it is write-through. io_uring runs it in a kernel
++ * worker, so the reactor never waits on it. */
++static bool
++bdev_uring_detect_write_cache(struct bdev_uring *uring)
++{
++	char *val = NULL;
++	struct stat st;
++	bool write_back = false;
++	int rc;
++
++	if (fstat(uring->fd, &st) != 0 || !S_ISBLK(st.st_mode)) {
++		return false;
++	}
++	rc = spdk_read_sysfs_attribute(&val, "/sys/dev/block/%u:%u/queue/write_cache",
++				       major(st.st_rdev), minor(st.st_rdev));
++	if (rc != 0) {
++		/* a partition: the queue is its disk's */
++		rc = spdk_read_sysfs_attribute(&val, "/sys/dev/block/%u:%u/../queue/write_cache",
++					       major(st.st_rdev), minor(st.st_rdev));
++	}
++	if (rc == 0) {
++		write_back = strncmp(val, "write back", strlen("write back")) == 0;
++	}
++	free(val);
++	return write_back;
++}
++
++static int64_t
++bdev_uring_flush(struct bdev_uring *uring, struct spdk_io_channel *ch,
++		 struct bdev_uring_task *uring_task)
++{
++	struct bdev_uring_io_channel *uring_ch = spdk_io_channel_get_ctx(ch);
++	struct bdev_uring_group_channel *group_ch = uring_ch->group_ch;
++	struct io_uring_sqe *sqe;
++
++	sqe = io_uring_get_sqe(&group_ch->uring);
++	if (!sqe) {
++		URING_DEBUGLOG(uring, "get sqe failed as out of resource\n");
++		return -ENOMEM;
++	}
++
++	io_uring_prep_fsync(sqe, uring->fd, IORING_FSYNC_DATASYNC);
++	io_uring_sqe_set_data(sqe, uring_task);
++	/* fsync completes with 0, not a byte count (bdev_uring_reap) */
++	uring_task->len = 0;
++	uring_task->ch = uring_ch;
++
++	URING_DEBUGLOG(uring, "flush\n");
++
++	group_ch->io_pending++;
++	return 0;
++}
++
+ static int64_t
+ bdev_uring_write_zeroes(struct bdev_uring *uring, struct spdk_io_channel *ch,
+ 			struct bdev_uring_task *uring_task, uint64_t nbytes, uint64_t offset)
+@@ -791,6 +850,12 @@ _bdev_uring_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev
+ 			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
+ 		}
+ 		return 0;
++	case SPDK_BDEV_IO_TYPE_FLUSH:
++		if (bdev_uring_flush(uring_from_bdev(bdev_io->bdev), ch,
++				     (struct bdev_uring_task *)bdev_io->driver_ctx) == -ENOMEM) {
++			spdk_bdev_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_NOMEM);
++		}
++		return 0;
+ 	default:
+ 		return -1;
+ 	}
+@@ -816,6 +881,7 @@ bdev_uring_io_type_supported(void *ctx, enum spdk_bdev_io_type io_type)
+ #endif
+ 	case SPDK_BDEV_IO_TYPE_READ:
+ 	case SPDK_BDEV_IO_TYPE_WRITE:
++	case SPDK_BDEV_IO_TYPE_FLUSH:
+ 		return true;
+ 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+ 		return uring->write_zeroes;
+@@ -968,7 +1034,10 @@ create_uring_bdev(const struct bdev_uring_opts *opts)
+ 	uring->bdev.product_name = "URING bdev";
+ 	uring->bdev.module = &uring_if;
+ 
+-	uring->bdev.write_cache = 0;
++	uring->bdev.write_cache = bdev_uring_detect_write_cache(uring);
++	URING_NOTICELOG(uring, "write cache: %s\n", uring->bdev.write_cache ?
++			"write back (FLUSH sends the drive's FLUSH)" :
++			"none reported (FLUSH completes in the kernel)");
+ 
+ 	detected_block_size = spdk_fd_get_blocklen(uring->fd);
+ 	if (block_size == 0) {
+diff --git a/module/blob/bdev/blob_bdev.c b/module/blob/bdev/blob_bdev.c
+index fc0ee96cd..68af27faf 100644
+--- a/module/blob/bdev/blob_bdev.c
++++ b/module/blob/bdev/blob_bdev.c
+@@ -237,6 +237,30 @@ bdev_blob_write_zeroes(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
+ 	}
+ }
+ 
++static void
++bdev_blob_flush(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
++		struct spdk_bs_dev_cb_args *cb_args)
++{
++	struct blob_bdev *blob_bdev = (struct blob_bdev *)dev;
++	int rc;
++
++	if (!spdk_bdev_io_type_supported(blob_bdev->bdev, SPDK_BDEV_IO_TYPE_FLUSH)) {
++		/* a base bdev without FLUSH has no volatile cache of its own to flush */
++		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, 0);
++		return;
++	}
++
++	rc = spdk_bdev_flush_blocks(__get_desc(dev), channel, 0,
++				    spdk_bdev_get_num_blocks(blob_bdev->bdev),
++				    bdev_blob_io_complete, cb_args);
++	if (rc == -ENOMEM) {
++		bdev_blob_queue_io(dev, channel, NULL, 0, 0, 0, 0,
++				   SPDK_BDEV_IO_TYPE_FLUSH, cb_args, NULL);
++	} else if (rc != 0) {
++		cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, rc);
++	}
++}
++
+ static void
+ bdev_blob_unmap(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64_t lba,
+ 		uint64_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
+@@ -319,6 +343,9 @@ bdev_blob_resubmit(void *arg)
+ 		bdev_blob_unmap(ctx->dev, ctx->channel,
+ 				ctx->lba, ctx->lba_count, ctx->cb_args);
+ 		break;
++	case SPDK_BDEV_IO_TYPE_FLUSH:
++		bdev_blob_flush(ctx->dev, ctx->channel, ctx->cb_args);
++		break;
+ 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+ 		bdev_blob_write_zeroes(ctx->dev, ctx->channel,
+ 				       ctx->lba, ctx->lba_count, ctx->cb_args);
+@@ -506,6 +533,7 @@ blob_bdev_init(struct blob_bdev *b, struct spdk_bdev_desc *desc)
+ 	b->bs_dev.writev_ext = bdev_blob_writev_ext;
+ 	b->bs_dev.write_zeroes = bdev_blob_write_zeroes;
+ 	b->bs_dev.unmap = bdev_blob_unmap;
++	b->bs_dev.flush = bdev_blob_flush;
+ 	if (spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_COPY)) {
+ 		b->bs_dev.copy = bdev_blob_copy;
+ 	}
+diff --git a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+index b96c0f837..f8830a818 100644
+--- a/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
++++ b/test/unit/lib/bdev/vbdev_lvol.c/vbdev_lvol_ut.c
+@@ -42,12 +42,27 @@ bool g_bdev_is_missing = false;
+ 
+ DEFINE_STUB_V(spdk_bdev_module_fini_start_done, (void));
+ 
+-/* lvol FLUSH (flint lvol-flush-sync patch) syncs blob md; complete
+- * immediately in the ut environment. */
++/* lvol FLUSH syncs blob md, then flushes the lvolstore's device: complete
++ * immediately in the ut environment, recording the order of the two. */
++static int g_flush_step;
++static int g_sync_md_step;
++static int g_bs_io_flush_step;
++static int g_sync_md_rc;
++static int g_bs_io_flush_rc;
++
+ void
+ spdk_blob_sync_md(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
+ {
+-	cb_fn(cb_arg, 0);
++	g_sync_md_step = ++g_flush_step;
++	cb_fn(cb_arg, g_sync_md_rc);
++}
++
++void
++spdk_bs_io_flush(struct spdk_io_channel *channel, spdk_blob_op_complete cb_fn, void *cb_arg)
++{
++	CU_ASSERT(channel == g_ch);
++	g_bs_io_flush_step = ++g_flush_step;
++	cb_fn(cb_arg, g_bs_io_flush_rc);
+ }
+ DEFINE_STUB_V(spdk_bdev_update_bs_blockcnt, (struct spdk_bs_dev *bs_dev));
+ DEFINE_STUB_V(spdk_lvs_grow_live, (struct spdk_lvol_store *lvs,
+@@ -1774,6 +1789,68 @@ ut_lvol_read_write(void)
+ 	free(g_lvol);
+ }
+ 
++static void
++ut_lvol_flush_one(int sync_md_rc, int flush_rc)
++{
++	g_flush_step = g_sync_md_step = g_bs_io_flush_step = 0;
++	g_sync_md_rc = sync_md_rc;
++	g_bs_io_flush_rc = flush_rc;
++	g_io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
++	g_io->type = SPDK_BDEV_IO_TYPE_FLUSH;
++	vbdev_lvol_submit_request(g_ch, g_io);
++	poll_threads();
++}
++
++static void
++ut_lvol_flush(void)
++{
++	struct spdk_lvol_store lvs = {};
++
++	g_blob_is_read_only = false;	/* ut_vbdev_lvol_io_type_supported leaves it true */
++	g_io = calloc(1, sizeof(struct spdk_bdev_io) + vbdev_lvs_get_ctx_size());
++	SPDK_CU_ASSERT_FATAL(g_io != NULL);
++	g_lvol = calloc(1, sizeof(struct spdk_lvol));
++	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
++	lvs.thread = spdk_get_thread();
++	g_lvol->lvol_store = &lvs;
++	g_io->bdev = &g_bdev;
++	g_bdev.ctxt = g_lvol;
++
++	/* the metadata is synced first, then the device is flushed */
++	ut_lvol_flush_one(0, 0);
++	CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_sync_md_step == 1);
++	CU_ASSERT(g_bs_io_flush_step == 2);
++
++	/* a failed metadata sync fails the FLUSH and skips the device flush */
++	ut_lvol_flush_one(-EIO, 0);
++	CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_sync_md_step == 1);
++	CU_ASSERT(g_bs_io_flush_step == 0);
++
++	/* a failed device flush fails the FLUSH */
++	ut_lvol_flush_one(0, -EIO);
++	CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_FAILED);
++	CU_ASSERT(g_bs_io_flush_step == 2);
++
++	/* no request to flush with: NOMEM, so the bdev layer resubmits */
++	ut_lvol_flush_one(0, -ENOMEM);
++	CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_NOMEM);
++
++	/* a read-only lvol has nothing to make durable */
++	g_blob_is_read_only = true;
++	ut_lvol_flush_one(0, 0);
++	CU_ASSERT(g_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
++	CU_ASSERT(g_sync_md_step == 0);
++	CU_ASSERT(g_bs_io_flush_step == 0);
++	g_blob_is_read_only = false;
++
++	g_bdev.ctxt = NULL;
++	free(g_io);
++	free(g_lvol);
++	g_lvol = NULL;
++}
++
+ static void
+ ut_vbdev_lvol_submit_request(void)
+ {
+@@ -2118,6 +2195,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, ut_lvol_esnap_clone_bad_args);
+ 	CU_ADD_TEST(suite, ut_lvol_shallow_copy);
+ 	CU_ADD_TEST(suite, ut_lvol_set_external_parent);
++	CU_ADD_TEST(suite, ut_lvol_flush);
+ 
+ 	allocate_threads(1);
+ 	set_thread(0);
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index de89afc4a..f1c03d8b7 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -167,6 +167,41 @@ bs_op_with_handle_complete(void *cb_arg, struct spdk_blob_store *bs,
+ 	g_bserrno = bserrno;
+ }
+ 
++static void blob_op_complete(void *cb_arg, int bserrno);
++
++/* spdk_bs_io_flush reaches the device's flush, and completes at once on a
++ * device without one. */
++static void
++blob_bs_io_flush(void)
++{
++	struct spdk_blob_store *bs = g_bs;
++	struct spdk_io_channel *channel;
++	void (*dev_flush_fn)(struct spdk_bs_dev *, struct spdk_io_channel *,
++			     struct spdk_bs_dev_cb_args *);
++
++	channel = spdk_bs_alloc_io_channel(bs);
++	SPDK_CU_ASSERT_FATAL(channel != NULL);
++
++	g_dev_flush_count = 0;
++	g_bserrno = -1;
++	spdk_bs_io_flush(channel, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(g_dev_flush_count == 1);
++
++	dev_flush_fn = bs->dev->flush;
++	bs->dev->flush = NULL;
++	g_bserrno = -1;
++	spdk_bs_io_flush(channel, blob_op_complete, NULL);
++	poll_threads();
++	CU_ASSERT(g_bserrno == 0);
++	CU_ASSERT(g_dev_flush_count == 1);
++	bs->dev->flush = dev_flush_fn;
++
++	spdk_bs_free_io_channel(channel);
++	poll_threads();
++}
++
+ static void
+ blob_op_complete(void *cb_arg, int bserrno)
+ {
+@@ -11907,6 +11942,7 @@ main(int argc, char **argv)
+ 
+ 		CU_ADD_TEST(suite, blob_init);
+ 		CU_ADD_TEST(suite_bs, blob_open);
++		CU_ADD_TEST(suite_bs, blob_bs_io_flush);
+ 		CU_ADD_TEST(suite_bs, blob_create);
+ 		CU_ADD_TEST(suite_bs, blob_create_loop);
+ 		CU_ADD_TEST(suite_bs, blob_create_fail);
+diff --git a/test/unit/lib/blob/blob_bdev.c/blob_bdev_ut.c b/test/unit/lib/blob/blob_bdev.c/blob_bdev_ut.c
+index 723f09021..4f1ad1c56 100644
+--- a/test/unit/lib/blob/blob_bdev.c/blob_bdev_ut.c
++++ b/test/unit/lib/blob/blob_bdev.c/blob_bdev_ut.c
+@@ -53,6 +53,21 @@ DEFINE_STUB(spdk_bdev_copy_blocks, int,
+ 	     uint64_t src_offset_blocks, uint64_t num_blocks, spdk_bdev_io_completion_cb cb,
+ 	     void *cb_arg), 0);
+ 
++/* the flush op (Flint): record what bdev_blob_flush submits */
++static int g_flush_blocks_rc;
++static int g_flush_blocks_calls;
++static uint64_t g_flush_num_blocks;
++
++int
++spdk_bdev_flush_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
++		       uint64_t offset_blocks, uint64_t num_blocks,
++		       spdk_bdev_io_completion_cb cb, void *cb_arg)
++{
++	g_flush_blocks_calls++;
++	g_flush_num_blocks = num_blocks;
++	return g_flush_blocks_rc;
++}
++
+ struct spdk_bdev {
+ 	char name[16];
+ 	uint64_t blockcnt;
+@@ -295,6 +310,67 @@ create_bs_dev_rw(void)
+ 	g_bdev = NULL;
+ }
+ 
++static int g_bs_dev_cpl_count;
++static int g_bs_dev_cpl_rc;
++
++static void
++bs_dev_cpl(struct spdk_io_channel *channel, void *cb_arg, int bserrno)
++{
++	g_bs_dev_cpl_count++;
++	g_bs_dev_cpl_rc = bserrno;
++}
++
++/* The bs_dev flush op flushes the whole base bdev, and completes at once on a
++ * base that takes no FLUSH. */
++static void
++bs_dev_flush(void)
++{
++	struct spdk_bdev bdev;
++	struct spdk_bs_dev *bs_dev = NULL;
++	struct spdk_bs_dev_cb_args cb_args = { .cb_fn = bs_dev_cpl };
++	struct spdk_io_channel *ch = (struct spdk_io_channel *)0x1;
++	int rc;
++
++	init_bdev(&bdev, "bdev0", 16);
++	g_bdev = &bdev;
++	rc = spdk_bdev_create_bs_dev("bdev0", true, NULL, 0, NULL, NULL, &bs_dev);
++	CU_ASSERT(rc == 0);
++	SPDK_CU_ASSERT_FATAL(bs_dev != NULL);
++	SPDK_CU_ASSERT_FATAL(bs_dev->flush != NULL);
++
++	/* a base without FLUSH: nothing is submitted, success at once */
++	g_flush_blocks_calls = 0;
++	g_bs_dev_cpl_count = 0;
++	g_bs_dev_cpl_rc = -1;
++	MOCK_SET(spdk_bdev_io_type_supported, false);
++	bs_dev->flush(bs_dev, ch, &cb_args);
++	CU_ASSERT(g_flush_blocks_calls == 0);
++	CU_ASSERT(g_bs_dev_cpl_count == 1);
++	CU_ASSERT(g_bs_dev_cpl_rc == 0);
++
++	/* a base with FLUSH: the whole bdev, completed by the bdev, not here */
++	MOCK_SET(spdk_bdev_io_type_supported, true);
++	g_bs_dev_cpl_count = 0;
++	g_flush_blocks_rc = 0;
++	bs_dev->flush(bs_dev, ch, &cb_args);
++	CU_ASSERT(g_flush_blocks_calls == 1);
++	CU_ASSERT(g_flush_num_blocks == 16);
++	CU_ASSERT(g_bs_dev_cpl_count == 0);
++
++	/* a flush that cannot be submitted completes with its error */
++	g_flush_blocks_rc = -EIO;
++	bs_dev->flush(bs_dev, ch, &cb_args);
++	CU_ASSERT(g_flush_blocks_calls == 2);
++	CU_ASSERT(g_bs_dev_cpl_count == 1);
++	CU_ASSERT(g_bs_dev_cpl_rc == -EIO);
++
++	g_flush_blocks_rc = 0;
++	MOCK_CLEAR(spdk_bdev_io_type_supported);
++	bs_dev->destroy(bs_dev);
++	CU_ASSERT(bdev.open_cnt == 0);
++	g_bdev = NULL;
++}
++
+ static void
+ claim_bs_dev(void)
+ {
+@@ -555,6 +631,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, create_bs_dev);
+ 	CU_ADD_TEST(suite, create_bs_dev_ro);
+ 	CU_ADD_TEST(suite, create_bs_dev_rw);
++	CU_ADD_TEST(suite, bs_dev_flush);
+ 	CU_ADD_TEST(suite, claim_bs_dev);
+ 	CU_ADD_TEST(suite, claim_bs_dev_ro);
+ 	CU_ADD_TEST(suite, deferred_destroy_refs);
+diff --git a/test/unit/lib/blob/bs_dev_common.c b/test/unit/lib/blob/bs_dev_common.c
+index c61205c1f..dc4c2764f 100644
+--- a/test/unit/lib/blob/bs_dev_common.c
++++ b/test/unit/lib/blob/bs_dev_common.c
+@@ -22,6 +22,7 @@ uint64_t g_dev_copy_bytes;
+ bool g_dev_writev_ext_called;
+ bool g_dev_readv_ext_called;
+ bool g_dev_copy_enabled;
++uint64_t g_dev_flush_count;
+ struct spdk_blob_ext_io_opts g_blob_ext_io_opts;
+ uint32_t g_phys_blocklen;
+ 
+@@ -301,6 +302,8 @@ static void
+ dev_flush(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
+ 	  struct spdk_bs_dev_cb_args *cb_args)
+ {
++	g_dev_flush_count++;
++
+ 	if (g_power_failure_thresholds.flush_threshold != 0) {
+ 		g_power_failure_counters.flush_counter++;
+ 	}
+diff --git a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+index 8305e0f77..909654f47 100644
+--- a/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
++++ b/test/unit/lib/nvmf/ctrlr_bdev.c/ctrlr_bdev_ut.c
+@@ -226,6 +226,27 @@ DEFINE_STUB(spdk_bdev_flush_blocks, int,
+ 	     spdk_bdev_io_completion_cb cb, void *cb_arg),
+ 	    0);
+ 
++DEFINE_STUB(spdk_bdev_has_write_cache, bool, (const struct spdk_bdev *bdev), false);
++
++static struct spdk_bdev *g_req_bdev;
++
++int
++spdk_nvmf_request_get_bdev(uint32_t nsid, struct spdk_nvmf_request *req,
++			   struct spdk_bdev **bdev, struct spdk_bdev_desc **desc,
++			   struct spdk_io_channel **ch)
++{
++	static struct spdk_bdev_desc ut_desc;
++	static struct spdk_io_channel ut_ch;
++
++	if (g_req_bdev == NULL) {
++		return -EINVAL;
++	}
++	*bdev = g_req_bdev;
++	*desc = &ut_desc;
++	*ch = &ut_ch;
++	return 0;
++}
++
+ struct ut_unmap_record {
+ 	uint64_t offset_blocks;
+ 	uint64_t num_blocks;
+@@ -1170,6 +1191,77 @@ test_nvmf_bdev_ctrlr_dsm_limits(void)
+ 	ut_unmap_clear_globals();
+ }
+ 
++/* A FUA write to a bdev with a write cache completes only after a FLUSH. */
++static void
++test_nvmf_bdev_ctrlr_fua(void)
++{
++	struct spdk_bdev bdev = { .blockcnt = 100000, .blocklen = 512 };
++	struct spdk_nvmf_subsystem subsystem = {};
++	struct spdk_nvmf_ctrlr ctrlr = { .subsys = &subsystem };
++	struct spdk_nvmf_qpair qpair = { .ctrlr = &ctrlr };
++	struct spdk_nvmf_poll_group group = {};
++	union nvmf_h2c_msg cmd = {};
++	union nvmf_c2h_msg rsp = {};
++	struct spdk_nvmf_request req = { .qpair = &qpair, .cmd = &cmd, .rsp = &rsp };
++	struct spdk_bdev_io bdev_io = {};
++	int count;
++
++	qpair.group = &group;
++	g_req_bdev = &bdev;
++
++	/* the FUA bit, on a bdev that has a write cache and takes FLUSH */
++	MOCK_SET(spdk_bdev_has_write_cache, true);
++	MOCK_SET(spdk_bdev_io_type_supported, true);
++	cmd.nvme_cmd.cdw12 = SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS | 7;
++	CU_ASSERT(nvmf_bdev_ctrlr_write_cpl(&bdev, &cmd.nvme_cmd) == nvmf_bdev_ctrlr_fua_write_done);
++	cmd.nvme_cmd.cdw12 = 7;
++	CU_ASSERT(nvmf_bdev_ctrlr_write_cpl(&bdev, &cmd.nvme_cmd) == nvmf_bdev_ctrlr_complete_cmd);
++	cmd.nvme_cmd.cdw12 = SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS | 7;
++	MOCK_SET(spdk_bdev_has_write_cache, false);
++	CU_ASSERT(nvmf_bdev_ctrlr_write_cpl(&bdev, &cmd.nvme_cmd) == nvmf_bdev_ctrlr_complete_cmd);
++	MOCK_SET(spdk_bdev_has_write_cache, true);
++	MOCK_SET(spdk_bdev_io_type_supported, false);
++	CU_ASSERT(nvmf_bdev_ctrlr_write_cpl(&bdev, &cmd.nvme_cmd) == nvmf_bdev_ctrlr_complete_cmd);
++	MOCK_SET(spdk_bdev_io_type_supported, true);
++
++	/* a FUA write that succeeded is not completed until its flush is */
++	count = g_nvmf_request_complete_count;
++	MOCK_SET(spdk_bdev_flush_blocks, 0);
++	nvmf_bdev_ctrlr_fua_write_done(&bdev_io, true, &req);
++	CU_ASSERT(g_nvmf_request_complete_count == count);
++	nvmf_bdev_ctrlr_complete_cmd(&bdev_io, true, &req);	/* the flush completes */
++	CU_ASSERT(g_nvmf_request_complete_count == count + 1);
++
++	/* no bdev_io for the flush yet: it waits, and is retried */
++	count = g_nvmf_request_complete_count;
++	MOCK_SET(spdk_bdev_flush_blocks, -ENOMEM);
++	nvmf_bdev_ctrlr_fua_write_done(&bdev_io, true, &req);
++	CU_ASSERT(g_nvmf_request_complete_count == count);
++	CU_ASSERT(req.bdev_io_wait.cb_fn == nvmf_bdev_ctrlr_fua_flush);
++
++	/* a flush that cannot be submitted fails the write */
++	memset(&rsp, 0, sizeof(rsp));
++	MOCK_SET(spdk_bdev_flush_blocks, -EIO);
++	nvmf_bdev_ctrlr_fua_write_done(&bdev_io, true, &req);
++	CU_ASSERT(g_nvmf_request_complete_count == count + 1);
++	CU_ASSERT(rsp.nvme_cpl.status.sct == SPDK_NVME_SCT_GENERIC);
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
++
++	/* a failed write completes with its own status, and no flush is tried */
++	memset(&rsp, 0, sizeof(rsp));
++	count = g_nvmf_request_complete_count;
++	g_bdev_nvme_status_sc = SPDK_NVME_SC_DATA_TRANSFER_ERROR;
++	nvmf_bdev_ctrlr_fua_write_done(&bdev_io, false, &req);
++	CU_ASSERT(g_nvmf_request_complete_count == count + 1);
++	CU_ASSERT(rsp.nvme_cpl.status.sc == SPDK_NVME_SC_DATA_TRANSFER_ERROR);
++	g_bdev_nvme_status_sc = SPDK_NVME_SC_SUCCESS;
++
++	MOCK_CLEAR(spdk_bdev_flush_blocks);
++	MOCK_CLEAR(spdk_bdev_has_write_cache);
++	MOCK_CLEAR(spdk_bdev_io_type_supported);
++	g_req_bdev = NULL;
++}
++
+ static void
+ test_nvmf_bdev_ctrlr_unmap_resubmit(void)
+ {
+@@ -1301,6 +1393,7 @@ main(int argc, char **argv)
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_dsm_limits);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit);
+ 	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_unmap_resubmit_complete);
++	CU_ADD_TEST(suite, test_nvmf_bdev_ctrlr_fua);
+ 
+ 	num_failures = spdk_ut_run_tests(argc, argv, NULL);
+ 	CU_cleanup_registry();

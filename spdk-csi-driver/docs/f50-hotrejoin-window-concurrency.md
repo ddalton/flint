@@ -195,6 +195,15 @@ still produce one, and make the destructive decode tolerant of the shape:
    later — their artifacts are inert and the data-plane quiesce lease
    self-expires in `lease_ms` regardless. Records from older builds carry
    no timestamp and reconcile immediately (the pre-F50 behavior).
+   *(Update 2026-12-12, v1.67.0: an owner whose inline localization fails
+   after the flip HANDS OFF: it drops the clock of its own committed
+   standby+marker (`hand_off_hot_rejoin`), so the reconciler takes it at
+   the next tick. The grace guards a live window in another process; after
+   the flip only the owner can be working on that marker, and it has
+   stopped. gate167 found the cost of waiting: the copy source's spdk_tgt
+   restarted mid-localization, the esnap leg died 24 s later, and the
+   record kept it a standby until the grace lapsed, 4.5 min on. A
+   stale+marker (pre-flip) keeps its clock.)*
 4. **Visibility:** `main.rs` warns loudly when `CSI_MODE` is unset and
    defaults to `"all"` — the exact silent step that armed the operator pod.
 

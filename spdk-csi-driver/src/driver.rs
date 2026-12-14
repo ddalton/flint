@@ -953,6 +953,40 @@ impl SpdkCsiDriver {
         }
     }
 
+    /// The lvol named `lvol_name` on any lvstore of `node_name`, or `None`
+    /// when no lvstore there holds one. A restore or clone that finds its
+    /// clone name taken reads back what an earlier attempt of the same create
+    /// made. Only "no such device" counts as absent: any other failure is
+    /// returned, never read as "not there".
+    pub async fn find_lvol_by_name(
+        &self,
+        node_name: &str,
+        lvol_name: &str,
+    ) -> Result<Option<FoundLvol>, MinimalStateError> {
+        let rpc_failed = |e: Box<dyn std::error::Error + Send + Sync>| MinimalStateError::SpdkRpcError {
+            message: format!("looking up {lvol_name} on {node_name}: {e}"),
+        };
+        let stores = self
+            .call_node_agent(node_name, "/api/spdk/rpc", &json!({ "method": "bdev_lvol_get_lvstores" }))
+            .await
+            .map_err(rpc_failed)?;
+        for lvs in stores["result"].as_array().into_iter().flatten() {
+            let Some(lvs_name) = lvs["name"].as_str() else { continue };
+            let alias = format!("{lvs_name}/{lvol_name}");
+            let payload = json!({ "method": "bdev_get_bdevs", "params": { "name": alias } });
+            match self.call_node_agent(node_name, "/api/spdk/rpc", &payload).await {
+                Ok(r) => {
+                    if let Some(found) = found_lvol(&r["result"], lvs_name, lvol_name) {
+                        return Ok(Some(found));
+                    }
+                }
+                Err(e) if crate::guarded_destroy::probe_error_is_missing(&e.to_string()) => {}
+                Err(e) => return Err(rpc_failed(e)),
+            }
+        }
+        Ok(None)
+    }
+
     /// Delete logical volume (CONTROLLER calls Node Agent via HTTP)
     pub async fn delete_lvol(&self, node_name: &str, lvol_uuid: &str) -> Result<(), MinimalStateError> {
         debug!(node_name, lvol_uuid, "[CONTROLLER] Requesting lvol deletion");
@@ -2106,6 +2140,21 @@ impl SpdkCsiDriver {
         volume_id: &str,
         replicas: &[ReplicaInfo],
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.create_raid_from_replicas_mode(volume_id, replicas, AssemblyMode::Degradable)
+            .await
+    }
+
+    /// [`Self::create_raid_from_replicas`] with the caller's say on a leg
+    /// that does not attach. `Degradable` is that function, unchanged.
+    /// `CompleteOnly` returns an error before anything is created or
+    /// written unless the assembly would hold every replica: see
+    /// [`AssemblyMode`].
+    pub async fn create_raid_from_replicas_mode(
+        &self,
+        volume_id: &str,
+        replicas: &[ReplicaInfo],
+        mode: AssemblyMode,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         use crate::catchup::{self, CatchupStore};
         use crate::replica_sync::SyncState;
 
@@ -2134,8 +2183,22 @@ impl SpdkCsiDriver {
         // leaves its leg to be judged missing, as before.
         let local_lvstores = local_lvstores_to_await(replicas, current_node);
         if !local_lvstores.is_empty() {
-            self.wait_for_local_lvstores(volume_id, &local_lvstores, LOCAL_LVSTORE_WAIT)
+            // CompleteOnly looks once and declines: its caller comes back in
+            // a few seconds, and an attempt that sat here for a minute would
+            // hold the volume's lock across the detector's own repair.
+            let budget = match mode {
+                AssemblyMode::Degradable => LOCAL_LVSTORE_WAIT,
+                AssemblyMode::CompleteOnly => std::time::Duration::ZERO,
+            };
+            let absent = self
+                .wait_for_local_lvstores(volume_id, &local_lvstores, budget)
                 .await;
+            if mode == AssemblyMode::CompleteOnly && !absent.is_empty() {
+                return Err(format!(
+                    "{ASSEMBLY_INCOMPLETE}: local lvstore(s) {absent:?} not loaded yet"
+                )
+                .into());
+            }
         }
 
         // Staging is sync-state-aware (incremental-rebuild phase 4). A
@@ -2179,6 +2242,22 @@ impl SpdkCsiDriver {
             }
         };
         let enforce = record.as_ref().map(|r| !r.epochs.is_empty()).unwrap_or(false);
+
+        if mode == AssemblyMode::CompleteOnly {
+            let recorded: Vec<(SyncState, bool)> = replicas
+                .iter()
+                .map(|r| {
+                    let rec = record.as_ref().and_then(|x| x.get(&r.lvol_uuid));
+                    (
+                        rec.map(|x| x.sync_state).unwrap_or(SyncState::InSync),
+                        rec.map(|x| x.hot_rejoin.is_some()).unwrap_or(false),
+                    )
+                })
+                .collect();
+            if let Some(why) = complete_only_blocked_by_record(&recorded) {
+                return Err(format!("{ASSEMBLY_INCOMPLETE}: {why}").into());
+            }
+        }
 
         let mut base_bdevs = Vec::new();
         // Identity uuid per base_bdevs entry, same order — the leg-size
@@ -2371,6 +2450,26 @@ impl SpdkCsiDriver {
         // BEFORE the forced-stale fallback below, which is only legal once
         // the gate has ruled the missing writers gone (or the defer
         // deadline passed).
+        // CompleteOnly stops here, before the gate, the markers, the record
+        // write and the raid: a leg that did not attach (or that the size
+        // guard set aside) makes this a degraded assembly, and that is the
+        // other mode's decision to take. Nothing has been written. Bases
+        // already attached stay attached, as they do when the gate defers;
+        // the next attempt reuses them.
+        if mode == AssemblyMode::CompleteOnly && !unavailable_replicas.is_empty() {
+            let missing: Vec<String> = unavailable_replicas
+                .iter()
+                .map(|(r, why)| format!("{} on {} ({})", r.lvol_uuid, r.node_name, why))
+                .collect();
+            return Err(format!(
+                "{ASSEMBLY_INCOMPLETE}: {} of {} replica(s) did not attach — {}",
+                missing.len(),
+                replicas.len(),
+                missing.join("; ")
+            )
+            .into());
+        }
+
         let gate_cfg = crate::freshness_gate::GateConfig::from_env();
         const F36C_DEFER_KEY: &str = "chert.us/f36c-defer";
         const F36C_RISK_KEY: &str = "chert.us/acked-tail-risk";
@@ -2405,7 +2504,9 @@ impl SpdkCsiDriver {
             // absent leg genuinely divergent from the next write on. That is
             // the exact outcome F36c exists to prevent, so a leg whose absence
             // would CAUSE it is corroborated as a writer whatever the record
-            // says.
+            // says. (Where spdk-tgt takes an empty raid1 slot, series 0016,
+            // that stage is a raid [leg, ""] rather than a direct serve: one
+            // leg all the same, and the absent leg as divergent.)
             //
             // Why the record cannot be trusted here specifically: `mark_stale`
             // prunes the leg from the writer set (replica_sync.rs), and its own
@@ -2868,10 +2969,11 @@ impl SpdkCsiDriver {
         // acked write.
         //
         // With the membership barrier the write must land (§12, the record
-        // shape): a raid built without a leg that failed to attach has no
-        // missing slot, so the barrier holds none of its writes, and the
-        // record would otherwise still call that leg in sync. The same goes
-        // for a single-survivor direct serve, which has no raid at all.
+        // shape): a raid built without a leg that failed to attach records no
+        // loss for it (its slot is empty, or there is none), so the barrier
+        // holds none of its writes, and the record would otherwise still call
+        // that leg in sync. The same goes for a single-survivor direct serve,
+        // which has no raid at all.
         if let Err(e) = self
             .record_assembly_sync_state(volume_id, replicas, &unavailable_replicas, &skipped)
             .await
@@ -2896,175 +2998,247 @@ impl SpdkCsiDriver {
             println!("⚠️ [DRIVER] bdev_wait_for_examine failed (continuing): {}", e);
         }
 
-        // SPDK v26.05 raid1 refuses a single-base create (EINVAL, verified
-        // live) — so a multi-replica volume down to ONE in-sync leg after a
-        // permanent node loss (2u/2.4) is served DIRECT on that leg, no
-        // raid layer, exactly like an r1 volume. The PV is annotated so the
-        // consumer-blindness monitor doesn't strike-and-repair against the
-        // missing raid; the annotation clears on the next >=2-leg assembly
-        // (replica re-placement is the follow-up that restores redundancy).
+        // A slot for every member (series patch 0016; `raid_empty_slot`). A
+        // member this stage left out (unreachable, stale, a deferred standby)
+        // leaves its slot empty, in the shape a member the online raid lost
+        // leaves it, so hot rejoin adds the leg to the live raid when it
+        // returns (`hot_rejoin::raid_has_empty_slot`); before, it waited for
+        // the next stage. An empty slot records no barrier loss: the record
+        // write above is what makes the left-out leg stale, as before. A
+        // 1-of-N stage is a raid [leg, ""] too, where the target takes it. A
+        // target without 0016 refuses "" before it creates anything, and the
+        // stage assembles as before: the legs it attached, or direct.
+        let empty_slots = crate::raid_empty_slot::empty_slots(
+            total_replicas,
+            base_bdevs.len(),
+            crate::raid_empty_slot::enabled(),
+        );
+        let single_survivor = base_bdevs.len() == 1 && total_replicas > 1;
+        let mut assembled: Option<(String, usize)> = None;
+        if !single_survivor || empty_slots > 0 {
+            self.stop_stale_own_ublk_disks(volume_id, &record_volume_id, &raid_name).await?;
+            println!(
+                "🔧 [DRIVER] Creating RAID 1 bdev: {} with {} base bdevs and {} empty slot(s)",
+                raid_name,
+                base_bdevs.len(),
+                empty_slots
+            );
+            let slots = crate::raid_empty_slot::with_empty_slots(&base_bdevs, empty_slots);
+            match self.ensure_raid1_bdev(&raid_name, slots, barrier).await {
+                Ok(name) => assembled = Some((name, empty_slots)),
+                Err(e)
+                    if empty_slots > 0
+                        && crate::raid_empty_slot::is_refusal(&e.to_string()) =>
+                {
+                    println!(
+                        "⚠️ [DRIVER] spdk-tgt on {} refuses an empty raid1 slot (no series patch \
+                         0016): assembling without one, so a leg left out joins at the next \
+                         stage, not live",
+                        current_node
+                    );
+                    if !single_survivor {
+                        let name =
+                            self.ensure_raid1_bdev(&raid_name, base_bdevs.clone(), barrier).await?;
+                        assembled = Some((name, 0));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // SPDK raid1 refuses a single-base create (EINVAL, verified live on
+        // v26.05) — so where the target takes no empty slot (above), a
+        // multi-replica volume down to ONE in-sync leg after a permanent node
+        // loss (2u/2.4) is served DIRECT on that leg, no raid layer, exactly
+        // like an r1 volume. The PV is annotated so the consumer-blindness
+        // monitor doesn't strike-and-repair against the missing raid; the
+        // annotation clears on the next assembly that makes a raid.
         // Annotation homing (C5, wave 2): the degraded-direct exemption is
         // written ONCE, on the volume's record-home PV (the user PV). The
         // monitor resolves the same home via storage_id_of_handle from
         // whichever PV object it examines — setter/reader asymmetry (the
         // F32 class; the F38 enabler; the rc3 dual-write) is structurally
         // gone because there is only one location to disagree about.
-        let raid_bdev_name = if base_bdevs.len() == 1 && total_replicas > 1 {
-            let direct = base_bdevs.into_iter().next().unwrap();
-            println!(
-                "⚠️ [DRIVER] SINGLE-SURVIVOR DIRECT SERVE: {} on {} (no raid layer; \
-                 redundancy lost until a replacement replica is provisioned)",
-                direct, current_node
-            );
-            self.set_pv_annotation(&record_volume_id, "chert.us/degraded-direct", Some(current_node))
-                .await;
-            crate::replica_sync::emit_pv_event(
-                &self.kube_client,
-                current_node,
-                &record_volume_id,
-                "Warning",
-                "DegradedDirectServe",
-                &format!(
-                    "Serving the single surviving replica DIRECT on {} (1 of {} legs, no raid \
-                     layer); redundancy restores via replica re-placement + catch-up",
-                    current_node, total_replicas
-                ),
-            )
-            .await;
-            direct
-        } else {
-            // ── F43 #7 pre-assembly converger (review finding 2026-07-26) ─
-            // A stale direct-serve ublk disk of THIS volume's previous
-            // stage attempt over a base leg would 409 the create at the
-            // construction boundary with NO healer (the rehydrate reaper
-            // skips multi-replica PVs). Stop our own stale disks first —
-            // the guarded stop's F37 kernel-opener probe refuses a disk
-            // with live openers, so a genuinely-consumed leg keeps its
-            // veto and the stage fails loudly instead of corrupting.
-            if crate::guarded_destroy::construction_guard_enabled() {
-                match catchup::CatchupRpc::spdk_rpc(
-                    self,
-                    current_node,
-                    &serde_json::json!({ "method": "ublk_get_disks" }),
+        let raid_bdev_name = match assembled {
+            None => {
+                let direct = base_bdevs[0].clone();
+                println!(
+                    "⚠️ [DRIVER] SINGLE-SURVIVOR DIRECT SERVE: {} on {} (no raid layer; \
+                     redundancy lost until a replacement replica is provisioned)",
+                    direct, current_node
+                );
+                self.set_pv_annotation(
+                    &record_volume_id,
+                    "chert.us/degraded-direct",
+                    Some(current_node),
                 )
-                .await
-                {
-                    Ok(resp) => {
-                        let disks: Vec<serde_json::Value> = resp
-                            .get("result")
-                            .and_then(|r| r.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        // Identity-domain audit B1 (2026-07-27): ublk ids
-                        // are minted from the INNER storage id and the
-                        // `chert.us/ublk-id` annotation lives on the
-                        // BACKING PV — deriving both from the staged
-                        // (wrapper) id made this attribution empty on RWX
-                        // server nodes, defeating the converger it feeds.
-                        // Cover both domains (identical for RWO), same
-                        // philosophy as per_replica_controller_prefixes.
-                        let mut expected_ids = vec![
-                            self.generate_ublk_id(crate::identity::storage_id_of_handle(volume_id)),
-                            self.generate_ublk_id(volume_id),
-                        ];
-                        expected_ids.dedup();
-                        for pv in [
-                            crate::identity::pv_name_of_handle(volume_id),
-                            record_volume_id.to_string(),
-                        ] {
-                            if let Some(anno) = self
-                                .get_pv_annotations(&pv)
-                                .await
-                                .unwrap_or_default()
-                                .get("chert.us/ublk-id")
-                                .and_then(|v| v.parse::<u32>().ok())
-                            {
-                                if !expected_ids.contains(&anno) {
-                                    expected_ids.push(anno);
-                                }
-                            }
-                        }
-                        for (id, bdev) in crate::guarded_destroy::stale_own_ublk_disks(
-                            &disks,
-                            &expected_ids,
-                            &raid_name,
-                        ) {
-                            println!(
-                                "🧹 [DRIVER] Stopping this volume's STALE ublk disk {} over {} \
-                                 before assembly (guarded; a live consumer refuses the stop)",
-                                id, bdev
-                            );
-                            // NOT delete_ublk_block_device — that helper
-                            // swallows failures as best-effort cleanup, and
-                            // a REFUSED stop (live openers, the F37 veto)
-                            // must fail this stage loudly.
-                            self.call_node_agent(
-                                current_node,
-                                "/api/ublk/delete",
-                                &serde_json::json!({
-                                    "method": crate::guarded_destroy::RPC_UBLK_STOP_DISK,
-                                    "params": { "ublk_id": id }
-                                }),
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "stale ublk disk {} over {} could not be stopped before \
-                                     assembly: {} — failing the stage rather than constructing \
-                                     a second writer (F43 doc §6.4)",
-                                    id, bdev, e
-                                )
-                            })?;
-                        }
-                    }
-                    Err(e) if e.to_string().contains("Method not found") => {} // no ublk support
-                    Err(e) => {
-                        println!(
-                            "⚠️ [DRIVER] ublk pre-assembly probe failed (boundary guard remains \
-                             the backstop): {}",
-                            e
-                        );
-                    }
-                }
-            }
-
-            // Create RAID 1 bdev with available replicas
-            println!("🔧 [DRIVER] Creating RAID 1 bdev: {} with {} base bdevs",
-                     raid_name, base_bdevs.len());
-
-            let name = self.ensure_raid1_bdev(&raid_name, base_bdevs, barrier).await?;
-
-            if unavailable_count > 0 {
-                println!("⚠️ [DRIVER] RAID 1 bdev created in DEGRADED mode: {}", name);
+                .await;
                 crate::replica_sync::emit_pv_event(
                     &self.kube_client,
                     current_node,
                     &record_volume_id,
                     "Warning",
-                    "DegradedAssembly",
+                    "DegradedDirectServe",
                     &format!(
-                        "RAID1 assembled DEGRADED on {}: {} of {} legs ({} unavailable); \
-                         missing legs heal via catch-up or re-placement",
-                        current_node, available_count, total_replicas, unavailable_count
+                        "Serving the single surviving replica DIRECT on {} (1 of {} legs, no raid \
+                         layer); redundancy restores via replica re-placement + catch-up",
+                        current_node, total_replicas
                     ),
                 )
                 .await;
-            } else {
-                println!("✅ [DRIVER] RAID 1 bdev created: {}", name);
+                direct
             }
-            self.set_pv_annotation(&record_volume_id, "chert.us/degraded-direct", None)
-                .await;
-            // Mid-upgrade hygiene: clear any rc3-era copy on the backing PV
-            // so the monitor's transition fallback can't keep exempting a
-            // volume that regained its raid.
-            if let Some(storage_id) = crate::identity::parse_backing_handle(volume_id) {
-                let legacy = crate::identity::backing_pv_name(storage_id);
-                self.set_pv_annotation(&legacy, "chert.us/degraded-direct", None).await;
+            Some((name, left_empty)) => {
+                if unavailable_count > 0 {
+                    println!("⚠️ [DRIVER] RAID 1 bdev created in DEGRADED mode: {}", name);
+                    crate::replica_sync::emit_pv_event(
+                        &self.kube_client,
+                        current_node,
+                        &record_volume_id,
+                        "Warning",
+                        "DegradedAssembly",
+                        &format!(
+                            "RAID1 assembled DEGRADED on {}: {} of {} legs ({} unavailable); \
+                             missing legs heal via catch-up or re-placement{}",
+                            current_node,
+                            available_count,
+                            total_replicas,
+                            unavailable_count,
+                            if left_empty > 0 {
+                                format!(
+                                    ", and rejoin the live raid ({} empty slot(s))",
+                                    left_empty
+                                )
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    )
+                    .await;
+                } else {
+                    println!("✅ [DRIVER] RAID 1 bdev created: {}", name);
+                }
+                self.set_pv_annotation(&record_volume_id, "chert.us/degraded-direct", None)
+                    .await;
+                // Mid-upgrade hygiene: clear any rc3-era copy on the backing PV
+                // so the monitor's transition fallback can't keep exempting a
+                // volume that regained its raid.
+                if let Some(storage_id) = crate::identity::parse_backing_handle(volume_id) {
+                    let legacy = crate::identity::backing_pv_name(storage_id);
+                    self.set_pv_annotation(&legacy, "chert.us/degraded-direct", None).await;
+                }
+                name
             }
-            name
         };
 
         Ok(raid_bdev_name)
+    }
+
+    /// F43 #7 companion, before a raid create: stop this volume's own stale
+    /// ublk disks over its legs (see the comment inside).
+    async fn stop_stale_own_ublk_disks(
+        &self,
+        volume_id: &str,
+        record_volume_id: &str,
+        raid_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::catchup;
+        let current_node = &self.node_id;
+        // ── F43 #7 pre-assembly converger (review finding 2026-07-26) ─
+        // A stale direct-serve ublk disk of THIS volume's previous
+        // stage attempt over a base leg would 409 the create at the
+        // construction boundary with NO healer (the rehydrate reaper
+        // skips multi-replica PVs). Stop our own stale disks first —
+        // the guarded stop's F37 kernel-opener probe refuses a disk
+        // with live openers, so a genuinely-consumed leg keeps its
+        // veto and the stage fails loudly instead of corrupting.
+        if crate::guarded_destroy::construction_guard_enabled() {
+            match catchup::CatchupRpc::spdk_rpc(
+                self,
+                current_node,
+                &serde_json::json!({ "method": "ublk_get_disks" }),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let disks: Vec<serde_json::Value> = resp
+                        .get("result")
+                        .and_then(|r| r.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    // Identity-domain audit B1 (2026-07-27): ublk ids
+                    // are minted from the INNER storage id and the
+                    // `chert.us/ublk-id` annotation lives on the
+                    // BACKING PV — deriving both from the staged
+                    // (wrapper) id made this attribution empty on RWX
+                    // server nodes, defeating the converger it feeds.
+                    // Cover both domains (identical for RWO), same
+                    // philosophy as per_replica_controller_prefixes.
+                    let mut expected_ids = vec![
+                        self.generate_ublk_id(crate::identity::storage_id_of_handle(volume_id)),
+                        self.generate_ublk_id(volume_id),
+                    ];
+                    expected_ids.dedup();
+                    for pv in [
+                        crate::identity::pv_name_of_handle(volume_id),
+                        record_volume_id.to_string(),
+                    ] {
+                        if let Some(anno) = self
+                            .get_pv_annotations(&pv)
+                            .await
+                            .unwrap_or_default()
+                            .get("chert.us/ublk-id")
+                            .and_then(|v| v.parse::<u32>().ok())
+                        {
+                            if !expected_ids.contains(&anno) {
+                                expected_ids.push(anno);
+                            }
+                        }
+                    }
+                    for (id, bdev) in crate::guarded_destroy::stale_own_ublk_disks(
+                        &disks,
+                        &expected_ids,
+                        raid_name,
+                    ) {
+                        println!(
+                            "🧹 [DRIVER] Stopping this volume's STALE ublk disk {} over {} \
+                             before assembly (guarded; a live consumer refuses the stop)",
+                            id, bdev
+                        );
+                        // NOT delete_ublk_block_device — that helper
+                        // swallows failures as best-effort cleanup, and
+                        // a REFUSED stop (live openers, the F37 veto)
+                        // must fail this stage loudly.
+                        self.call_node_agent(
+                            current_node,
+                            "/api/ublk/delete",
+                            &serde_json::json!({
+                                "method": crate::guarded_destroy::RPC_UBLK_STOP_DISK,
+                                "params": { "ublk_id": id }
+                            }),
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "stale ublk disk {} over {} could not be stopped before \
+                                 assembly: {} — failing the stage rather than constructing \
+                                 a second writer (F43 doc §6.4)",
+                                id, bdev, e
+                            )
+                        })?;
+                    }
+                }
+                Err(e) if e.to_string().contains("Method not found") => {} // no ublk support
+                Err(e) => {
+                    println!(
+                        "⚠️ [DRIVER] ublk pre-assembly probe failed (boundary guard remains \
+                         the backstop): {}",
+                        e
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Delete every flint-owned NVMe-oF subsystem on this node that exports
@@ -4364,6 +4538,50 @@ pub fn is_pv_not_found(e: &(dyn std::error::Error + Send + Sync + 'static)) -> b
     e.downcast_ref::<PvNotFound>().is_some()
 }
 
+/// What an assembly does about a replica that will not be in it.
+///
+/// `Degradable` is every assembly before 2026-12: NodeStage's, and the
+/// in-place repair the detector fires after its strikes. A leg that does
+/// not attach is left out — with the membership barrier the raid is created
+/// around it and the record marks it stale, and catch-up heals it later.
+/// Right when a leg is really gone, and it costs a copy when a leg is only
+/// slow to answer.
+///
+/// `CompleteOnly` is the boot-time repair's. It assembles only if every
+/// replica is recorded in sync and every one attaches, and otherwise creates
+/// nothing, writes nothing, and says why. The boot-time repair runs seconds
+/// after a restart, when legs on nodes that restarted with this one may not
+/// answer yet (the restart drill that deletes every node's pod at once); the
+/// detector's repair runs two minutes later, when they do. A `CompleteOnly`
+/// attempt therefore does exactly what the later one would do at its best,
+/// or leaves the volume to it (docs/roll-consumer-nodes.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblyMode {
+    Degradable,
+    CompleteOnly,
+}
+
+/// The start of every error a `CompleteOnly` assembly returns for declining.
+pub const ASSEMBLY_INCOMPLETE: &str = "complete-only assembly declined";
+
+/// Why the record alone rules a complete assembly out, if it does: each
+/// replica as `(sync state, hot-rejoin marked)`. Asked before any leg is
+/// attached, so a volume that is already degraded is not touched at all.
+pub fn complete_only_blocked_by_record(
+    replicas: &[(crate::replica_sync::SyncState, bool)],
+) -> Option<String> {
+    use crate::replica_sync::SyncState;
+    let not_in_sync = replicas.iter().filter(|(s, _)| *s != SyncState::InSync).count();
+    let rejoining = replicas.iter().filter(|(_, h)| *h).count();
+    if not_in_sync == 0 && rejoining == 0 {
+        return None;
+    }
+    Some(format!(
+        "the record has {not_in_sync} of {} replica(s) not in sync and {rejoining} mid hot-rejoin",
+        replicas.len()
+    ))
+}
+
 /// How long a stage waits for this node's lvstores before it judges a local
 /// leg (`create_raid_from_replicas`). The restart gate saw a node's disk bdev
 /// come back about 50 s after its spdk-tgt was killed (gate1650, drill 1.9).
@@ -4806,6 +5024,26 @@ fn bdev_with_alias<'a>(bdevs: &'a Value, alias: &str) -> Option<&'a Value> {
 /// The uuid of `bdev` -- a `bdev_get_bdevs` entry for an lvol a create found
 /// already there -- when it holds at least `size_bytes` (SPDK rounds a create
 /// up to MiB and clusters, never down). Smaller is not this request's lvol.
+/// An lvol [`SpdkCsiDriver::find_lvol_by_name`] found: its uuid, lvstore and
+/// size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundLvol {
+    pub uuid: String,
+    pub lvs_name: String,
+    pub size_bytes: u64,
+}
+
+/// The `bdev_get_bdevs` entry aliased `<lvs_name>/<lvol_name>`, read as a
+/// [`FoundLvol`]; `None` when there is none or its uuid or size is unreadable.
+fn found_lvol(bdevs: &Value, lvs_name: &str, lvol_name: &str) -> Option<FoundLvol> {
+    let bdev = bdev_with_alias(bdevs, &format!("{lvs_name}/{lvol_name}"))?;
+    Some(FoundLvol {
+        uuid: bdev["uuid"].as_str()?.to_string(),
+        lvs_name: lvs_name.to_string(),
+        size_bytes: bdev["num_blocks"].as_u64()?.checked_mul(bdev["block_size"].as_u64()?)?,
+    })
+}
+
 fn existing_lvol_fits(size_bytes: u64) -> impl Fn(&Value) -> Option<String> {
     move |bdev| {
         let bytes = bdev["num_blocks"].as_u64()?.checked_mul(bdev["block_size"].as_u64()?)?;
@@ -4873,6 +5111,28 @@ mod create_adoption_tests {
         assert_eq!(bdev_with_alias(&answer, "lvs_n/vol_pvc-1").unwrap()["uuid"], "mine");
         assert!(bdev_with_alias(&answer, "lvs_n/vol_pvc-2").is_none());
         assert!(bdev_with_alias(&json!({"code": -19}), "lvs_n/vol_pvc-1").is_none());
+    }
+
+    // A restore's retry reads back the clone an earlier attempt made: by its
+    // alias on that lvstore, never another lvol in the answer.
+    #[test]
+    fn a_found_lvol_is_the_entry_with_its_alias() {
+        let answer = json!([
+            {"uuid": "other", "aliases": ["lvs_n/vol_pvc-0_replica_0"], "num_blocks": 8, "block_size": 512},
+            {"uuid": "mine", "aliases": ["lvs_n/vol_pvc-1_replica_0"], "num_blocks": 16, "block_size": 512},
+        ]);
+        assert_eq!(
+            found_lvol(&answer, "lvs_n", "vol_pvc-1_replica_0"),
+            Some(FoundLvol { uuid: "mine".into(), lvs_name: "lvs_n".into(), size_bytes: 16 * 512 })
+        );
+        // the same name on another lvstore is not this one
+        assert_eq!(found_lvol(&answer, "lvs_m", "vol_pvc-1_replica_0"), None);
+        assert_eq!(found_lvol(&answer, "lvs_n", "vol_pvc-2_replica_0"), None);
+        // unreadable uuid or size: not found
+        let bad = json!([{"aliases": ["lvs_n/x"], "num_blocks": 8, "block_size": 512}]);
+        assert_eq!(found_lvol(&bad, "lvs_n", "x"), None);
+        let bad = json!([{"uuid": "u", "aliases": ["lvs_n/x"], "block_size": 512}]);
+        assert_eq!(found_lvol(&bad, "lvs_n", "x"), None);
     }
 }
 
@@ -4972,5 +5232,40 @@ mod local_lvstore_wait_tests {
         );
         assert!(lvstores_not_loaded(&want, &json!({"result": [{"name": "lvs_a0"}, {"name": "lvs_a1"}]})).is_empty());
         assert_eq!(lvstores_not_loaded(&want, &json!({"error": "spdk-tgt not up"})), want);
+    }
+}
+
+#[cfg(test)]
+mod complete_only_tests {
+    use super::*;
+    use crate::replica_sync::SyncState;
+
+    #[test]
+    fn a_fully_in_sync_record_does_not_block_a_complete_assembly() {
+        assert_eq!(
+            complete_only_blocked_by_record(&[(SyncState::InSync, false), (SyncState::InSync, false)]),
+            None
+        );
+        // No replicas recorded: nothing to object to (a legacy volume).
+        assert_eq!(complete_only_blocked_by_record(&[]), None);
+    }
+
+    #[test]
+    fn any_replica_out_of_sync_or_rejoining_blocks_it() {
+        for bad in [
+            vec![(SyncState::InSync, false), (SyncState::Stale, false)],
+            vec![(SyncState::Standby, false), (SyncState::InSync, false)],
+            vec![(SyncState::InSync, true), (SyncState::InSync, false)],
+        ] {
+            let why = complete_only_blocked_by_record(&bad);
+            assert!(why.is_some(), "{bad:?} must block a complete assembly");
+        }
+        let why = complete_only_blocked_by_record(&[
+            (SyncState::Stale, false),
+            (SyncState::InSync, true),
+            (SyncState::InSync, false),
+        ])
+        .unwrap();
+        assert!(why.contains("1 of 3") && why.contains("1 mid hot-rejoin"), "{why}");
     }
 }

@@ -941,6 +941,34 @@ impl VolumeSyncRecord {
         changed
     }
 
+    /// The window's OWNER hands its committed rejoin to the reconciler: it
+    /// tried to localize inline, could not (the source is unreachable, or
+    /// the leg failed under it), and stops touching the chain. The marker
+    /// stays (the reconciler's resume arm owns the rejoin from here); its
+    /// clock goes, so the next catch-up tick reconciles it instead of
+    /// waiting out the F50 grace. The grace guards a LIVE window in ANOTHER
+    /// process. After the flip, the only process that could be working on
+    /// this marker is its owner, and the owner is saying it is done: waiting
+    /// the grace out only keeps a dead leg in the record as a standby for
+    /// up to five minutes (gate167, 2026-12-11: a leg lost 23:50:53, demoted
+    /// 23:55:25). Only a STANDBY carrying exactly this window's marker
+    /// qualifies: a stale+marker is what a live pre-flip window looks like
+    /// and keeps its clock, and a newer window's marker is not this owner's
+    /// to release. Returns true if anything changed.
+    pub fn hand_off_hot_rejoin(&mut self, lvol_uuid: &str, ef_epoch: &str) -> bool {
+        match self.replicas.iter_mut().find(|r| r.lvol_uuid == lvol_uuid) {
+            Some(rec)
+                if rec.sync_state == SyncState::Standby
+                    && rec.hot_rejoin.as_deref() == Some(ef_epoch)
+                    && rec.hot_rejoin_at.is_some() =>
+            {
+                rec.hot_rejoin_at = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drop a replica's hot-rejoin marker without completing localization:
     /// an uncommitted window was scrubbed, or a committed rejoin was demoted
     /// (`demote_to_stale`) because its leg or its E_f source is gone.
@@ -1565,17 +1593,67 @@ pub fn nfs_backing_parent(pv: &PersistentVolume) -> Option<String> {
         .map(|parent| parent.to_string())
 }
 
-/// RWX PVs are NFS-mounted by their consumers: the workload node holds a
-/// VolumeAttachment but never assembles a raid (the raid lives under the
-/// NFS server pod, staged via the synthetic backing PV). Raid-presence
-/// checks keyed on this PV's attachment are structurally wrong on every
-/// node and must skip it.
-pub fn is_rwx_pv(pv: &PersistentVolume) -> bool {
-    pv.spec
+/// Why the export-rehydration pass treats a PV as NFS-served (its VAs are
+/// NFS clients, not block consumers), or `None` for a block-consumed PV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NfsServedBy {
+    /// [`is_nfs_shared_pv`]: RWX or ROX access modes.
+    AccessModes,
+    /// The PV's modes read as block, but a synthetic backing PV
+    /// (`nfs-server-<its handle>`) exists, so ControllerPublish did route it
+    /// through an NFS server. Classification and routing disagree: a safety
+    /// net, never expected to fire.
+    BackingPv,
+}
+
+/// The rehydration pass's NFS test: [`is_nfs_shared_pv`], backed by the
+/// independent evidence of a backing PV. `backed` holds the parent handle
+/// of every backing PV in the same listing ([`nfs_backing_parent`]). The
+/// pass rewrites export host lists, so a misclassified user PV there cuts
+/// the NFS server off from its disk: it gets a second signal.
+pub fn nfs_served_by(
+    pv: &PersistentVolume,
+    backed: &std::collections::HashSet<String>,
+) -> Option<NfsServedBy> {
+    if is_nfs_shared_pv(pv) {
+        return Some(NfsServedBy::AccessModes);
+    }
+    if nfs_backing_parent(pv).is_some() {
+        return None;
+    }
+    let handle = pv.spec.as_ref()?.csi.as_ref()?.volume_handle.as_str();
+    backed.contains(handle).then_some(NfsServedBy::BackingPv)
+}
+
+/// A user PV that flint serves through an NFS server pod: ReadWriteMany
+/// AND ReadOnlyMany (flint's only shared implementation is the NFS path;
+/// ControllerPublish routes both there). Its consumers NFS-mount it: a
+/// workload node holds a VolumeAttachment but never connects the block
+/// device or assembles a raid. The one block consumer is the NFS server's
+/// node, staged through the synthetic backing PV (handle `nfs-server-…`,
+/// RWO, so never NFS-shared itself). Every export, raid-presence and
+/// consumer decision keyed on this PV's attachments is structurally wrong
+/// and must use the backing PV instead.
+///
+/// This is the CSI RPCs' own classification
+/// ([`crate::identity::RoleResolver::role_from_modes`]). Until 2026-12-08
+/// the background loops used an RWX-only check, so a ROX volume's reader
+/// attachments read as block consumers: the export rehydration pass fenced
+/// the volume's NVMe-oF export to a reader's node and removed the NFS
+/// server's own node, cutting the server off from its disk.
+pub fn is_nfs_shared_pv(pv: &PersistentVolume) -> bool {
+    if nfs_backing_parent(pv).is_some() {
+        return false;
+    }
+    let modes = pv
+        .spec
         .as_ref()
-        .and_then(|s| s.access_modes.as_ref())
-        .map(|m| m.iter().any(|a| a == "ReadWriteMany"))
-        .unwrap_or(false)
+        .and_then(|s| s.access_modes.as_deref())
+        .unwrap_or(&[]);
+    matches!(
+        crate::identity::RoleResolver::role_from_modes(modes),
+        crate::identity::Role::NfsShared { .. }
+    )
 }
 
 /// The authoritative replica-identity JSON for this PV: the re-placement
@@ -1684,6 +1762,34 @@ pub fn replicas_from_pv(
     Ok(Some(replicas))
 }
 
+/// The record a PV with no readable sync record stands for: every leg in
+/// sync but a restore's seeded-stale legs. `update_sync_record` writes it
+/// on the volume's first transition; [`record_or_initial`] reads it.
+fn initial_from_pv(pv: &PersistentVolume, replicas: &[ReplicaInfo]) -> VolumeSyncRecord {
+    VolumeSyncRecord::initial_seeded(replicas, &seeded_stale_from_pv(pv), &now_rfc3339())
+}
+
+/// The sync record a reader acts on: the PV's annotation, or, when it is
+/// absent or unparseable, the initial record that the volume's first
+/// transition writes ([`update_sync_record`]). A replicated volume that has
+/// never been staged has no annotation yet: CreateVolume's seed is best
+/// effort and usually runs before the provisioner has written the PV.
+/// Ok(None) for a single-replica PV; Err when its replica list is unreadable.
+pub fn record_or_initial(
+    pv: &PersistentVolume,
+) -> Result<Option<VolumeSyncRecord>, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(replicas) = replicas_from_pv(pv)? else {
+        return Ok(None);
+    };
+    let parsed = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(SYNC_STATE_ANNOTATION))
+        .and_then(|s| VolumeSyncRecord::from_annotation(s).ok());
+    Ok(Some(parsed.unwrap_or_else(|| initial_from_pv(pv, &replicas))))
+}
+
 /// Read-modify-write the volume's sync record. Loads the record from the PV
 /// annotation (synthesizing the initial record from volumeAttributes when
 /// absent or unparseable), reconciles membership, applies `mutate`, and
@@ -1722,9 +1828,7 @@ where
             );
         }
         let baseline = parsed.and_then(|p| p.ok());
-        let mut record = baseline.clone().unwrap_or_else(|| {
-            VolumeSyncRecord::initial_seeded(&replicas, &seeded_stale_from_pv(&pv), &now_rfc3339())
-        });
+        let mut record = baseline.clone().unwrap_or_else(|| initial_from_pv(&pv, &replicas));
         record.reconcile_membership(&replicas);
         mutate(&mut record);
 
@@ -2333,6 +2437,48 @@ mod tests {
     }
 
     #[test]
+    fn a_pv_without_a_record_reads_as_its_initial_record() {
+        let replicas = vec![replica("n1", "u1"), replica("n2", "u2"), replica("n3", "u3")];
+        let mut pv = pv_with("pvc-abc", &["ReadWriteOnce"]);
+        let attrs: std::collections::BTreeMap<String, String> = [
+            (REPLICA_COUNT_ATTRIBUTE.to_string(), "3".to_string()),
+            (REPLICAS_ATTRIBUTE.to_string(), serde_json::to_string(&replicas).unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(attrs.clone());
+
+        // Never staged: no annotation. Every leg is in sync.
+        let record = record_or_initial(&pv).unwrap().expect("a replicated PV has a record");
+        assert!(replicas_not_in_sync(&record, &replicas).is_empty());
+        assert_eq!(record.replicas.len(), 3);
+
+        // A restore's placeholder legs stay stale until their full builds.
+        let mut seeded = attrs.clone();
+        seeded.insert(SEEDED_STALE_ATTRIBUTE.to_string(), "u2,u3".to_string());
+        pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(seeded);
+        let record = record_or_initial(&pv).unwrap().unwrap();
+        assert_eq!(replicas_not_in_sync(&record, &replicas).len(), 2);
+
+        // A written record wins over the synthesis.
+        pv.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes = Some(attrs);
+        let mut written = VolumeSyncRecord::initial(&replicas);
+        written.mark_stale("u1", "test", "2026-12-10T00:00:00Z");
+        pv.metadata.annotations = Some(
+            [(SYNC_STATE_ANNOTATION.to_string(), written.to_annotation())].into_iter().collect(),
+        );
+        let record = record_or_initial(&pv).unwrap().unwrap();
+        assert_eq!(record, written);
+        assert_eq!(replicas_not_in_sync(&record, &replicas).len(), 1);
+
+        // Single-replica: no record applies.
+        let mut single = pv_with("pvc-one", &["ReadWriteOnce"]);
+        single.spec.as_mut().unwrap().csi.as_mut().unwrap().volume_attributes =
+            Some([(REPLICA_COUNT_ATTRIBUTE.to_string(), "1".to_string())].into_iter().collect());
+        assert!(record_or_initial(&single).unwrap().is_none());
+    }
+
+    #[test]
     fn nfs_backing_parent_only_for_nfs_server_handles() {
         let backing = pv_with("nfs-server-pvc-abc", &["ReadWriteOnce"]);
         assert_eq!(nfs_backing_parent(&backing).as_deref(), Some("pvc-abc"));
@@ -2343,12 +2489,58 @@ mod tests {
     }
 
     #[test]
-    fn rwx_pv_detected_by_access_mode() {
-        assert!(is_rwx_pv(&pv_with("pvc-abc", &["ReadWriteMany"])));
-        assert!(is_rwx_pv(&pv_with("pvc-abc", &["ReadWriteOnce", "ReadWriteMany"])));
-        assert!(!is_rwx_pv(&pv_with("pvc-abc", &["ReadWriteOnce"])));
-        // The synthetic backing PV is RWO — only the user-facing PV is RWX.
-        assert!(!is_rwx_pv(&pv_with("nfs-server-pvc-abc", &["ReadWriteOnce"])));
+    fn rehydrate_nfs_test_has_a_second_signal() {
+        let backed: std::collections::HashSet<String> =
+            ["pvc-shared".to_string()].into_iter().collect();
+        let none = std::collections::HashSet::new();
+        // Modes decide first.
+        assert_eq!(
+            nfs_served_by(&pv_with("pvc-rox", &["ReadOnlyMany"]), &none),
+            Some(NfsServedBy::AccessModes)
+        );
+        // Modes read as block but a backing PV exists: still NFS-served.
+        assert_eq!(
+            nfs_served_by(&pv_with("pvc-shared", &["ReadWriteOnce"]), &backed),
+            Some(NfsServedBy::BackingPv)
+        );
+        // The backing PV itself is the block consumer, never skipped.
+        assert_eq!(nfs_served_by(&pv_with("nfs-server-pvc-shared", &["ReadWriteOnce"]), &backed), None);
+        // A plain RWO volume with no backing PV is block.
+        assert_eq!(nfs_served_by(&pv_with("pvc-rwo", &["ReadWriteOnce"]), &backed), None);
+    }
+
+    #[test]
+    fn nfs_shared_pv_is_rwx_or_rox() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("pvc-abc", &["ReadWriteMany"], true),
+            ("pvc-abc", &["ReadWriteOnce", "ReadWriteMany"], true),
+            // ROX is NFS-served too: before 2026-12-08 the loops missed it.
+            ("pvc-abc", &["ReadOnlyMany"], true),
+            ("pvc-abc", &["ReadWriteOnce", "ReadOnlyMany"], true),
+            ("pvc-abc", &["ReadOnlyMany", "ReadWriteMany"], true),
+            ("pvc-abc", &["ReadWriteOnce"], false),
+            ("pvc-abc", &["ReadWriteOncePod"], false),
+            ("pvc-abc", &[], false),
+            // The synthetic backing PV is the block consumer: never shared,
+            // even if its modes ever said otherwise.
+            ("nfs-server-pvc-abc", &["ReadWriteOnce"], false),
+            ("nfs-server-pvc-abc", &["ReadOnlyMany"], false),
+        ];
+        for (handle, modes, want) in cases {
+            let pv = pv_with(handle, modes);
+            assert_eq!(is_nfs_shared_pv(&pv), *want, "{handle} {modes:?}");
+            // The CSI RPCs' classification agrees on every user PV.
+            if nfs_backing_parent(&pv).is_none() {
+                assert_eq!(
+                    matches!(
+                        crate::identity::RoleResolver::role_from_modes(modes),
+                        crate::identity::Role::NfsShared { .. }
+                    ),
+                    *want,
+                    "diverges from RoleResolver for {modes:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3314,6 +3506,39 @@ mod tests {
         let b = record.get("uuid-b").unwrap();
         assert!(b.hot_rejoin.is_none());
         assert!(b.hot_rejoin_at.is_none());
+    }
+
+    #[test]
+    fn hot_rejoin_hand_off_drops_only_a_committed_windows_clock() {
+        let now = "2026-12-11T23:49:26Z";
+        let mut record = three_replica_record();
+        record.mark_stale("uuid-b", "drill", "t0");
+        assert!(record.mark_hot_rejoin_intent("uuid-b", "epoch-vol1-3", now));
+
+        // Pre-flip (stale + marker): what a LIVE window looks like — the
+        // clock is the F50 grace's evidence and must stay.
+        assert!(!record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-3"));
+        assert_eq!(record.get("uuid-b").unwrap().hot_rejoin_at.as_deref(), Some(now));
+
+        record.mark_hot_rejoined("uuid-b", "epoch-vol1-3", &["uuid-a".into()], "h", now);
+        // Another window's marker is not this owner's to release.
+        assert!(!record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-4"));
+        assert!(!record.hand_off_hot_rejoin("uuid-c", "epoch-vol1-3"));
+        assert!(record.get("uuid-b").unwrap().hot_rejoin_at.is_some());
+
+        // Post-flip, this window's marker: the clock goes, the marker and
+        // the standby state stay (the reconciler's resume arm owns it).
+        assert!(record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-3"));
+        let b = record.get("uuid-b").unwrap();
+        assert_eq!(b.sync_state, SyncState::Standby);
+        assert_eq!(b.hot_rejoin.as_deref(), Some("epoch-vol1-3"));
+        assert!(b.hot_rejoin_at.is_none());
+        assert!(
+            b.hot_rejoin_age(chrono::Utc::now()).is_none(),
+            "no clock reads as past the grace"
+        );
+        // Idempotent.
+        assert!(!record.hand_off_hot_rejoin("uuid-b", "epoch-vol1-3"));
     }
 
     #[test]

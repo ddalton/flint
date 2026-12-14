@@ -82,24 +82,22 @@ struct TargetExport {
 }
 
 /// P4: apply the global dead-target timeouts (`bdev_nvme_set_options`) to a
-/// fresh spdk-tgt. Must run before the first controller attach; -EPERM
-/// means controllers already exist — either this boot already applied them
-/// or the target predates the agent (pre-fix window), and the options land
-/// on the next tgt restart. Best-effort by design: a failure here degrades
-/// detection latency back to pre-P4 behavior, never correctness.
+/// fresh spdk-tgt, with `enable_flush: true` (without it bdev_nvme drops
+/// every FLUSH: see `DeadTargetTimeouts::set_options_params`). Must run
+/// before the first controller attach; -EPERM means controllers already
+/// exist — either this boot already applied them or the target predates the
+/// agent (pre-fix window), and the options land on the next tgt restart (the
+/// first attach after a restart also applies them, `spdk_native`).
 async fn apply_dead_target_timeouts(disk_service: &MinimalDiskService) {
     let timeouts = crate::nvme_recovery::DeadTargetTimeouts::from_env();
-    let Some(params) = timeouts.set_options_params() else {
-        info!("[NODE_AGENT] Dead-target timeouts disabled by env — skipping bdev_nvme_set_options");
-        return;
-    };
+    let params = timeouts.set_options_params();
     let payload = json!({ "method": "bdev_nvme_set_options", "params": params });
     match disk_service.call_spdk_rpc(&payload).await {
         Ok(_) => info!(
             transport_ack_timeout_exp = timeouts.transport_ack_timeout_exp,
             io_timeout_secs = timeouts.io_timeout_secs,
             tcp_connect_timeout_ms = timeouts.tcp_connect_timeout_ms,
-            "[NODE_AGENT] Dead-target timeouts applied (P4: blackholed leg now faults in ~2^exp ms + fast_io_fail)"
+            "[NODE_AGENT] Dead-target timeouts and enable_flush applied (P4: blackholed leg now faults in ~2^exp ms + fast_io_fail; FLUSH reaches bdev_nvme's controllers)"
         ),
         Err(e) if e.to_string().contains("not permitted") => info!(
             "[NODE_AGENT] bdev_nvme_set_options refused — controllers already attached; \
@@ -298,10 +296,23 @@ impl NodeAgent {
         // (ext4 remounted read-only; an NFS server lost its backing disk).
         // A restarted target re-creates its RPC socket, so a 1 s stat of
         // that file is a free restart signal: `tgt_restarted` wakes the
-        // discovery loop at once, and `baseline_back` then wakes the export
-        // loss-detector instead of leaving it to its 10 s tick.
+        // discovery loop at once, and once the target's disks are back
+        // `baseline_back` wakes the export loss-detector instead of leaving
+        // it to its 10 s tick, and `replicas_back` wakes the monitor's
+        // replica-export reconcile instead of leaving it to its 60 s tick.
+        //
+        // The second matters to the volumes this node holds a REPLICA of.
+        // Their consumers wait for the leg's export for the I/O-fail bound
+        // (fast_io_fail_timeout_sec, 20 s) and then drop it from the raid:
+        // the replica goes stale and is rebuilt by catch-up. Left to the
+        // 60 s tick, the export came back inside that bound only when the
+        // restart fell late in the tick's cycle, about one restart in
+        // three (kind probe, 2026-12-10: tick 5-14 s after the kill →
+        // re-exported, leg kept; 20 s or more → leg already dropped, the
+        // tick skips a stale replica, catch-up rebuilds it).
         let tgt_restarted = Arc::new(tokio::sync::Notify::new());
         let baseline_back = Arc::new(tokio::sync::Notify::new());
+        let replicas_back = Arc::new(tokio::sync::Notify::new());
         let watch_path = self.spdk_socket_path.trim_start_matches("unix://").to_string();
         let watch_wake = tgt_restarted.clone();
         let restart_watch_task = tokio::spawn(async move {
@@ -322,6 +333,7 @@ impl NodeAgent {
         let disk_service = self.disk_service.clone();
         let discovery_wake = tgt_restarted.clone();
         let discovery_done = baseline_back.clone();
+        let discovery_replicas_back = replicas_back.clone();
         let discovery_task = tokio::spawn(async move {
             let mut discovery_interval = interval(Duration::from_secs(30));
             // Storage-baseline reconcile (phase-6 yield): a lone spdk-tgt
@@ -331,7 +343,7 @@ impl NodeAgent {
             // container didn't restart. Detect the collapse (disks were
             // seen, now none) and re-run full discovery with
             // auto-recovery, which re-attaches initialized disks and
-            // reloads the lvstore; the 60s reconcile then re-exports.
+            // reloads the lvstore, then wake both re-export paths.
             let mut last_disk_count: Option<usize> = None;
             loop {
                 let woken = tokio::select! {
@@ -369,6 +381,7 @@ impl NodeAgent {
                                     );
                                     last_disk_count = Some(recovered.len());
                                     discovery_done.notify_one();
+                                    discovery_replicas_back.notify_one();
                                 }
                                 Err(e) => {
                                     error!(error = %e, "[DISK_DISCOVERY] Baseline recovery failed");
@@ -377,6 +390,17 @@ impl NodeAgent {
                             break;
                         }
                         last_disk_count = Some(disks.len());
+                        // A restarted target that came back WITH its disks
+                        // (kind mode's entrypoint re-creates its own; a
+                        // restart can also outrun the collapse check):
+                        // nothing collapsed, but its exports are gone all
+                        // the same. Wake both re-export paths now.
+                        if woken && !disks.is_empty() {
+                            info!(disk_count = disks.len(),
+                                  "[TGT_RESTART] restarted target has its disks — waking the re-export paths");
+                            discovery_done.notify_one();
+                            discovery_replicas_back.notify_one();
+                        }
                         debug!(disk_count = disks.len(), "[DISK_DISCOVERY] Found disks on node");
                         for disk in &disks {
                             debug!(
@@ -406,6 +430,7 @@ impl NodeAgent {
         // monitor surfaces degraded raids to the PV (annotation + event) —
         // previously a dead raid leg was invisible to the control plane.
         let monitor_agent = Arc::new(self.clone());
+        let monitor_replicas_back = replicas_back.clone();
         let monitor_task = tokio::spawn(async move {
             let mut monitor_interval = interval(Duration::from_secs(60));
             // Contract R5: each sub-pass runs under its own budget so one
@@ -467,7 +492,25 @@ impl NodeAgent {
             // First tick fires immediately; startup already reconciled.
             monitor_interval.tick().await;
             loop {
-                monitor_interval.tick().await;
+                let woken = tokio::select! {
+                    _ = monitor_interval.tick() => false,
+                    _ = monitor_replicas_back.notified() => true,
+                };
+                if woken {
+                    // A restarted spdk-tgt has its disks back: re-export the
+                    // replica legs it serves now, while their consumers are
+                    // still holding I/O for them, instead of at the next
+                    // tick. Only this pass: the rest of the chain keeps its
+                    // cadence. It runs in this loop, never beside the tick's
+                    // own run of it, so its phantom-raid hygiene never races
+                    // itself. Examine first: the restarted target loads its
+                    // lvstore asynchronously, and a leg whose lvol is not
+                    // registered yet is skipped ("Local lvol not found").
+                    info!("[TGT_RESTART] re-exporting this node's replica legs now, not at the next monitor tick");
+                    bounded_local_pass!("wait_for_examine", monitor_agent.wait_for_examine());
+                    bounded_pass!("reconcile_replica_targets", monitor_agent.reconcile_replica_targets());
+                    continue;
+                }
                 bounded_pass!("reconcile_replica_targets", monitor_agent.reconcile_replica_targets());
                 bounded_local_pass!("check_store_health", monitor_agent.check_store_health(&mut store_strikes));
                 bounded_pass!("rehydrate_exports", monitor_agent.rehydrate_exports_from_ground_truth());
@@ -516,6 +559,9 @@ impl NodeAgent {
         // UNRELATED work, which is what was pushing the repair past the point
         // of being useful.
         // ===================================================================
+        // The boot-time repair measures its window from here: the moment
+        // the detector's clock starts, so it ends before that repair is due.
+        let detector_t0 = std::time::Instant::now();
         let detector_agent = Arc::new(self.clone());
         let detector_task = tokio::spawn(async move {
             let mut detector_interval = interval(Duration::from_secs(
@@ -565,6 +611,13 @@ impl NodeAgent {
         // node's staged volumes hang in reconnect forever.
         if let Err(e) = self.rehydrate_exports_from_ground_truth().await {
             warn!(error = %e, "[NODE_AGENT] Export rehydration failed (non-fatal; monitor loop retries)");
+        }
+
+        // The boot-time repair (docs/roll-consumer-nodes.md): off unless
+        // FLINT_DATA_PATH_BOOT_REPAIR is enabled. Its own task: it retries
+        // for a window and must not hold the startup up.
+        if Self::boot_repair_enabled() {
+            tokio::spawn(Arc::new(self.clone()).run_boot_repair(detector_t0));
         }
 
         // #1 fast export loss-detector: a tight (10s) loop that re-exports
@@ -1533,7 +1586,16 @@ impl NodeAgent {
                 Ok(warp::reply::with_status(warp::reply::json(&response), StatusCode::OK))
             }
             Err(e) => {
-                error!(method, error = %e, "[HTTP_API] SPDK RPC failed");
+                // A lookup or teardown that only found its object absent is
+                // the caller's answer, not this agent's failure: hot rejoin's
+                // cleanup alone deletes its exports on every in-sync node, so
+                // at ERROR these were most of a drill's error lines (67 of
+                // 79 in gate166b's final evidence) and hid the real ones.
+                if crate::guarded_destroy::rpc_failure_is_absence(method, &e.to_string()) {
+                    debug!(method, error = %e, "[HTTP_API] SPDK RPC: object absent");
+                } else {
+                    error!(method, error = %e, "[HTTP_API] SPDK RPC failed");
+                }
                 let error_response = json!({
                     "success": false,
                     "error": e.to_string()
@@ -3516,7 +3578,20 @@ impl NodeAgent {
     /// (drills 1.9b/1.15). The durable truth outlives the pod: an attached
     /// VolumeAttachment plus the PV's volumeAttributes say exactly which
     /// exports this node must serve. Convergent and idempotent; runs at
-    /// startup and from the 60s monitor loop. Multi-replica exports are
+    /// startup and from the 60s monitor loop.
+    ///
+    /// The VA says which node CONSUMES a volume, not that the volume is
+    /// staged there now: it stays attached through NodeUnstage, until the
+    /// attach/detach controller runs ControllerUnpublish after the unstage
+    /// returns. A pass that rebuilt the consumer side on the VA alone
+    /// raced the unstage it overlapped and rebuilt the chain the unstage
+    /// had just torn down — for a remote volume an SPDK initiator still
+    /// connected to the storage node's export, whose live controller made
+    /// guarded_destroy refuse the volume's delete for good (the PV stayed
+    /// Released; kind 2026-12-11, the volume rwo-pvc-migration hands from
+    /// one node to another). Consumer-side rebuilds therefore pass
+    /// [`Self::consumer_rebuild_gate`]: the volume's lock, free now, and a
+    /// live stage of it here. Multi-replica exports are
     /// owned by reconcile_replica_targets; RWX PVs by the NFS liveness
     /// reconciler (their block export belongs to the synthetic backing PV,
     /// which this pass handles like any other single-replica PV).
@@ -3581,16 +3656,32 @@ impl NodeAgent {
         // the fast detector would otherwise resurrect it forever.
         let mut desired_ublk: std::collections::HashSet<String> = Default::default();
         let mut attributable_lvols: std::collections::HashSet<String> = Default::default();
-        for pv in pvs.list(&ListParams::default()).await?.items {
+        let pv_items = pvs.list(&ListParams::default()).await?.items;
+        let nfs_backed: std::collections::HashSet<String> = pv_items
+            .iter()
+            .filter_map(crate::replica_sync::nfs_backing_parent)
+            .collect();
+        for pv in pv_items {
             let Some(pv_name) = pv.metadata.name.clone() else { continue };
             let Some(csi) = pv.spec.as_ref().and_then(|s| s.csi.as_ref()) else { continue };
             if csi.driver != "disk.csi.chert.us" {
                 continue;
             }
-            // RWX PVs are NFS-mounted; their block export belongs to the
-            // synthetic backing PV's own PV/VA pair.
-            if crate::replica_sync::is_rwx_pv(&pv) {
-                continue;
+            // NFS-served PVs (RWX and ROX) are NFS-mounted; their block
+            // export belongs to the synthetic backing PV's own PV/VA pair.
+            // Their own VAs are NFS CLIENTS: taking one for a block consumer
+            // fences the export to a reader's node and removes the NFS
+            // server's own host — the ROX cut of 2026-12-08, when this
+            // skipped RWX only. A backing PV is the second signal.
+            match crate::replica_sync::nfs_served_by(&pv, &nfs_backed) {
+                Some(crate::replica_sync::NfsServedBy::AccessModes) => continue,
+                Some(crate::replica_sync::NfsServedBy::BackingPv) => {
+                    warn!(volume_id = %pv_name,
+                          "[REHYDRATE] PV has an NFS backing PV but its access modes read as block — \
+                           treating it as NFS-served (its VAs are NFS clients); its export is the backing PV's");
+                    continue;
+                }
+                None => {}
             }
             let Some(attrs) = csi.volume_attributes.as_ref() else { continue };
             // Replica volumes: export ownership lives with
@@ -3684,6 +3775,9 @@ impl NodeAgent {
                     // ublks_max), so match live disks by BACKING BDEV; the
                     // PV annotation is the id's persistent record.
                     desired_ublk.insert(lvol_uuid.clone());
+                    let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                        continue;
+                    };
                     if let Some((id, bdev)) = ublk_disks
                         .as_ref()
                         .and_then(|l| l.iter().find(|(_, b)| b.as_str() == lvol_uuid.as_str()))
@@ -3727,6 +3821,9 @@ impl NodeAgent {
                     continue;
                 }
                 // Loopback export consumed by the local kernel initiator.
+                let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                    continue;
+                };
                 if Self::export_satisfied(sub, None, &local_ip, fencing.then_some(&own_host)) {
                     // Healthy — just make sure the loss-detector owns it
                     // (covers agent-only restarts where seed already ran,
@@ -3831,6 +3928,9 @@ impl NodeAgent {
                     let controller_name = crate::identity::initiator_controller_name(&nqn);
                     let expected_bdev = format!("{}n1", controller_name);
                     desired_ublk.insert(expected_bdev.clone());
+                    let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                        continue;
+                    };
                     let served = ublk_disks
                         .as_ref()
                         .and_then(|l| l.iter().find(|(_, b)| b.as_str() == expected_bdev))
@@ -3876,6 +3976,9 @@ impl NodeAgent {
                 if Self::export_satisfied(sub, None, &local_ip, fencing.then_some(&own_host)) {
                     continue;
                 }
+                let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
+                    continue;
+                };
                 match self.rehydrate_remote_consumer_chain(&nqn, storage_node).await {
                     Ok(()) => {
                         warn!(nqn = %nqn, storage_node = %storage_node,
@@ -4099,7 +4202,10 @@ impl NodeAgent {
                                     .and_then(|s| s.csi.as_ref())
                                     .map(|c| c.volume_handle.clone())
                                     .unwrap_or_else(|| volume_id.to_string());
-                                match self.repair_data_path(&pv, &handle).await {
+                                match self
+                                .repair_data_path(&pv, &handle, crate::driver::AssemblyMode::Degradable)
+                                .await
+                            {
                                     Ok(()) => {
                                         info!(nqn = %nqn, bdev = %rec.bdev_name,
                                             "[NVME-RECOVERY #1] raid chain rebuilt in place (detector fast path)");
@@ -4131,6 +4237,15 @@ impl NodeAgent {
             }
         }
         Ok(())
+    }
+
+    /// Returns once this node's spdk-tgt has finished examining its bdevs,
+    /// so an lvstore it is loading has registered its lvols.
+    async fn wait_for_examine(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.disk_service
+            .call_spdk_rpc(&serde_json::json!({ "method": "bdev_wait_for_examine" }))
+            .await
+            .map(|_| ())
     }
 
     async fn reconcile_replica_targets(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -4214,12 +4329,13 @@ impl NodeAgent {
 
             debug!(volume_id, "[RECONCILE] Processing volume");
 
-            // RWX PVs are NFS-mounted; their replica exports belong to the
-            // synthetic backing PV's entry (same replicas, handle-named).
-            // Reconciling both creates a second, alias-named export that
-            // claims the lvol and starves the real one (-32602 forever).
-            if crate::replica_sync::is_rwx_pv(&pv) {
-                debug!(volume_id, "[RECONCILE] RWX PV — exports owned by its nfs-server backing PV, skipping");
+            // NFS-shared PVs (RWX and ROX) are NFS-mounted; their replica
+            // exports belong to the synthetic backing PV's entry (same
+            // replicas, handle-named). Reconciling both creates a second,
+            // alias-named export that claims the lvol and starves the real
+            // one (-32602 forever).
+            if crate::replica_sync::is_nfs_shared_pv(&pv) {
+                debug!(volume_id, "[RECONCILE] NFS-shared PV — exports owned by its nfs-server backing PV, skipping");
                 skip_count += 1;
                 continue;
             }
@@ -4453,7 +4569,10 @@ impl NodeAgent {
                                 .and_then(|s| s.csi.as_ref())
                                 .map(|c| c.volume_handle.clone())
                                 .unwrap_or_else(|| volume_id.to_string());
-                            match self.repair_data_path(&pv, &handle).await {
+                            match self
+                                .repair_data_path(&pv, &handle, crate::driver::AssemblyMode::Degradable)
+                                .await
+                            {
                                 Ok(()) => {
                                     info!(ublk_id = id, bdev = %bdev,
                                         "[UBLK-DETECTOR] r2 raid chain rebuilt in place");
@@ -5520,6 +5639,76 @@ impl NodeAgent {
         )
     }
 
+    /// The rehydration pass's gate for rebuilding `volume_handle`'s
+    /// CONSUMER side on this node (its loopback export, its remote
+    /// initiator chain, its ublk disk, and the registry entries that make
+    /// the fast detectors rebuild them): the volume's lock, taken without
+    /// waiting and held across the rebuild, and a live stage of the volume
+    /// here ([`Self::stage_is_live`]). `None` = leave the volume this tick.
+    ///
+    /// The lock keeps the pass out of a NodeStage or NodeUnstage in
+    /// flight. The live stage covers the time after an unstage returns and
+    /// before its VolumeAttachment goes: the stage's mount is gone from the
+    /// moment NodeUnstage unmounts it, while kubelet's `vol_data.json`
+    /// record ([`Self::is_staged_here`]) is still on disk until kubelet
+    /// removes it after the unstage returns. What the pass exists for
+    /// still passes: after a csi-node pod restart the kernel keeps the
+    /// stage's mount (its session reconnect-looping toward the export this
+    /// pass rebuilds), and nothing holds the lock.
+    fn consumer_rebuild_gate(
+        volume_id: &str,
+        volume_handle: &str,
+    ) -> Option<crate::node_volume_locks::VolumeGuard> {
+        let Some(guard) = crate::node_volume_locks::try_acquire(
+            &crate::identity::StorageId::of_handle(volume_handle),
+        ) else {
+            info!(volume_id, "[REHYDRATE] a stage or unstage holds the volume — leaving its consumer side to it this tick");
+            return None;
+        };
+        if !Self::stage_is_live(volume_id, volume_handle) {
+            info!(volume_id,
+                  "[REHYDRATE] the VolumeAttachment names this node but no stage of the volume is mounted here — \
+                   not rebuilding its consumer side");
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Whether `volume_handle` has a LIVE stage on this node: a path
+    /// kubelet records for its stage ([`Self::staged_paths_under`]: a
+    /// filesystem volume's `globalmount`, a raw block volume's staged
+    /// device file) is a mount in this process's mount table. Read from
+    /// `/proc/self/mountinfo`, which never touches the mounted filesystem,
+    /// so a dead device cannot hang the pass. A table that cannot be read
+    /// counts as no live stage, loudly: the rebuild waits for a tick that
+    /// can see.
+    fn stage_is_live(volume_id: &str, volume_handle: &str) -> bool {
+        let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(volume_id, error = %e, "[REHYDRATE] mount table unreadable — treating the volume as not staged here");
+                return false;
+            }
+        };
+        Self::stage_is_live_under(
+            std::path::Path::new("/var/lib/kubelet/plugins/kubernetes.io/csi"),
+            &mountinfo,
+            volume_handle,
+        )
+    }
+
+    /// [`Self::stage_is_live`] under kubelet's CSI plugin dir `csi_dir`,
+    /// against the mount table text `mountinfo`.
+    fn stage_is_live_under(csi_dir: &std::path::Path, mountinfo: &str, volume_handle: &str) -> bool {
+        let staged = Self::staged_paths_under(csi_dir, volume_handle);
+        staged
+            .globalmounts
+            .iter()
+            .chain(&staged.block_devices)
+            .filter_map(|p| p.to_str())
+            .any(|p| crate::mount_util::mount_at_in(mountinfo, p).is_some())
+    }
+
     /// [`Self::is_staged_here`] under kubelet's CSI plugin dir `csi_dir`.
     fn is_staged_under(csi_dir: &std::path::Path, pv_name: &str, volume_handle: &str) -> bool {
         let names_handle = |vol_data: &std::path::Path| vol_data_names(vol_data, volume_handle);
@@ -5569,6 +5758,7 @@ impl NodeAgent {
         &self,
         pv: &PersistentVolume,
         volume_handle: &str,
+        mode: crate::driver::AssemblyMode,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Contract R2: the repair is a probe→mutate window over the same
         // chain NodeStage/NodeUnstage mutate — serialize with them. A busy
@@ -5608,7 +5798,7 @@ impl NodeAgent {
         // admission, fenced replica attaches, §3 hygiene).
         let raid_bdev = self
             .driver
-            .create_raid_from_replicas(volume_handle, &replicas)
+            .create_raid_from_replicas_mode(volume_handle, &replicas, mode)
             .await?;
 
         // Anti-zombie guard: if the attachment left while we rebuilt
@@ -5785,6 +5975,206 @@ impl NodeAgent {
         Ok(())
     }
 
+    /// The boot-time repair's switch (`FLINT_DATA_PATH_BOOT_REPAIR`, default
+    /// off), under the repair's own kill switch.
+    fn boot_repair_enabled() -> bool {
+        let repair_enabled = !std::env::var("FLINT_DATA_PATH_REPAIR")
+            .map(|v| v.eq_ignore_ascii_case("disabled"))
+            .unwrap_or(false);
+        repair_enabled
+            && crate::cutover::boot_repair(
+                std::env::var("FLINT_DATA_PATH_BOOT_REPAIR").ok().as_deref(),
+            )
+    }
+
+    /// THE BOOT-TIME REPAIR (docs/roll-consumer-nodes.md). After this
+    /// process starts, a raid it owes — a volume attached here and staged
+    /// here whose raid is absent, which is every consumer on the node after
+    /// its csi-node pod restarted — is rebuilt on the nvmeof backend only
+    /// once the detector has seen it missing on two passes, two minutes on:
+    /// the 10 s export detector repairs REGISTERED exports, and a new
+    /// process has none for a replicated volume. (On ublk the rehydrate
+    /// seeds the consumer chain and that backend's detector already takes
+    /// it in seconds.) The repair itself takes under a second (gate 1.67.0
+    /// rc2, drill 2.11: agent up 00:48:04, repaired 00:50:14). This tries it
+    /// straight away and every few seconds after.
+    ///
+    /// It asks for a COMPLETE assembly or nothing (`AssemblyMode`), because
+    /// seconds after a restart is when legs on nodes that restarted with
+    /// this one do not answer yet, and an ordinary assembly would build the
+    /// raid without them. And it stops before the detector's repair is due,
+    /// so that path is reached exactly as it is today: the worst this can do
+    /// is nothing.
+    async fn run_boot_repair(self: Arc<Self>, started: std::time::Instant) {
+        const INTERVAL: Duration = Duration::from_secs(5);
+        const MARGIN_SECS: u64 = 10;
+        let env_u64 = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or(default)
+        };
+        let window = Duration::from_secs(crate::cutover::boot_repair_window_secs(
+            env_u64("FLINT_DATA_PATH_DETECT_SECS", 60),
+            env_u64("FLINT_DATA_PATH_REPAIR_STRIKES", 2) as u32,
+            MARGIN_SECS,
+        ));
+        if window.is_zero() {
+            return;
+        }
+        // The last reason given per volume, so a wait is logged once and
+        // again only when it changes.
+        let mut told: std::collections::HashMap<String, String> = Default::default();
+        info!(
+            window_secs = window.as_secs(),
+            "[DATA_PATH] Boot repair: rebuilding the raids this node owes, as complete assemblies only, until the detector's repair is due"
+        );
+        while started.elapsed() < window {
+            match self.boot_repair_pass(started, &mut told).await {
+                Ok(0) => {
+                    info!(
+                        after_secs = started.elapsed().as_secs(),
+                        "[DATA_PATH] Boot repair: nothing owed is missing — done"
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(error = %e, "[DATA_PATH] Boot repair: pass could not run yet (target or API not answering)")
+                }
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+        info!(
+            window_secs = window.as_secs(),
+            "[DATA_PATH] Boot repair: window over with raid(s) still owed — left to the detector's repair"
+        );
+    }
+
+    /// One pass of [`Self::run_boot_repair`]: every volume the detector's
+    /// repair would look at (the same exclusions, in the same order — keep
+    /// the two in step) that is attached here with no raid. Returns how many
+    /// are still owed after the pass.
+    async fn boot_repair_pass(
+        &self,
+        started: std::time::Instant,
+        told: &mut std::collections::HashMap<String, String>,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        use k8s_openapi::api::storage::v1::VolumeAttachment;
+
+        let raids_resp = self
+            .disk_service
+            .call_spdk_rpc(&json!({"method": "bdev_raid_get_bdevs", "params": {"category": "all"}}))
+            .await?;
+        let raids: std::collections::HashSet<String> = raids_resp["result"]
+            .as_array()
+            .ok_or("bdev_raid_get_bdevs returned no result")?
+            .iter()
+            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .collect();
+
+        let vas: Api<VolumeAttachment> = Api::all(self.driver.kube_client.clone());
+        let attached_here: std::collections::HashSet<String> = vas
+            .list(&ListParams::default())
+            .await?
+            .items
+            .into_iter()
+            .filter(|va| {
+                va.spec.node_name == self.node_name
+                    && va.status.as_ref().map(|s| s.attached).unwrap_or(false)
+            })
+            .filter_map(|va| va.spec.source.persistent_volume_name)
+            .collect();
+        if attached_here.is_empty() {
+            return Ok(0);
+        }
+
+        let pvs: Api<PersistentVolume> = Api::all(self.driver.kube_client.clone());
+        let pv_items = pvs.list(&ListParams::default()).await?.items;
+        let degraded_direct_homes: std::collections::HashSet<String> = pv_items
+            .iter()
+            .filter(|p| {
+                p.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get("chert.us/degraded-direct"))
+                    .is_some()
+            })
+            .filter_map(|p| p.metadata.name.clone())
+            .collect();
+        let mut owed = 0usize;
+        for pv in pv_items {
+            let Some(pv_name) = pv.metadata.name.clone() else { continue };
+            let Some(csi) = pv.spec.as_ref().and_then(|s| s.csi.as_ref()) else { continue };
+            if csi.driver != "disk.csi.chert.us" {
+                continue;
+            }
+            if !matches!(crate::replica_sync::replicas_from_pv(&pv), Ok(Some(_))) {
+                continue;
+            }
+            if crate::replica_sync::is_nfs_shared_pv(&pv) {
+                continue;
+            }
+            let record_home =
+                crate::identity::storage_id_of_handle(csi.volume_handle.as_str()).to_string();
+            if degraded_direct_homes.contains(&record_home)
+                || degraded_direct_homes.contains(&pv_name)
+            {
+                continue;
+            }
+            if !attached_here.contains(&pv_name) {
+                continue;
+            }
+            let raid = crate::identity::raid_name(&crate::identity::StagedHandle::new(
+                csi.volume_handle.clone(),
+            ));
+            if raids.contains(&raid) {
+                continue;
+            }
+            match self
+                .repair_data_path(&pv, &csi.volume_handle, crate::driver::AssemblyMode::CompleteOnly)
+                .await
+            {
+                Ok(()) => {
+                    info!(
+                        volume_id = %pv_name,
+                        after_secs = started.elapsed().as_secs(),
+                        "[DATA_PATH] Boot repair succeeded — raid rebuilt with every replica, export restored, kernel reattaches"
+                    );
+                    self.emit_pv_event(
+                        &pv_name,
+                        "Normal",
+                        "VolumeDataPathRepaired",
+                        &format!(
+                            "Raid rebuilt with every replica and loopback export restored in \
+                             place on {} {}s after the node agent started; the kernel initiator \
+                             reattaches within its reconnect window — no workload restart needed",
+                            self.node_name,
+                            started.elapsed().as_secs()
+                        ),
+                    )
+                    .await;
+                    self.data_path_raid_seen.lock().await.insert(pv_name.clone());
+                    told.remove(&pv_name);
+                }
+                Err(e) => {
+                    owed += 1;
+                    let why = e.to_string();
+                    if told.get(&pv_name) != Some(&why) {
+                        info!(
+                            volume_id = %pv_name,
+                            reason = %why,
+                            "[DATA_PATH] Boot repair: not yet — retrying; the detector's repair takes over when its strikes are in"
+                        );
+                        told.insert(pv_name.clone(), why);
+                    }
+                }
+            }
+        }
+        Ok(owed)
+    }
+
     async fn detect_lost_data_paths(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use crate::cutover::{
             data_path_verdict, raid_collapse_verdict, CollapseEvent, DataPathAction,
@@ -5851,13 +6241,13 @@ impl NodeAgent {
             if !matches!(crate::replica_sync::replicas_from_pv(&pv), Ok(Some(_))) {
                 continue;
             }
-            // RWX consumers NFS-mount the volume: they hold an attachment
-            // but never a raid, so "attached here + raid missing" is the
-            // steady state on every workload node — a permanent false
-            // positive that drives endless layer-3 bounces. The synthetic
-            // backing PV (handle nfs-server-…) carries the real raid
-            // coverage on the NFS server's node.
-            if crate::replica_sync::is_rwx_pv(&pv) {
+            // NFS-shared consumers (RWX and ROX) NFS-mount the volume: they
+            // hold an attachment but never a raid, so "attached here + raid
+            // missing" is the steady state on every workload node — a
+            // permanent false positive that drives endless layer-3 bounces.
+            // The synthetic backing PV (handle nfs-server-…) carries the
+            // real raid coverage on the NFS server's node.
+            if crate::replica_sync::is_nfs_shared_pv(&pv) {
                 continue;
             }
             // Single-survivor DIRECT serve (permanent node loss dropped the
@@ -5986,7 +6376,10 @@ impl NodeAgent {
                     repair_strikes,
                 )
             {
-                match self.repair_data_path(&pv, &csi.volume_handle).await {
+                match self
+                    .repair_data_path(&pv, &csi.volume_handle, crate::driver::AssemblyMode::Degradable)
+                    .await
+                {
                     Ok(()) => {
                         info!(volume_id = %pv_name, "[DATA_PATH] In-place repair succeeded — raid rebuilt, export restored, kernel reattaches");
                         self.emit_pv_event(
@@ -7571,5 +7964,60 @@ mod staged_here_tests {
         vol_data(&dir.path().join("volumeDevices/pv-a/data/vol_data.json"), "handle-a");
         assert_eq!(NodeAgent::staged_paths_under(dir.path(), "handle-a"), StagedPaths::default());
         assert_eq!(NodeAgent::staged_paths_under(dir.path(), "handle-z"), StagedPaths::default());
+    }
+
+    // The rehydration pass rebuilds a volume's consumer side only while
+    // its stage is LIVE: a path from `staged_paths_under` is a mount.
+
+    /// One `/proc/self/mountinfo` line mounting a filesystem at `at`.
+    fn mounted(at: &Path) -> String {
+        format!("812 29 259:7 / {} rw,relatime shared:401 - ext4 /dev/nvme3n1 rw\n", at.display())
+    }
+
+    /// The leaked volume of 2026-12-11: NodeUnstage has unmounted the
+    /// globalmount while kubelet's record of the stage is still on disk
+    /// (kubelet removes it after the unstage returns), and the
+    /// VolumeAttachment is still attached. Staged by the record, not live.
+    #[test]
+    fn a_stage_whose_globalmount_is_unmounted_is_not_live() {
+        let dir = tempfile::tempdir().unwrap();
+        vol_data(&dir.path().join("disk.csi.chert.us/0f3c9a/vol_data.json"), "handle-a");
+        let gm = dir.path().join("disk.csi.chert.us/0f3c9a/globalmount");
+        assert!(NodeAgent::is_staged_under(dir.path(), "pv-a", "handle-a"), "kubelet's record is there");
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), "", "handle-a"), "nothing is mounted");
+        assert!(NodeAgent::stage_is_live_under(dir.path(), &mounted(&gm), "handle-a"), "mounted, it is live");
+    }
+
+    /// Another volume's mounted stage does not make this one live.
+    #[test]
+    fn a_neighbours_mounted_stage_is_not_this_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        vol_data(&dir.path().join("disk.csi.chert.us/0f3c9a/vol_data.json"), "handle-a");
+        vol_data(&dir.path().join("disk.csi.chert.us/7be210/vol_data.json"), "handle-b");
+        let table = mounted(&dir.path().join("disk.csi.chert.us/7be210/globalmount"));
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), &table, "handle-a"));
+        assert!(NodeAgent::stage_is_live_under(dir.path(), &table, "handle-b"));
+    }
+
+    /// A raw block volume's stage is live while NodeStage's bind of the
+    /// device onto the staged device file is in place.
+    #[test]
+    fn a_block_stage_is_live_while_its_device_is_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("volumeDevices/staging/pv-a")).unwrap();
+        vol_data(&dir.path().join("volumeDevices/pv-a/data/vol_data.json"), "handle-a");
+        let dev = dir.path().join("volumeDevices/staging/pv-a/flint-block-device");
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), "", "handle-a"), "no bind");
+        assert!(NodeAgent::stage_is_live_under(dir.path(), &mounted(&dev), "handle-a"), "bound");
+    }
+
+    /// A mount at a volume's old globalmount path is not a stage once
+    /// kubelet's record of it is gone: the record names the volume.
+    #[test]
+    fn a_mount_without_kubelets_record_is_not_a_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let gm = dir.path().join("disk.csi.chert.us/0f3c9a/globalmount");
+        std::fs::create_dir_all(&gm).unwrap();
+        assert!(!NodeAgent::stage_is_live_under(dir.path(), &mounted(&gm), "handle-a"));
     }
 }

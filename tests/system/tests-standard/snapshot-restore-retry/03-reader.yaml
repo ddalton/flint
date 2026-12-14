@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rretry-reader
+spec:
+  restartPolicy: Never
+  containers:
+    - name: reader
+      image: busybox:latest
+      command:
+        - /bin/sh
+        - -c
+        - |
+          cd /data || exit 1
+          if ! md5sum -c payload.md5; then
+            ls -la /data; cat payload.md5; md5sum payload
+            exit 1
+          fi
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: rretry-restored

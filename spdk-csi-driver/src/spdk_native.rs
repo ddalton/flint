@@ -619,8 +619,7 @@ impl SpdkNative {
     /// its controllers, leaves the attach to proceed as it did before. Both
     /// RPCs go to the bounded exchange directly: through `call_rpc` they
     /// would re-enter this guard's caller.
-    async fn ensure_dead_target_options(&self, options: Option<Value>) {
-        let Some(options) = options else { return };
+    async fn ensure_dead_target_options(&self, options: Value) {
         let list = "bdev_nvme_get_controllers";
         let first = matches!(
             self.call_rpc_bounded(list, None, rpc_deadline(list)).await,
@@ -632,7 +631,7 @@ impl SpdkNative {
         let set = "bdev_nvme_set_options";
         match self.call_rpc_bounded(set, Some(options), rpc_deadline(set)).await {
             Ok(_) => tracing::info!(
-                "[SPDK_RPC] Dead-target timeouts applied before this target's first controller attach"
+                "[SPDK_RPC] Dead-target timeouts and enable_flush applied before this target's first controller attach"
             ),
             Err(e) if e.to_string().contains("not permitted") => tracing::debug!(
                 "[SPDK_RPC] bdev_nvme_set_options refused: a concurrent attach got there first"
@@ -1014,8 +1013,9 @@ mod tests {
         let opts = calls.lock().unwrap()[1].1.clone().unwrap();
         assert_eq!(
             opts,
-            crate::nvme_recovery::DeadTargetTimeouts::from_env().set_options_params().unwrap()
+            crate::nvme_recovery::DeadTargetTimeouts::from_env().set_options_params()
         );
+        assert_eq!(opts["enable_flush"], true);
         task.abort();
     }
 

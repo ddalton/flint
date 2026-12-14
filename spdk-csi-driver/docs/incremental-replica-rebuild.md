@@ -2299,14 +2299,25 @@ that premise, and the rest of the proof still checks.
 
   A failed probe fails the stage.
 - **The assembly's record write must land** before the raid serves; it was
-  best effort before. A raid built without a leg that failed to attach has
-  no missing slot, so nothing would hold its writes.
+  best effort before. A raid built without a leg that failed to attach
+  records no loss for it, so nothing would hold its writes: it has no slot
+  for the leg, or, where spdk-tgt has series patch 0016, an empty one
+  (`raid_empty_slot.rs`), which counts no loss either.
+- **Empty slots (series patch 0016).** NodeStage names `""` for each member
+  it leaves out, so the raid has a slot for every member and a hot rejoin
+  adds the returning leg to it live; without one the leg waited for the
+  next stage. A 1-of-N stage is then a raid `[leg, ""]`, not a direct
+  serve. An spdk-tgt without 0016 refuses `""` in the RPC, before it
+  creates anything, and the stage assembles as before.
+  `FLINT_RAID_EMPTY_SLOTS=disabled` (chart `driver.raidEmptySlots`) turns
+  it off.
 - **F36c's defer is dropped** when the raid gets the barrier and an in-sync
   leg attaches (`freshness_gate::defer_dropped_by_barrier`). That leg holds
-  every acknowledged write, so the stage assembles at once, the single-leg
-  direct serve included, and the assembly write marks the missing leg
-  stale. This is the configuration §5 verified. The model's stage takes
-  in-sync legs only and never stages without one. So when none attaches,
+  every acknowledged write, so the stage assembles at once, a single leg
+  included (a raid `[leg, ""]`, or a direct serve without 0016), and the
+  assembly write marks the missing leg stale. This is the configuration §5
+  verified. The model's stage takes in-sync legs only and never stages
+  without one. So when none attaches,
   the gate defers as before, ahead of the forced-stale fallback, which
   would serve stale legs alone. Without the barrier F36c is unchanged.
 - **The node agent's loop.** Every second the node agent checks each raid

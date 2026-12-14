@@ -7,7 +7,25 @@ rm -f /var/tmp/spdk.sock /var/tmp/spdk.ready
 echo "Starting SPDK v26.09 in --wait-for-rpc mode (PID: $$)"
 echo "Will minimize memory pools before subsystem init"
 
-/usr/local/bin/spdk_tgt -r /var/tmp/spdk.sock -L all --json /etc/spdk/config.json --wait-for-rpc "$@" &
+# SPDK_KIND_CORE_BY_NODE ("node:core;node:core", chart value
+# spdkTarget.kindMode.coreByNode) gives this node's reactor its own core.
+# Without it every kind node's spdk_tgt takes SPDK's default mask 0x1, so
+# all of them busy-poll core 0 of the one host and time-share it: a remote
+# replica leg then waits on two of them in turn (2026-12-11, box: a
+# 2-replica volume's fsync 22x slower than with a core each). Read at every
+# start, so a restarted spdk_tgt lands on its core again.
+CORE_ARGS=()
+if [ -n "${SPDK_KIND_CORE_BY_NODE:-}" ] && [ -n "${NODE_NAME:-}" ]; then
+    CORE=$(echo "$SPDK_KIND_CORE_BY_NODE" | tr ';' '\n' | awk -F: -v n="$NODE_NAME" '$1 == n {print $2; exit}')
+    if [ -n "$CORE" ]; then
+        CORE_ARGS=(-m "[$CORE]")
+        echo "Reactor on core $CORE (node $NODE_NAME)"
+    else
+        echo "WARNING: node $NODE_NAME is not in SPDK_KIND_CORE_BY_NODE ($SPDK_KIND_CORE_BY_NODE): SPDK's default core"
+    fi
+fi
+
+/usr/local/bin/spdk_tgt -r /var/tmp/spdk.sock -L all --json /etc/spdk/config.json --wait-for-rpc "${CORE_ARGS[@]}" "$@" &
 SPDK_PID=$!
 
 _shutdown() {

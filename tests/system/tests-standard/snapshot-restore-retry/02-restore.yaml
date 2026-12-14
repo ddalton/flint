@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rretry-restored
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: flint-rretry-r2
+  dataSource:
+    name: rretry-snap
+    kind: VolumeSnapshot
+    apiGroup: snapshot.storage.k8s.io

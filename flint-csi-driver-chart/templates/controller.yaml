@@ -106,6 +106,13 @@ spec:
             # (900), FLINT_MAINT_TICK_SECS (60), FLINT_MAINT_DS_NAME.
             - name: FLINT_MAINT_DRAIN
               value: {{ eq (toString ((.Values.maintenance).drainRoll).enabled) "true" | ternary "enabled" "disabled" | quote }}
+            {{- if eq (toString ((.Values.maintenance).drainRoll).rollConsumerNodes) "true" }}
+            # Roll consumer nodes last instead of refusing them
+            # (docs/roll-consumer-nodes.md). Rendered only when on, so a
+            # chart that leaves it off renders exactly as before.
+            - name: FLINT_MAINT_ROLL_CONSUMER_NODES
+              value: "enabled"
+            {{- end }}
             {{- end }}
             {{- if .Values.dashboard.enabled }}
             - name: ENABLE_DASHBOARD

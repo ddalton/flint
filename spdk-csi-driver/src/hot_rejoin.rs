@@ -424,6 +424,58 @@ fn resolve<'a>(
 /// `consumer` must be the node currently holding the raid. The record flip
 /// is the commit point: after it, a localization failure leaves the marker
 /// for the reconciler and is NOT an error of this call.
+/// Can SPDK add a base to this ONLINE raid? v26.09 `raid_bdev_add_base_bdev`
+/// takes only an EMPTY slot, name and uuid both null: the shape a member the
+/// raid lost leaves (`raid_bdev_free_base_bdev_resource` nulls both outside
+/// CONFIGURING; the info JSON prints a null uuid as all zeros). With none it
+/// fails "no empty slot found in raid bdev" (-EINVAL). NodeStage names ""
+/// for each member it leaves out, which an spdk-tgt with series patch 0016
+/// creates as an empty slot of this shape (`raid_empty_slot`); one without
+/// 0016 refuses "", and a raid that stage created from the legs it could
+/// reach has a slot for each of them and no other.
+fn raid_has_empty_slot(raid: &serde_json::Value) -> bool {
+    raid.get("base_bdevs_list").and_then(|b| b.as_array()).is_some_and(|slots| {
+        slots.iter().any(|slot| {
+            slot.get("name").is_none_or(serde_json::Value::is_null)
+                && slot
+                    .get("uuid")
+                    .and_then(|u| u.as_str())
+                    .is_none_or(|u| u.bytes().all(|c| c == b'0' || c == b'-'))
+        })
+    })
+}
+
+/// After an unwound window: the consumer's pre-connect to the replica export
+/// backs no raid slot. Left attached it is an F48 zombie on the leg's head:
+/// catch-up's next tick severs it and defers that tick's rebuild. Detach it
+/// now, unless a raid on the consumer names it as a base (an add that landed
+/// despite its error): never pull a member.
+async fn release_consumer_preconnect(rpc: &dyn HotRejoinRpc, topo: &Topology<'_>) {
+    let expected = expected_remote_base_bdev(&topo.sid, topo.idx);
+    let ctrl = expected.strip_suffix("n1").unwrap_or(&expected).to_string();
+    match get_raids(rpc, topo.consumer).await {
+        Ok(raids) => {
+            let member = raids.iter().any(|r| {
+                r.get("base_bdevs_list").and_then(|b| b.as_array()).is_some_and(|slots| {
+                    slots
+                        .iter()
+                        .any(|slot| slot.get("name").and_then(|n| n.as_str()) == Some(expected.as_str()))
+                })
+            });
+            if member {
+                warn!(volume_id = topo.volume_id, controller = %ctrl,
+                    "[HOT_REJOIN] The unwound window's consumer controller backs a raid base: kept");
+            } else {
+                detach_controller(rpc, topo.consumer, &ctrl).await;
+            }
+        }
+        Err(e) => {
+            debug!(volume_id = topo.volume_id, error = %e,
+                "[HOT_REJOIN] Raid probe failed after the unwind: the consumer controller is left to catch-up's F48 sever");
+        }
+    }
+}
+
 pub async fn hot_rejoin_volume(
     rpc: &dyn HotRejoinRpc,
     store: &dyn CatchupStore,
@@ -461,6 +513,17 @@ pub async fn hot_rejoin_volume(
     if crate::membership_barrier::holds_writes(raid) {
         return Ok(HotRejoinOutcome::NotEligible(
             "the raid holds writes for a leg loss not yet recorded (membership barrier)",
+        ));
+    }
+    // No empty slot, no live add (`raid_has_empty_slot`). A raid NodeStage
+    // assembled while this leg was unreachable has one where the target
+    // takes empty slots (series 0016); where it does not, it has none, and
+    // every attempt would quiesce the live raid and cut E_f for W7 to fail
+    // with -EINVAL, and the intent would demote the standby for catch-up to
+    // redo it. The leg stays a standby; the next assembly takes it.
+    if !raid_has_empty_slot(raid) {
+        return Ok(HotRejoinOutcome::NotEligible(
+            "the live raid has no empty slot (assembled without this leg): it joins at the next assembly",
         ));
     }
     let raid = &crate::membership_barrier::healthy_view(raid);
@@ -511,6 +574,10 @@ pub async fn hot_rejoin_volume(
     // a survivor (a stranded earlier E_f, or the scheduler winning a race
     // to this seq). The strict in-window cut still refuses EEXIST — this
     // pre-pick just makes collisions rare instead of fatal.
+    // A scheduler cut that passed its hot-rejoin check just before this
+    // rejoin's claim may still be cutting: wait it out, so its epoch is on
+    // the survivor when we list (see `epoch_scheduler::cut_gate`).
+    drop(crate::epoch_scheduler::cut_gate(volume_id).lock().await);
     let mut ef_seq = record.latest_epoch_seq(volume_id) + 1;
     let src_names = list_lvol_names(rpc, &topo.src.node_name, &topo.src.lvs_name).await?;
     while src_names.contains(&epoch_name(volume_id, ef_seq)) {
@@ -674,21 +741,32 @@ pub async fn hot_rejoin_volume(
                 }
                 // Post-window transport hygiene, best-effort: the copy
                 // source's controller and its export re-admission are dead
-                // weight now.
-                let expected = expected_remote_base_bdev(&topo.sid, topo.idx);
-                let ctrl = expected.strip_suffix("n1").unwrap_or(&expected).to_string();
-                detach_controller(rpc, &topo.src.node_name, &ctrl).await;
-                let _ = rpc
-                    .spdk_rpc(
-                        &topo.identity.node_name,
-                        &json!({ "method": "nvmf_subsystem_remove_host",
-                                 "params": { "nqn": replica_export_nqn(&topo.sid, topo.idx),
-                                              "host": flint_host_nqn(&topo.src.node_name) } }),
-                    )
-                    .await;
+                // weight now. Unless the source IS the consumer (a volume
+                // whose only in-sync leg is the consumer's own): then the
+                // copy controller is the consumer's pre-connect, the base
+                // the add just made a member, and the source's host is the
+                // consumer's. Removing that host fences the consumer off
+                // the leg it admitted, and its controller reconnect-loops
+                // with writes held until the leg faults out (nightly
+                // 2026-12-10: the leg's export refused the consumer 300 ms
+                // after the commit; the writer stalled).
+                if topo.src.node_name != topo.consumer {
+                    let expected = expected_remote_base_bdev(&topo.sid, topo.idx);
+                    let ctrl = expected.strip_suffix("n1").unwrap_or(&expected).to_string();
+                    detach_controller(rpc, &topo.src.node_name, &ctrl).await;
+                    let _ = rpc
+                        .spdk_rpc(
+                            &topo.identity.node_name,
+                            &json!({ "method": "nvmf_subsystem_remove_host",
+                                     "params": { "nqn": replica_export_nqn(&topo.sid, topo.idx),
+                                                  "host": flint_host_nqn(&topo.src.node_name) } }),
+                        )
+                        .await;
+                }
                 return Ok(HotRejoinOutcome::Rejoined { window_ms, localized: true });
             }
             Err(e) => {
+                release_consumer_preconnect(rpc, &topo).await;
                 store
                     .record_hot_rejoin_cleared(
                         volume_id,
@@ -785,7 +863,18 @@ pub async fn hot_rejoin_volume(
                                 return Ok(HotRejoinOutcome::Refused { reason })
                             }
                             Err(e) => {
-                                warn!(volume_id, error = %e, "[HOT_REJOIN] Localization deferred (reconciler resumes it)");
+                                // Hand off now: this owner stops here, and
+                                // the reconciler takes the rejoin at the next
+                                // tick, not after the F50 grace. If the write
+                                // fails, the grace path still recovers it.
+                                let ef = m.hot_rejoin.clone().unwrap_or_default();
+                                if let Err(he) = store
+                                    .record_hot_rejoin_handed_off(volume_id, &m.lvol_uuid, &ef)
+                                    .await
+                                {
+                                    warn!(volume_id, error = %he, "[HOT_REJOIN] Hand-off to the reconciler not recorded — it resumes after the grace");
+                                }
+                                warn!(volume_id, error = %e, "[HOT_REJOIN] Localization deferred — handed to the reconciler (next tick)");
                                 false
                             }
                         },
@@ -797,6 +886,7 @@ pub async fn hot_rejoin_volume(
             Ok(HotRejoinOutcome::Rejoined { window_ms, localized })
         }
         Err(e) => {
+            release_consumer_preconnect(rpc, &topo).await;
             store
                 .record_hot_rejoin_cleared(
                     volume_id,
@@ -1030,6 +1120,18 @@ async fn window(
         wait_bdev(rpc, dst_node, &ef_bdev, true, None, cfg)
             .await
             .map_err(|e| format!("E_f bdev on {}: {}", dst_node, e))?;
+        // The E_f bdev is registered BEFORE SPDK has examined it, and the
+        // lvol module's examine holds it open for WRITE until it is done
+        // (vbdev_lvol.c, vbdev_lvs_examine: spdk_bdev_create_bs_dev_ext
+        // opens read-write). An esnap clone taken meanwhile cannot get its
+        // read-only-many claim: SPDK keeps the clone as a DEGRADED lvol with
+        // no bdev, and bdev_lvol_clone_bdev still answers with its uuid
+        // (kind replica-drop drill, 2026-12-09: "Cannot obtain read-only-many
+        // claim while another descriptor is open for writing", then the ns
+        // swap's add failed on the missing head).
+        rpc.spdk_rpc(dst_node, &json!({ "method": "bdev_wait_for_examine" }))
+            .await
+            .map_err(|e| format!("E_f examine on {}: {}", dst_node, e))?;
         lap("export+aer E_f", &mut t);
 
         // W4: esnap-clone the head from the E_f bdev.
@@ -1047,6 +1149,20 @@ async fn window(
             .map(String::from)
             .ok_or("bdev_lvol_clone_bdev returned no uuid")?;
         head_created = true;
+        // A healthy clone's bdev is registered before the RPC answers; a
+        // degraded one (above) never gets one. One lookup decides, BEFORE
+        // W5 takes the pad's namespace away: the swap's add cannot open a
+        // head that is not a bdev.
+        match get_bdev(rpc, dst_node, &head_alias).await? {
+            Some(b) if b.get("uuid").and_then(|u| u.as_str()) == Some(head_uuid.as_str()) => {}
+            _ => {
+                return Err(format!(
+                    "esnap clone head {} on {} has no bdev (a degraded clone: the E_f bdev could not be claimed)",
+                    head_alias, dst_node
+                )
+                .into())
+            }
+        }
         lap("esnap clone head", &mut t);
 
         // W5: swap the replica export's namespace pad → head. Two AER
@@ -2873,9 +2989,10 @@ pub struct VolumeHotRejoinView {
     pub record: VolumeSyncRecord,
     /// Node consuming the volume per its VolumeAttachment.
     pub consumer: Option<String>,
-    /// The PV is RWX — Tier-1's NFS-pod bounce owns its reassembly.
-    pub rwx: bool,
-    /// The PV is the synthetic backing PV of an RWX volume. It is itself an
+    /// The PV is NFS-shared (RWX or ROX, [`crate::replica_sync::is_nfs_shared_pv`]):
+    /// its raid serves under the backing PV on the NFS server's node.
+    pub nfs_shared: bool,
+    /// The PV is the synthetic backing PV of an NFS-shared volume. It is itself an
     /// attached multi-replica RWO PV that never opts into rejoin-bounce, so
     /// a literal policy (B) would hot-rejoin it — Decision 1's explicit
     /// exclusion: `plan_cutover` owns those bounces.
@@ -2932,16 +3049,16 @@ pub fn plan_hot_rejoin(
     let vol = &view.volume_id;
     if view.nfs_backing {
         return HotRejoinDecision::Wait(
-            "synthetic RWX backing PV — the record-home (parent) PV owns admission",
+            "synthetic NFS backing PV — the record-home (parent) PV owns admission",
         );
     }
     // S2: with in-place admission ON (the default), RWX volumes admit via
     // the window on the NFS server's node like any RWO consumer — no
     // bounce, no fh-identity churn, no F48 two-head phase. The kill
     // switch returns them to the cutover planner's Tier-1 bounce.
-    if view.rwx && !cfg.rwx_inplace {
+    if view.nfs_shared && !cfg.rwx_inplace {
         return HotRejoinDecision::Wait(
-            "RWX volume — in-place admission disabled (FLINT_RWX_INPLACE_ADMISSION); the Tier-1 NFS bounce owns reassembly",
+            "NFS-shared volume — in-place admission disabled (FLINT_RWX_INPLACE_ADMISSION); the Tier-1 NFS bounce owns reassembly",
         );
     }
     if view.degraded_direct {
@@ -3121,12 +3238,13 @@ async fn hot_rejoin_tick(
         };
 
         let annotations = pv.metadata.annotations.as_ref();
-        let rwx = crate::replica_sync::is_rwx_pv(&pv);
+        let nfs_shared = crate::replica_sync::is_nfs_shared_pv(&pv);
         // The node holding the SERVING raid: the record-home PV's own VA
-        // for RWO; for RWX the raid lives under the synthetic backing PV
-        // on the NFS server's node — the parent PV's VA is the NFS
-        // *client*, the wrong node for every window operation (S2).
-        let consumer = if rwx {
+        // for RWO; for an NFS-shared volume (RWX or ROX) the raid lives
+        // under the synthetic backing PV on the NFS server's node — the
+        // parent PV's VA is an NFS *client*, the wrong node for every
+        // window operation (S2).
+        let consumer = if nfs_shared {
             let sid = crate::identity::StorageId::of_handle(&volume_id);
             consumers.get(&crate::identity::backing_pv_name(sid.as_str())).cloned()
         } else {
@@ -3135,7 +3253,7 @@ async fn hot_rejoin_tick(
         let view = VolumeHotRejoinView {
             volume_id: volume_id.clone(),
             consumer,
-            rwx,
+            nfs_shared,
             nfs_backing: crate::replica_sync::nfs_backing_parent(&pv).is_some(),
             degraded_direct: annotations
                 .and_then(|a| a.get("chert.us/degraded-direct"))
@@ -3193,7 +3311,7 @@ async fn hot_rejoin_tick(
                 let _claim = claim;
                 let store = crate::catchup::KubeStore { client: driver.kube_client.clone() };
                 let mut rec_cfg = CatchupConfig::from_env();
-                if view.rwx {
+                if view.nfs_shared {
                     rec_cfg.staged_domain = crate::identity::StagedDomain::NfsBacking;
                 }
                 reconcile_marked(
@@ -3253,7 +3371,7 @@ async fn hot_rejoin_tick(
                 let backoff = backoff.clone();
                 let inline_deny = inline_deny.clone();
                 let mut mech_cfg = HotRejoinConfig::from_env();
-                if view.rwx {
+                if view.nfs_shared {
                     mech_cfg.staged_domain = crate::identity::StagedDomain::NfsBacking;
                 }
                 let inline_denied = inline_deny
@@ -3367,6 +3485,18 @@ mod tests {
         /// Knob: the target's raid patch predates lease ids and answers
         /// `true` to bdev_raid_quiesce (the old protocol must still run).
         legacy_lease_bool: bool,
+        /// Knob: SPDK's lvol examine still holds a bdev open for write until
+        /// a `bdev_wait_for_examine` on its node has returned. An esnap
+        /// clone of a bdev not yet examined comes out DEGRADED, as on SPDK.
+        examine_holds_new_bdevs: bool,
+        /// (node, bdev) the node's examine has finished with.
+        examined: HashSet<(String, String)>,
+        /// Knob: every esnap clone comes out degraded, examined or not.
+        degrade_every_clone: bool,
+        /// (node, lvs/name) of degraded lvols: an lvol with no bdev. SPDK's
+        /// bdev_lvol_clone_bdev answers success for one; nvmf_subsystem_add_ns
+        /// cannot open it; bdev_lvol_delete finds it by name.
+        degraded: HashSet<(String, String)>,
     }
 
     impl World {
@@ -3483,11 +3613,21 @@ mod tests {
             );
         }
 
+        /// `("", false)` seeds an EMPTY slot, SPDK's shape for a member the
+        /// raid lost: name null, uuid all zeros.
         fn seed_raid(&self, node: &str, name: &str, state: &str, bases: &[(&str, bool)]) {
             let mut w = self.world.lock().unwrap();
             let list: Vec<Value> = bases
                 .iter()
-                .map(|(n, c)| json!({ "name": n, "is_configured": c }))
+                .map(|(n, c)| {
+                    if n.is_empty() {
+                        json!({ "name": Value::Null,
+                                "uuid": "00000000-0000-0000-0000-000000000000",
+                                "is_configured": false })
+                    } else {
+                        json!({ "name": n, "is_configured": c })
+                    }
+                })
                 .collect();
             w.raids.entry(node.into()).or_default().push(json!({
                 "name": name, "state": state, "base_bdevs_list": list
@@ -3543,7 +3683,14 @@ mod tests {
             let mut w = self.world.lock().unwrap();
             let node_s = node.to_string();
             let resp = match method.as_str() {
-                "bdev_wait_for_examine" | "bdev_examine" => json!({ "result": true }),
+                "bdev_wait_for_examine" | "bdev_examine" => {
+                    // Examine done: the lvol module's open-for-write is gone
+                    // from every bdev the node has now.
+                    let here: Vec<(String, String)> =
+                        w.bdevs.keys().filter(|(n, _)| *n == node_s).cloned().collect();
+                    w.examined.extend(here);
+                    json!({ "result": true })
+                }
                 "bdev_raid_quiesce" => {
                     let raid = params["name"].as_str().unwrap_or("").to_string();
                     let named = params.get("lease_id").and_then(|v| v.as_u64()).filter(|id| *id != 0);
@@ -3642,13 +3789,27 @@ mod tests {
                             _ => {}
                         }
                     }
+                    // Faithful to v26.09 raid_bdev_add_base_bdev: an ONLINE
+                    // raid takes the base only into an EMPTY slot (name and
+                    // uuid null); none is -EINVAL, the text the RPC sends.
                     if let Some(raids) = w.raids.get_mut(&node_s) {
                         for r in raids.iter_mut() {
                             if r["name"].as_str() == Some(raid.as_str()) {
-                                r["base_bdevs_list"]
-                                    .as_array_mut()
-                                    .unwrap()
-                                    .push(json!({ "name": base, "is_configured": true }));
+                                let slots = r["base_bdevs_list"].as_array_mut().unwrap();
+                                let empty = slots.iter_mut().find(|slot| {
+                                    slot["name"].is_null()
+                                        && slot["uuid"]
+                                            .as_str()
+                                            .is_none_or(|u| u.bytes().all(|c| c == b'0' || c == b'-'))
+                                });
+                                let Some(slot) = empty else {
+                                    return Err(format!(
+                                        "SPDK RPC error: Code=-22 Msg=Failed to add base bdev {} to RAID bdev {}: Invalid argument",
+                                        base, raid
+                                    )
+                                    .into());
+                                };
+                                *slot = json!({ "name": base, "is_configured": true });
                             }
                         }
                     }
@@ -3784,6 +3945,15 @@ mod tests {
                     let name = params["clone_name"].as_str().unwrap().to_string();
                     let uuid = w.next_uuid();
                     let alias = format!("{}/{}", lvs, name);
+                    if w.degrade_every_clone
+                        || (w.examine_holds_new_bdevs
+                            && !w.examined.contains(&(node_s.clone(), esnap.clone())))
+                    {
+                        // vbdev_lvol_esnap_dev_create: the read-only-many
+                        // claim fails, the lvol is kept degraded, no bdev.
+                        w.degraded.insert((node_s.clone(), alias));
+                        return Ok(json!({ "result": uuid }));
+                    }
                     w.bdevs.insert(
                         (node_s.clone(), alias.clone()),
                         json!({ "name": alias, "uuid": uuid, "num_blocks": 2048, "block_size": 4096,
@@ -3830,6 +4000,9 @@ mod tests {
                 }
                 "bdev_lvol_delete" => {
                     let name = params["name"].as_str().unwrap().to_string();
+                    if w.degraded.remove(&(node_s.clone(), name.clone())) {
+                        return Ok(json!({ "result": true }));
+                    }
                     // Blobstore fidelity (lib/blob/blobstore.c): a snapshot
                     // with more than one clone refuses deletion
                     // (bs_is_blob_deletable, -EBUSY), and deleting one with
@@ -3959,6 +4132,11 @@ mod tests {
                 "nvmf_subsystem_add_ns" => {
                     let nqn = params["nqn"].as_str().unwrap().to_string();
                     let bdev = params["namespace"]["bdev_name"].as_str().unwrap().to_string();
+                    if w.degraded.contains(&(node_s.clone(), bdev.clone())) {
+                        // spdk_nvmf_subsystem_add_ns_ext: the bdev cannot be
+                        // opened (-ENODEV) → the RPC's "Invalid parameters".
+                        return Err("SPDK RPC error: Code=-32602 Msg=Invalid parameters".into());
+                    }
                     let nsid = params["namespace"]["nsid"].as_u64().unwrap_or(1);
                     w.subsystems
                         .entry((node_s.clone(), nqn))
@@ -4309,6 +4487,16 @@ mod tests {
             );
             Ok(())
         }
+        async fn record_hot_rejoin_handed_off(
+            &self,
+            _v: &str,
+            replica_uuid: &str,
+            ef_epoch: &str,
+        ) -> Result<(), RpcError> {
+            self.ops.lock().unwrap().push(format!("hr_handoff:{}", ef_epoch));
+            self.record.lock().unwrap().hand_off_hot_rejoin(replica_uuid, ef_epoch);
+            Ok(())
+        }
         async fn record_hot_rejoin_cleared(
             &self,
             _v: &str,
@@ -4441,12 +4629,13 @@ mod tests {
         // The stale pad + its copy of epoch-1 on node-b.
         rpc.seed_lvol("node-b", "lvs_node-b", &format!("vol_{}_replica_1", VOL), "uuid-b");
         rpc.seed_lvol("node-b", "lvs_node-b", &epoch_name(VOL, 1), "uuid-ep1b");
-        // Online raid on the consumer, survivor leg configured.
+        // Online raid on the consumer, survivor leg configured; B's slot is
+        // empty (the raid lost it).
         rpc.seed_raid(
             "consumer",
             &format!("raid_{}", VOL),
             "online",
-            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false)],
         );
     }
 
@@ -4468,7 +4657,7 @@ mod tests {
             "consumer",
             &backing,
             "online",
-            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false)],
         );
     }
 
@@ -5026,7 +5215,7 @@ mod tests {
             "consumer",
             &format!("raid_{}", VOL),
             "online",
-            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false)],
         );
     }
 
@@ -5253,6 +5442,17 @@ mod tests {
             leg["driver_specific"]["lvol"]["base_snapshot"].as_str(),
             Some(epoch_name(VOL, 3).as_str())
         );
+
+        // The copy source (node-a, not the consumer) is released after the
+        // window: its controller detached, its host off the leg's export;
+        // the consumer's controller kept. (The fake export does not model
+        // the consumer's admission: only raw add_host calls move its host
+        // list, here the source's re-admission.)
+        let ctrl = adds[0].1["base_bdev"].as_str().unwrap().strip_suffix("n1").unwrap().to_string();
+        assert!(!w.controllers.contains_key(&("node-a".to_string(), ctrl.clone())));
+        assert!(w.controllers.contains_key(&("consumer".to_string(), ctrl)));
+        let export = &w.subsystems[&("node-b".to_string(), replica_export_nqn(&sid(VOL), 1))];
+        assert!(!export.hosts.contains(&flint_host_nqn("node-a")), "{:?}", export.hosts);
         drop(w);
 
         // Record: in_sync at E_f, marker cleared — no localization phase.
@@ -5262,6 +5462,55 @@ mod tests {
         assert!(b.hot_rejoin.is_none());
         assert_eq!(b.last_epoch.as_deref(), Some(epoch_name(VOL, 3).as_str()));
         drop(rec);
+        assert_eq!(store.events(), vec!["HotRejoinSucceeded"]);
+    }
+
+    /// The consumer holds the only in-sync leg (a 2-replica volume served
+    /// where its survivor lives), so the window's copy source is the
+    /// consumer and the copy controller is the consumer's pre-connect: the
+    /// member the add makes. The post-window release must leave that
+    /// controller and the consumer's host on the leg's export (nightly
+    /// 2026-12-10: the export refused the consumer 300 ms after the commit
+    /// and the writer stalled).
+    #[tokio::test]
+    async fn inline_window_with_the_consumer_as_source_keeps_the_new_member_path() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        // Served on node-a instead: the survivor leg is a local base there.
+        rpc.world.lock().unwrap().raids.remove("consumer");
+        rpc.seed_raid("node-a", &format!("raid_{}", VOL), "online", &[("uuid-a", true), ("", false)]);
+        seed_allocated(
+            &rpc,
+            &[(&epoch_name(VOL, 1), 100), (&epoch_name(VOL, 2), 7), (&src_head_name(), 3)],
+        );
+        let store = FakeStore::new(standby_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "node-a", &cfg_inline())
+            .await
+            .unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { localized: true, .. }), "{:?}", out);
+
+        // The add made the consumer's pre-connect a member of its raid...
+        let expected = expected_remote_base_bdev(&sid(VOL), 1);
+        let adds = rpc.calls_of("bdev_raid_add_base_bdev");
+        assert_eq!(adds.len(), 1);
+        assert_eq!(adds[0].0, "node-a");
+        assert_eq!(adds[0].1["base_bdev"], json!(expected));
+
+        // ...and nothing took that member's path away afterwards.
+        let ctrl = expected.strip_suffix("n1").unwrap().to_string();
+        let w = rpc.world.lock().unwrap();
+        assert!(
+            w.controllers.contains_key(&("node-a".to_string(), ctrl)),
+            "the new member's controller is kept"
+        );
+        let export = &w.subsystems[&("node-b".to_string(), replica_export_nqn(&sid(VOL), 1))];
+        assert!(
+            export.hosts.contains(&flint_host_nqn("node-a")),
+            "the consumer stays admitted on the leg's export: {:?}",
+            export.hosts
+        );
+        drop(w);
         assert_eq!(store.events(), vec!["HotRejoinSucceeded"]);
     }
 
@@ -5317,6 +5566,10 @@ mod tests {
         assert_eq!(b.sync_state, SyncState::Stale);
         drop(rec);
         assert_eq!(store.events(), vec!["HotRejoinUnwound"]);
+        let ctrl = expected_remote_base_bdev(&sid(VOL), 1).strip_suffix("n1").unwrap().to_string();
+        let w = rpc.world.lock().unwrap();
+        assert!(!w.controllers.contains_key(&("consumer".into(), ctrl.clone())), "consumer pre-connect detached");
+        assert!(w.controllers.contains_key(&("node-a".into(), ctrl)), "the copy source's attachment is the chase's");
     }
 
     #[tokio::test]
@@ -5426,6 +5679,99 @@ mod tests {
         assert_eq!(store.events(), vec!["HotRejoinUnwound"]);
     }
 
+    /// SPDK registers the E_f bdev on the rejoin node before its lvol
+    /// examine is done, and the examine holds it open for write: a clone
+    /// taken then comes out degraded. The window waits for the examine.
+    #[tokio::test]
+    async fn the_esnap_clone_waits_for_the_ef_examine() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().examine_holds_new_bdevs = true;
+        let store = FakeStore::new(stale_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { .. }), "got {:?}", out);
+
+        let calls = rpc.calls.lock().unwrap().clone();
+        let pos = |m: &str| calls.iter().position(|(_, x, _)| x == m).unwrap_or(usize::MAX);
+        let wait = pos("bdev_wait_for_examine");
+        assert!(wait < pos("bdev_lvol_clone_bdev"), "examine wait before the clone");
+        assert_eq!(calls[wait].0, "node-b", "the wait runs where the clone is taken");
+        assert!(rpc.world.lock().unwrap().degraded.is_empty());
+    }
+
+    /// A clone that comes out degraded anyway (the examine wait is not the
+    /// only open-for-write) answers success with no bdev. The window must
+    /// abort BEFORE the ns swap takes the pad's namespace away.
+    #[tokio::test]
+    async fn a_degraded_clone_never_swaps_the_namespace() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().degrade_every_clone = true;
+        let store = FakeStore::new(stale_b_record());
+
+        let err = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("degraded clone"), "unexpected: {}", err);
+
+        let nqn = replica_export_nqn(&sid(VOL), 1);
+        assert!(
+            rpc.calls_of("nvmf_subsystem_remove_ns")
+                .iter()
+                .all(|(n, p)| !(n == "node-b" && p["nqn"].as_str() == Some(nqn.as_str()))),
+            "the replica export's namespace was never touched"
+        );
+        assert!(rpc.calls_of("bdev_raid_add_base_bdev").is_empty());
+        assert!(!rpc.calls_of("bdev_raid_unquiesce").is_empty());
+        {
+            let w = rpc.world.lock().unwrap();
+            assert!(w.degraded.is_empty(), "the degraded head was deleted");
+            let sub = w.subsystems.get(&("node-b".into(), nqn.clone())).expect("replica export kept");
+            assert_eq!(sub.namespaces.len(), 1);
+            assert!(sub.namespaces[0].1.contains("vol_vol1_replica_1"), "pad ns kept");
+        }
+        let b = store.record();
+        assert_eq!(b.get("uuid-b").unwrap().sync_state, SyncState::Stale);
+        assert!(b.get("uuid-b").unwrap().hot_rejoin.is_none());
+    }
+
+    /// A scheduler cut that passed its hot-rejoin check just before the
+    /// rejoin's claim is still cutting when the rejoin picks E_f. The pick
+    /// waits for it and steps over its epoch, instead of taking the same
+    /// seq and meeting EEXIST in the window.
+    #[tokio::test]
+    async fn the_ef_pick_waits_out_a_scheduler_cut_in_flight() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        let store = FakeStore::new(stale_b_record());
+
+        let gate = crate::epoch_scheduler::cut_gate(VOL);
+        let cut = gate.lock().await; // the scheduler, mid-cycle
+        let (reps, c) = (replicas2(), cfg());
+        let flow = hot_rejoin_volume(&rpc, &store, VOL, &reps, "consumer", &c);
+        tokio::pin!(flow);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut flow).await.is_err(),
+            "the E_f pick waits for the cut in flight"
+        );
+        // The scheduler's epoch-3 lands on the survivor; then it lets go.
+        rpc.seed_lvol("node-a", "lvs_node-a", &epoch_name(VOL, 3), "uuid-sched3");
+        drop(cut);
+
+        let out = flow.await.unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { .. }), "got {:?}", out);
+        let cuts: Vec<String> = rpc
+            .calls_of("bdev_lvol_snapshot")
+            .iter()
+            .filter_map(|(_, p)| p["snapshot_name"].as_str().map(String::from))
+            .collect();
+        assert!(!cuts.contains(&epoch_name(VOL, 3)), "never re-cut the scheduler's seq: {:?}", cuts);
+        assert!(cuts.contains(&epoch_name(VOL, 4)), "E_f stepped over it: {:?}", cuts);
+    }
+
     #[tokio::test]
     async fn add_failure_unwinds_ladder() {
         let rpc = FakeRpc::new();
@@ -5454,6 +5800,140 @@ mod tests {
         let b = store.record();
         assert_eq!(b.get("uuid-b").unwrap().sync_state, SyncState::Stale);
         assert!(b.get("uuid-b").unwrap().hot_rejoin.is_none());
+        // The consumer's pre-connect backs no slot: detached, not left for
+        // catch-up's F48 sever.
+        let expected = expected_remote_base_bdev(&sid(VOL), 1);
+        let ctrl = expected.strip_suffix("n1").unwrap().to_string();
+        assert!(
+            rpc.calls_of("bdev_nvme_attach_controller")
+                .iter()
+                .any(|(n, p)| n == "consumer" && p["name"] == ctrl.as_str()),
+            "prestage attached the consumer pre-connect"
+        );
+        assert!(
+            !rpc.world.lock().unwrap().controllers.contains_key(&("consumer".into(), ctrl)),
+            "the unwind detached it"
+        );
+    }
+
+    /// 2.14 on gate166 (12-09): pg moved while its third leg was cut off, so
+    /// NodeStage built the raid from the two legs it reached. SPDK has no
+    /// slot for the third: every attempt quiesced the live raid, cut E_f,
+    /// and failed W7 with -EINVAL "no empty slot", demoting the standby
+    /// each time. Not eligible, before anything moves.
+    #[tokio::test]
+    async fn a_raid_without_an_empty_slot_is_not_eligible_before_anything_moves() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().raids.clear();
+        rpc.seed_raid(
+            "consumer",
+            &format!("raid_{}", VOL),
+            "online",
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true)],
+        );
+        let store = FakeStore::new(standby_b_record());
+        let before = store.record();
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&out, HotRejoinOutcome::NotEligible(r) if r.contains("no empty slot")),
+            "{:?}",
+            out
+        );
+        for m in [
+            "bdev_raid_quiesce",
+            "bdev_lvol_snapshot",
+            "bdev_nvme_attach_controller",
+            "nvmf_create_subsystem",
+            "bdev_raid_add_base_bdev",
+        ] {
+            assert!(rpc.calls_of(m).is_empty(), "{m} called");
+        }
+        let after = store.record();
+        assert_eq!(after.get("uuid-b").unwrap().sync_state, SyncState::Standby);
+        assert!(after.get("uuid-b").unwrap().hot_rejoin.is_none());
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "the record is untouched"
+        );
+        assert!(store.events().is_empty(), "{:?}", store.events());
+    }
+
+    /// The double is SPDK's: without the check above, the same world reaches
+    /// W7 and the add is refused for want of a slot.
+    #[tokio::test]
+    async fn the_double_refuses_an_add_without_an_empty_slot() {
+        let rpc = FakeRpc::new();
+        rpc.seed_raid("consumer", "raid_x", "online", &[("base-a", true)]);
+        let add = json!({ "method": "bdev_raid_add_base_bdev",
+                          "params": { "raid_bdev": "raid_x", "base_bdev": "base-b" } });
+        let err = rpc.spdk_rpc("consumer", &add).await.unwrap_err();
+        assert!(err.to_string().contains("Code=-22"), "{err}");
+        rpc.seed_raid("consumer", "raid_y", "online", &[("base-a", true), ("", false)]);
+        let add = json!({ "method": "bdev_raid_add_base_bdev",
+                          "params": { "raid_bdev": "raid_y", "base_bdev": "base-b" } });
+        rpc.spdk_rpc("consumer", &add).await.unwrap();
+        let w = rpc.world.lock().unwrap();
+        let y = w.raids["consumer"].iter().find(|r| r["name"] == "raid_y").unwrap();
+        assert_eq!(y["base_bdevs_list"][1]["name"], "base-b", "the empty slot is filled in place");
+        assert_eq!(y["base_bdevs_list"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_slot_is_a_null_name_and_a_null_uuid() {
+        let raid = |slots: Value| json!({ "base_bdevs_list": slots });
+        let zero = "00000000-0000-0000-0000-000000000000";
+        assert!(raid_has_empty_slot(&raid(json!([
+            { "name": "a", "uuid": "11111111-2222-3333-4444-555555555555", "is_configured": true },
+            { "name": Value::Null, "uuid": zero, "is_configured": false }
+        ]))));
+        // The double's shape for a removed member (uuid null).
+        assert!(raid_has_empty_slot(&raid(json!([{ "name": Value::Null, "uuid": Value::Null }]))));
+        // Every slot named: no room.
+        assert!(!raid_has_empty_slot(&raid(json!([
+            { "name": "a", "uuid": "11111111-2222-3333-4444-555555555555", "is_configured": true },
+            { "name": "b", "uuid": "66666666-2222-3333-4444-555555555555", "is_configured": true }
+        ]))));
+        // A named slot not configured (a member being removed, or one a
+        // CONFIGURING raid waits for) is not empty: SPDK's search skips it.
+        assert!(!raid_has_empty_slot(&raid(json!([
+            { "name": "b", "uuid": zero, "is_configured": false }
+        ]))));
+        // A nameless slot that keeps its uuid (CONFIGURING keeps it for its
+        // member) is not empty either.
+        assert!(!raid_has_empty_slot(&raid(json!([
+            { "name": Value::Null, "uuid": "66666666-2222-3333-4444-555555555555", "is_configured": false }
+        ]))));
+        assert!(!raid_has_empty_slot(&json!({})));
+    }
+
+    /// An add that landed despite its error leaves the base NAMED in the
+    /// raid: the unwind must not pull the controller from under it.
+    #[tokio::test]
+    async fn the_unwind_keeps_a_consumer_controller_a_raid_names() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.world.lock().unwrap().raids.clear();
+        let expected = expected_remote_base_bdev(&sid(VOL), 1);
+        rpc.seed_raid(
+            "consumer",
+            &format!("raid_{}", VOL),
+            "online",
+            &[(&expected_remote_base_bdev(&sid(VOL), 0), true), ("", false), (&expected, false)],
+        );
+        rpc.fail("consumer", "bdev_raid_add_base_bdev", "Code=-110 timed out");
+        let store = FakeStore::new(stale_b_record());
+
+        hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap_err();
+        // Prestage attached it; a detach after that would have removed it.
+        let ctrl = expected.strip_suffix("n1").unwrap().to_string();
+        assert!(rpc.world.lock().unwrap().controllers.contains_key(&("consumer".into(), ctrl)));
     }
 
     #[tokio::test]
@@ -6455,6 +6935,95 @@ mod tests {
         assert_eq!(store.events(), vec!["HotRejoinDemoted"]);
     }
 
+    /// gate167 (2026-12-11): the window committed, its inline localization
+    /// failed (the copy source's spdk_tgt was killed), and the owner
+    /// returned. The owner must hand the rejoin to the reconciler: marker
+    /// kept, clock dropped.
+    #[tokio::test]
+    async fn window_hands_off_when_inline_localization_fails() {
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        // The esnap window itself copies nothing; the first shallow copy is
+        // localization's backfill from the survivor.
+        rpc.fail("node-a", "bdev_lvol_start_shallow_copy", "source spdk_tgt restarting");
+        let store = FakeStore::new(stale_b_record());
+
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, HotRejoinOutcome::Rejoined { localized: false, .. }),
+            "got {:?}",
+            out
+        );
+        let ef = epoch_name(VOL, 3);
+        assert!(
+            store.ops.lock().unwrap().contains(&format!("hr_handoff:{}", ef)),
+            "the owner hands off: {:?}",
+            store.ops.lock().unwrap()
+        );
+        let rec = store.record();
+        let b = rec.get("uuid-b").unwrap();
+        assert_eq!(b.sync_state, SyncState::Standby, "committed: a standby, not stale");
+        assert_eq!(b.hot_rejoin.as_deref(), Some(ef.as_str()), "the marker stays");
+        assert!(b.hot_rejoin_at.is_none(), "the clock goes (the flip stamped one)");
+    }
+
+    /// The reconcile half: a committed rejoin whose leg is gone and whose
+    /// marker is YOUNG (the flip just stamped it) is left alone for the F50
+    /// grace (the control), but once its owner handed it off, the same
+    /// state demotes at once.
+    #[tokio::test]
+    async fn reconcile_takes_a_handed_off_rejoin_inside_the_grace() {
+        let young = || {
+            let mut record = stale_b_record();
+            let now = crate::replica_sync::now_rfc3339();
+            record.mark_hot_rejoin_intent("uuid-b", &epoch_name(VOL, 3), &now);
+            record.mark_hot_rejoined(
+                "uuid-b",
+                &epoch_name(VOL, 3),
+                &["uuid-a".into()],
+                "uuid-head",
+                &now,
+            );
+            record
+        };
+        let head = format!("lvs_node-b/vol_{}_replica_1_hr", VOL);
+
+        // Control: young clock, no hand-off — the grace holds it.
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.seed_lvol("node-b", "lvs_node-b", &format!("vol_{}_replica_1_hr", VOL), "uuid-head");
+        let record = young();
+        assert!(record.get("uuid-b").unwrap().hot_rejoin_at.is_some());
+        let store = FakeStore::new(record.clone());
+        reconcile_marked(
+            &rpc, &store, VOL, &record, &replicas2(), Some("consumer"), &catchup_cfg(),
+        )
+        .await;
+        assert!(store.events().is_empty(), "inside the grace: untouched");
+        assert!(rpc.has_bdev("node-b", &head));
+        assert_eq!(store.record().get("uuid-b").unwrap().sync_state, SyncState::Standby);
+
+        // Handed off: the same young state demotes on this tick.
+        let rpc = FakeRpc::new();
+        staged_world(&rpc);
+        rpc.seed_lvol("node-b", "lvs_node-b", &format!("vol_{}_replica_1_hr", VOL), "uuid-head");
+        let mut record = young();
+        assert!(record.hand_off_hot_rejoin("uuid-b", &epoch_name(VOL, 3)));
+        let store = FakeStore::new(record.clone());
+        reconcile_marked(
+            &rpc, &store, VOL, &record, &replicas2(), Some("consumer"), &catchup_cfg(),
+        )
+        .await;
+        let rec = store.record();
+        let b = rec.get("uuid-b").unwrap();
+        assert_eq!(b.sync_state, SyncState::Stale);
+        assert!(b.hot_rejoin.is_none());
+        assert!(!rpc.has_bdev("node-b", &head));
+        assert_eq!(store.events(), vec!["HotRejoinDemoted"]);
+    }
+
     // -- Name/shape tests -------------------------------------------------------
 
     #[test]
@@ -6498,7 +7067,7 @@ mod tests {
             volume_id: VOL.to_string(),
             record,
             consumer: Some("consumer".to_string()),
-            rwx: false,
+            nfs_shared: false,
             nfs_backing: false,
             rwo_bounce_enabled: false,
             hot_rejoin_disabled: false,
@@ -6642,14 +7211,14 @@ mod tests {
         // RWX parent, S2 default: in-place admission — the window runs on
         // the NFS server's node like any consumer.
         let mut v = hr_view(standby_b_record());
-        v.rwx = true;
+        v.nfs_shared = true;
         assert_eq!(plan_hot_rejoin(&v, &cfg), HotRejoinDecision::Rejoin);
 
-        // The FLINT_RWX_INPLACE_ADMISSION kill switch returns RWX to the
-        // Tier-1 bounce.
+        // The FLINT_RWX_INPLACE_ADMISSION kill switch returns an NFS-shared
+        // volume (RWX or ROX) to the Tier-1 bounce.
         let mut off = cfg.clone();
         off.rwx_inplace = false;
-        assert!(matches!(plan_hot_rejoin(&v, &off), HotRejoinDecision::Wait(r) if r.contains("RWX")));
+        assert!(matches!(plan_hot_rejoin(&v, &off), HotRejoinDecision::Wait(r) if r.contains("NFS-shared volume")));
 
         // The surgical opt-out.
         let mut v = hr_view(standby_b_record());

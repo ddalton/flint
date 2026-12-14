@@ -47,23 +47,19 @@ mount and staging directories). `summary.txt` collects one line per pass.
 `coshim` is test tooling only: it is not part of the driver, the image or
 the chart, and the driver does not know it exists.
 
-## Known failures (2026-10-28, after the csi-sanity fixes)
+## Known failures (2026-12-10)
 
 - raw: every spec that creates a volume, by the name limit above.
 - shim: CreateSnapshot with an existing name and a different source volume
   answers OK, where the spec wants ALREADY_EXISTS. Snapshot names embed
   the source volume, so a collision across sources is never seen;
   Kubernetes names snapshots `snapshot-<uid>` and never sends one.
-- shim-r3: cloning a replicated volume answers FAILED_PRECONDITION, by
-  design until the clone path supports replicated sources (snapshot and
-  restore does).
-- shim-r3, two specs: ControllerExpand of a replicated volume that was
-  never staged answers UNAVAILABLE ("no replica sync record"): the
-  expansion guard refuses without a record proving every leg holds the
-  acknowledged history, and a never-assembled volume has none yet. Both
-  `ExpandVolume should work` and `NodeExpandVolume should work if
-  node-expand is called after node-publish` hit it: the second calls
-  ControllerExpand right after CreateVolume, before it stages.
+
+Fixed 2026-12-10, listed until then: shim-r3 refused to clone a
+replicated volume (FAILED_PRECONDITION), and answered UNAVAILABLE to
+ControllerExpand of a replicated volume that was never staged
+(`ExpandVolume should work` and `NodeExpandVolume should work if
+node-expand is called after node-publish`).
 
 ## Traps the rig works around
 
