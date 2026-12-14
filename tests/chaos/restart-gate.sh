@@ -34,6 +34,12 @@
 # this checkout (flint-csi-driver-chart/), packaged. Its chart version must be
 # <version>. GATE_UPGRADE_ARGS is added to the helm upgrade (a release
 # candidate's image tags, e.g. "--set images.flintCsiDriver.tag=1.68.0-rc1").
+# GATE_UPGRADE_MODE=converge runs drill U in its converge mode (the roller rolls
+# the consumer's node itself; drills/drill-upgrade.sh, MODES): it sets
+# maintenance.drainRoll.rollConsumerNodes and maintenance.bootRepair.enabled for
+# the upgrade, so every later stage runs with both on. Drill U applies the
+# converge criteria whenever the candidate renders the setting, so a --set in
+# GATE_UPGRADE_ARGS does the same. GATE_UPGRADE_PAUSE_MAX sets its pause bound.
 # GATE_UPGRADE=skip waives stage 0, and the gate record says so.
 #
 # Does, in order (each drill's own verdict decides; no stage is skipped):
@@ -262,9 +268,10 @@ elif [ "$(helm show chart "$PKG" 2>/dev/null | awk '/^version:/{print $2; exit}'
   fail "UPGRADE: the candidate chart $(basename "$PKG") is not chart version $VERSION"
 else
   [ "$FROM" = "$PREV" ] || log "UPGRADE: note: from $FROM, not from the newest gated release ${PREV:-none}"
-  log "UPGRADE: RWO harness up (flint-r3) on $FROM; candidate $(basename "$PKG") ${GATE_UPGRADE_ARGS:-}"
+  log "UPGRADE: RWO harness up (flint-r3) on $FROM; candidate $(basename "$PKG") ${GATE_UPGRADE_ARGS:-}; drill U mode ${GATE_UPGRADE_MODE:-relocate}"
   if ( cd "$HERE" && SC=flint-r3 MODE=RWO ./deploy-harness.sh up && ./baseline.sh capture ) >> "$OUT/drills.log" 2>&1; then
     rwo_drill U env UPGRADE_CHART="$PKG" UPGRADE_FROM="$FROM" UPGRADE_TO="$VERSION" UPGRADE_ARGS="${GATE_UPGRADE_ARGS:-}" \
+      UPGRADE_MODE="${GATE_UPGRADE_MODE:-relocate}" PAUSE_MAX="${GATE_UPGRADE_PAUSE_MAX:-120}" \
       ./drills/drill-upgrade.sh "$OUT/U"
     echo "from $FROM: $(tail -1 "$OUT/U/log" 2>/dev/null | cut -d' ' -f2-)" > "$OUT/upgrade-line"
     in_sync_or_fail U

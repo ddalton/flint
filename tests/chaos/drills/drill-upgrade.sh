@@ -55,18 +55,65 @@
 # without the drain or the barrier (the landmine maint_roll.rs exists for). Everything else runs
 # as above, and the drill must FAIL on its redundancy or workload checks. A control that passes
 # means those checks cannot see what the roller prevents. The gate never sets it.
+#
+# MODES. UPGRADE_MODE=relocate (the default) is the drill above. UPGRADE_MODE=converge adds
+# --set maintenance.drainRoll.rollConsumerNodes=true --set maintenance.bootRepair.enabled=true
+# (spdk-csi-driver/docs/roll-consumer-nodes.md): the roller rolls pg-0's node itself, after every
+# other node, and the new node agent rebuilds the raid as soon as it starts. The criteria follow
+# the DEPLOYED setting, not the variable: when the candidate's controller renders
+# FLINT_MAINT_ROLL_CONSUMER_NODES (say, a gate run with the --set in GATE_UPGRADE_ARGS), the
+# converge criteria apply whatever UPGRADE_MODE says. In place of "relocation" they are:
+#     no refusal  END=full; no MaintenanceNodeRefused event and no "roll refuses" log line; the
+#                 roller logged "rolling a consumer node" for pg-0's node, and no other node's
+#                 pod was deleted after it (consumer nodes go last)
+#     no loop     no node abandoned ("abandoning a drained node"); no node had two pods deleted;
+#                 every csi-node pod's node rolled
+#     in place    pg-0 never moved: same node, same pod uid, no restart
+#     barrier     the last sample in the 20 s before pg-0's node's delete reads 3 in_sync and
+#                 base=3/3 (the pause starts with every copy in sync)
+#     no copy     from that delete to the end, every sample reads 3 in_sync and a raid that is
+#      lost       either gone (none) or whole (base=3/3). A 2-of-3 raid there would be the
+#                 degradable assembly, which the boot repair never builds
+#     boot repair the new pod on pg-0's node logged "Boot repair succeeded" for the volume, and
+#                 the detector's "In-place repair succeeded" did not appear for it
+#     pause       the longest gap between acked commits from 5 s before that delete to the end
+#                 is at most PAUSE_MAX (120 s), and so is the whole campaign's. Why 120 and not
+#                 150: the detector's repair cannot land sooner than about 130 s after the agent
+#                 starts (two 60 s strikes, the first tick skipped; 2.11 in the 1.67.0 gate:
+#                 130 s, a 138 s pause), so 150 s would pass without the boot repair. Within
+#                 120 s, pod restart and image pull included, only the boot repair is fast enough.
+#                 The summary breaks the pause down: delete -> agent start -> boot repair ->
+#                 first commit after the gap.
+# THE CONVERGE CONTROL. UPGRADE_CONTROL=no-boot-repair (converge only) sets bootRepair.enabled=
+# false: the consumer node rolls and the detector's two strikes repair it. It must FAIL on the
+# pause; its last log line before the verdict says whether the pause check failed. A control
+# whose pause passes means the bound cannot tell the boot repair from the detector.
 # Exit 0 PASS, 1 FAIL or INVALID. Last line: "DRILL-UPGRADE PASS|FAIL|INVALID <numbers>".
 set -u
 OUT=${1:?usage: drill-upgrade.sh <out-dir>}; mkdir -p "$OUT"
 : "${UPGRADE_CHART:?UPGRADE_CHART=<chart .tgz>}" "${UPGRADE_FROM:?UPGRADE_FROM=<version>}" "${UPGRADE_TO:?UPGRADE_TO=<version>}"
 UPGRADE_ARGS=${UPGRADE_ARGS:-}
 CONTROL=${UPGRADE_CONTROL:-}
+MODE=${UPGRADE_MODE:-relocate}
+case "$MODE" in
+  relocate|converge) ;;
+  *) echo "UPGRADE_MODE=$MODE: relocate or converge" >&2; exit 1 ;;
+esac
 case "$CONTROL" in
   "") ;;
-  roller-off) UPGRADE_ARGS="$UPGRADE_ARGS --set maintenance.drainRoll.enabled=false" ;;
-  *) echo "UPGRADE_CONTROL=$CONTROL: only roller-off is known" >&2; exit 1 ;;
+  roller-off)
+    [ "$MODE" = relocate ] || { echo "UPGRADE_CONTROL=roller-off is a relocate-mode control" >&2; exit 1; }
+    UPGRADE_ARGS="$UPGRADE_ARGS --set maintenance.drainRoll.enabled=false" ;;
+  no-boot-repair)
+    [ "$MODE" = converge ] || { echo "UPGRADE_CONTROL=no-boot-repair needs UPGRADE_MODE=converge" >&2; exit 1; } ;;
+  *) echo "UPGRADE_CONTROL=$CONTROL: roller-off or no-boot-repair" >&2; exit 1 ;;
 esac
+if [ "$MODE" = converge ]; then
+  BR=true; [ "$CONTROL" = no-boot-repair ] && BR=false
+  UPGRADE_ARGS="$UPGRADE_ARGS --set maintenance.drainRoll.rollConsumerNodes=true --set maintenance.bootRepair.enabled=$BR"
+fi
 ROLL_BUDGET=${ROLL_BUDGET:-2400} MOVE_BUDGET=${MOVE_BUDGET:-600} CONVERGE_BUDGET=${CONVERGE_BUDGET:-1500} INSYNC_MAX=${INSYNC_MAX:-900}
+PAUSE_MAX=${PAUSE_MAX:-120}
 export RESULTS=${RESULTS:-$OUT/results.csv} ARTIFACTS=${ARTIFACTS:-$OUT/artifacts} BASELINE_DIR=${BASELINE_DIR:-$OUT/baseline}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HERE" || exit 1
@@ -166,6 +213,95 @@ ack_age() {
     < /dev/null 2>/dev/null | awk '{print $2}')
   [ -n "$last" ] && echo $(( $(epoch) - last )) || echo -1
 }
+on_off() {  # the settings' parse rule (maint_roll.rs, cutover.rs): enabled, true or 1, any case, is on
+  case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in enabled|true|1) echo on ;; *) echo off ;; esac
+}
+consumer_roll_setting() {  # FLINT_MAINT_ROLL_CONSUMER_NODES in the controller's template: on|off
+  on_off "$(kubectl -n "$DRIVER_NS" get deploy flint-csi-controller -o json 2>/dev/null \
+    | jq -r '[.spec.template.spec.containers[] | select(.name == "flint-csi-controller") | .env[]?
+             | select(.name == "FLINT_MAINT_ROLL_CONSUMER_NODES") | .value] | first // ""')"
+}
+boot_repair_setting() {  # FLINT_DATA_PATH_BOOT_REPAIR in any container of the csi-node template: on|off
+  on_off "$(kubectl -n "$DRIVER_NS" get ds flint-csi-node -o json 2>/dev/null \
+    | jq -r '[(.spec.template.spec.initContainers // []) + .spec.template.spec.containers | .[] | .env[]?
+             | select(.name == "FLINT_DATA_PATH_BOOT_REPAIR") | .value] | first // ""')"
+}
+ts_epoch() {  # RFC 3339 times on stdin (kubectl --timestamps, pod status), one per line -> epoch seconds
+  python3 -c '
+import sys, re, datetime
+for l in sys.stdin:
+    t = l.strip().replace("Z", "+00:00")
+    if not t:
+        continue
+    m = re.match(r"^([^.]*\.)(\d+)(.*)$", t)   # nanoseconds: datetime keeps six digits
+    if m:
+        t = m.group(1) + m.group(2)[:6].ljust(6, "0") + m.group(3)
+    try:
+        print(int(datetime.datetime.fromisoformat(t).timestamp()))
+    except ValueError:
+        print("-")
+'
+}
+roll_report() {  # <controller log, kubectl --timestamps> <consumer node>: what the roller did, key=value lines
+  python3 - "$1" "$2" <<'PY'
+import sys, re, datetime
+log, consumer = sys.argv[1], sys.argv[2]
+def ep(t):
+    t = t.replace("Z", "+00:00")
+    m = re.match(r"^([^.]*\.)(\d+)(.*)$", t)
+    if m:
+        t = m.group(1) + m.group(2)[:6].ljust(6, "0") + m.group(3)
+    return int(datetime.datetime.fromisoformat(t).timestamp())
+deletes, abandons, refusals = [], [], 0
+for line in open(log, errors="replace"):
+    ts, _, body = line.partition(" ")
+    if "[MAINT]" not in body:
+        continue
+    try:
+        t = ep(ts)
+    except ValueError:
+        continue
+    node = re.search(r"\bnode=(\S+)", body)
+    pod = re.search(r"\bpod=(\S+)", body)
+    if "deleting csi-node pod" in body or "rolling a consumer node" in body:
+        if node and pod:
+            deletes.append((t, node.group(1), pod.group(1), "rolling a consumer node" in body))
+    elif "abandoning a drained node" in body:
+        abandons.append(node.group(1) if node else "?")
+    elif "roll refuses" in body:
+        refusals += 1
+pods = {}
+for t, n, p, c in deletes:
+    pods.setdefault(n, set()).add(p)   # a delete retried after a failed tick names the same pod
+cdel = [t for t, n, p, c in deletes if n == consumer and c]
+plain = [t for t, n, p, c in deletes if n == consumer and not c]
+later = [n for t, n, p, c in deletes if cdel and n != consumer and t > min(cdel)]
+print("cdel=%s" % (min(cdel) if cdel else "-"))
+print("cplain=%d" % len(plain))
+print("after=%s" % (",".join(sorted(set(later))) or "-"))
+print("rolled=%d" % len(pods))
+print("nodes=%s" % (",".join(sorted(pods)) or "-"))
+print("twice=%s" % (",".join("%s:%d" % (n, len(s)) for n, s in sorted(pods.items()) if len(s) > 1) or "-"))
+print("abandons=%d" % len(abandons))
+print("abandoned=%s" % (",".join(sorted(set(abandons))) or "-"))
+print("refusals=%d" % refusals)
+PY
+}
+kv() { sed -n "s/^$1=//p" "$2" | head -1; }  # <key> <file of key=value lines>
+stall_window() {  # <t_start> <t_end>: "<gap> <from> <to> <acks>", the longest gap between acked commits
+  # in the window, its two ends counted too: a pause that began before t_start or had not ended by
+  # t_end is not missed (lib.sh's max_stall_* measure only between acks)
+  kubectl exec -n "$NS" "$(load_pod)" -- sh -c "awk -v a=$1 -v b=$2 '\$2>=a && \$2<=b' /acked/acked.log" \
+    < /dev/null 2>/dev/null \
+    | awk -v a="$1" -v b="$2" '
+        { g = $2 - (NR == 1 ? a : prev); if (g > max) { max = g; from = (NR == 1 ? a : prev); to = $2 }; prev = $2 }
+        END { if (NR) { g = b - prev; if (g > max) { max = g; from = prev; to = b } }; print max + 0, from + 0, to + 0, NR + 0 }'
+}
+agent_started() {  # <pod>: epoch of the latest start among its node-agent containers, or "-"
+  kubectl -n "$DRIVER_NS" get pod "$1" -o json 2>/dev/null \
+    | jq -r '[.status.containerStatuses[]? | select(.name == "flint-csi-driver" or .name == "node-agent")
+             | .state.running.startedAt // empty] | max // empty' | ts_epoch | head -1 | grep . || echo -
+}
 
 # ---- preconditions
 PV=$(pg_pv); CONSUMER=$(pg_node)
@@ -229,6 +365,21 @@ fi
 if [ -z "$NEW_HASH" ] || [ "$NEW_HASH" = "$PRE_HASH" ]; then
   bad "the csi-node template did not change (revision ${NEW_HASH:-none}): this upgrade exercised no roll"; ROLL=no
 fi
+# Which criteria apply is read off the cluster (see MODES).
+CR=$(consumer_roll_setting); BRS=$(boot_repair_setting); CONVERGE=no
+say "deployed: rollConsumerNodes=$CR bootRepair=$BRS (UPGRADE_MODE=$MODE)"
+if [ "$CR" = on ]; then
+  CONVERGE=yes
+  [ "$MODE" = converge ] || say "the candidate rolls consumer nodes (FLINT_MAINT_ROLL_CONSUMER_NODES rendered): the converge criteria apply"
+elif [ "$MODE" = converge ]; then
+  bad "UPGRADE_MODE=converge, but the candidate's controller does not render FLINT_MAINT_ROLL_CONSUMER_NODES: the chart has no such setting, or the --set did not take"
+fi
+if [ "$CONTROL" = no-boot-repair ]; then
+  [ "$BRS" = off ] || bad "CONTROL no-boot-repair, but the csi-node template renders FLINT_DATA_PATH_BOOT_REPAIR: the control is in the wrong configuration"
+  say "CONTROL no-boot-repair: pg-0's node rolls and the detector's two strikes repair it; this run must FAIL on the pause"
+elif [ $CONVERGE = yes ] && [ "$BRS" != on ]; then
+  bad "the consumer node rolls without the boot repair (FLINT_DATA_PATH_BOOT_REPAIR not rendered): its pause is the detector's two minutes"
+fi
 
 # ---- the campaign: every pod but pg-0's node's on the new revision, Ready
 END=""; T_CAMPAIGN=-1; REFUSED_NODE=""
@@ -242,6 +393,11 @@ if [ $ROLL = yes ] && [ $T_UP -ge 0 ]; then
     if [ -n "$old" ] && [ -z "$old_other" ] && [ -z "$unready" ] && [ "$(refusals_since "$T0")" -gt 0 ] 2>/dev/null; then
       END=refused; REFUSED_NODE=$c; break
     fi
+    # Converge: any refusal is a failure, and not every cause raises the event (a node abandoned
+    # MAX_ABANDONS times is only logged). Stop on the log line instead of waiting out ROLL_BUDGET.
+    if [ $CONVERGE = yes ] && [ $(( i % 6 )) = 0 ] && ctrl_log_since "$T0" | grep -q 'roll refuses'; then
+      END=refused-log; break
+    fi
     [ $(( i % 30 )) = 0 ] && say "campaign +$(( $(epoch) - T0 ))s: on the earlier revision: $(printf '%s\n' "$old" | awk 'NF{print $1}' | tr '\n' ' ')"
     sleep 10
   done
@@ -250,8 +406,11 @@ if [ $ROLL = yes ] && [ $T_UP -ge 0 ]; then
   case $END in
     full)    say "campaign converged at +${T_CAMPAIGN}s: every csi-node pod on $NEW_HASH, no refusal" ;;
     refused) say "campaign at +${T_CAMPAIGN}s: every pod but $REFUSED_NODE's on $NEW_HASH; the roller refused $REFUSED_NODE" ;;
+    refused-log) bad "campaign at +${T_CAMPAIGN}s: the roller refused a node with rollConsumerNodes on: $(ctrl_log_since "$T0" | grep 'roll refuses' | tail -1 | sed 's/^[^[]*//' | cut -c1-220)" ;;
     *)       bad "campaign: not converged after ${ROLL_BUDGET}s (on the earlier revision: $(printf '%s\n' "$old" | awk 'NF{print $1}' | tr '\n' ' '); not Ready: $(printf '%s\n' "$unready" | awk 'NF{print $1}' | tr '\n' ' '))" ;;
   esac
+  [ $CONVERGE = yes ] && [ "$END" = refused ] \
+    && bad "the roller refused $REFUSED_NODE with rollConsumerNodes on (MaintenanceNodeRefused): $(ctrl_log_since "$T0" | grep 'roll refuses' | tail -1 | sed 's/^[^[]*//' | cut -c1-220)"
 fi
 
 # ---- a refusal must be announced; then the operator step it asks for
@@ -342,9 +501,90 @@ kubectl get events -A -o json 2>/dev/null | jq -r --arg t "$(rfc3339 "$T0")" \
   '.items[] | select((.lastTimestamp // .eventTime // "") >= $t) | select(.reason | test("^Maintenance|HotRejoin|Catchup|Replica"))
    | [(.lastTimestamp // .eventTime), .reason, .involvedObject.name, (.message | .[0:160])] | @tsv' | sort > "$OUT/events.tsv"
 DRAINS=$(grep -c 'Leg drained from serving raid' "$OUT/controller-maint.log")
-ROLLED=$(grep -c 'deleting csi-node pod' "$OUT/controller-maint.log")
+ROLLED=$(grep -c -E 'deleting csi-node pod|rolling a consumer node' "$OUT/controller-maint.log")
 
-NUM="${CONTROL:+control=$CONTROL }from=$UPGRADE_FROM to=$UPGRADE_TO end=${END:-none} refused=${REFUSED_NODE:-none} moved_to=${MOVED_TO:-none} helm=+${T_UP}s campaign=+${T_CAMPAIGN}s move=${T_MOVE}s converged=+${T_FULL}s in_sync=+${T_INSYNC}s drains=$DRAINS rolled=$ROLLED min_in_sync=$MIN_SYNC unfenced=$UNFENCED samples=$NSAMP stall=${STALL}s"
+# ---- converge: pg-0's node rolled in place (see MODES)
+PAUSE=-1; R_AGENT=-; R_BR=-; R_BACK=-; R_DT=-
+isnum() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }  # a non-negative integer
+if [ $CONVERGE = yes ] && [ "$END" = full ]; then
+  RR=$OUT/roll-report.txt
+  roll_report "$OUT/controller.log" "$PRE_NODE" > "$RR"
+  say "roller: $(tr '\n' ' ' < "$RR")"
+  N_EV=$(refusals_since "$T0")
+  [ "${N_EV:-0}" = 0 ] && [ "$(kv refusals "$RR")" = 0 ] \
+    || bad "no refusal: ${N_EV:-?} MaintenanceNodeRefused event(s), $(kv refusals "$RR") 'roll refuses' log line(s)"
+  [ "$(kv abandons "$RR")" = 0 ] || bad "no loop: the roller abandoned $(kv abandoned "$RR") ($(kv abandons "$RR") time(s)) with pg-0 never moving"
+  [ "$(kv twice "$RR")" = - ] || bad "no loop: more than one pod deleted on a node in one campaign: $(kv twice "$RR")"
+  [ "$(kv rolled "$RR")" = "$N_NODES" ] || bad "the roller deleted pods on $(kv rolled "$RR") of $N_NODES nodes ($(kv nodes "$RR"))"
+  [ "$CONS_END" = "$PRE_NODE" ] && [ "$(pg_uid)" = "$PRE_UID" ] \
+    || bad "in place: pg-0 moved or was replaced ($PRE_NODE -> ${CONS_END:-none}, uid $PRE_UID -> $(pg_uid))"
+  T_CDEL=$(kv cdel "$RR")
+  if ! isnum "$T_CDEL"; then
+    bad "no refusal: no 'rolling a consumer node' line for $PRE_NODE: the roller did not roll pg-0's node itself ($(kv cplain "$RR") plain delete line(s) name it)"
+  else
+    R_CDEL=$(( T_CDEL - T0 ))
+    say "the roller rolled pg-0's node $PRE_NODE at +${R_CDEL}s"
+    [ "$(kv after "$RR")" = - ] || bad "order: pods on $(kv after "$RR") were deleted after pg-0's node's (consumer nodes go last)"
+    BS=$(awk -F'\t' -v c="$R_CDEL" 'NR > 1 && $1 < c && $1 >= c - 20' "$SAMP" | tail -1)
+    if [ -z "$BS" ]; then
+      bad "barrier: no sample in the 20 s before pg-0's node's delete: the barrier is unobserved"
+    elif printf '%s\n' "$BS" | awk -F'\t' '$5 == "3" && $3 == "base=3/3" {f = 1} END {exit !f}'; then
+      say "barrier: the last sample before the delete (+$(printf '%s' "$BS" | cut -f1)s) reads in_sync 3, base=3/3"
+    else
+      bad "barrier: the last sample before pg-0's node's delete reads in_sync $(printf '%s' "$BS" | cut -f5), $(printf '%s' "$BS" | cut -f3): the pause began short of full redundancy"
+    fi
+    NA=$(awk -F'\t' -v c="$R_CDEL" 'NR > 1 && $1 >= c && $5 ~ /^[0-9]+$/' "$SAMP" | wc -l | tr -d ' ')
+    awk -F'\t' -v c="$R_CDEL" 'NR > 1 && $1 >= c && (($5 ~ /^[0-9]+$/ && $5 != 3) || ($3 != "none" && $3 != "base=3/3"))' \
+      "$SAMP" > "$OUT/lost-after-delete.tsv"
+    if [ "${NA:-0}" -lt 5 ]; then
+      bad "no copy lost: only ${NA:-0} readable samples after pg-0's node's delete"
+    elif [ -s "$OUT/lost-after-delete.tsv" ]; then
+      bad "no copy lost: $(wc -l < "$OUT/lost-after-delete.tsv" | tr -d ' ') sample(s) after pg-0's node's delete read fewer than 3 in_sync or a partial raid, first: $(head -1 "$OUT/lost-after-delete.tsv" | tr '\t' ' ') (lost-after-delete.tsv)"
+    else
+      say "no copy lost: $NA samples after the delete, each 3 in_sync with the raid gone or base=3/3"
+    fi
+    AP=$(csi_node_pod "$PRE_NODE")
+    kubectl logs -n "$DRIVER_NS" "$AP" --all-containers --timestamps --tail=-1 2>/dev/null | deansi > "$OUT/agent-$PRE_NODE.log"
+    BRL=$(grep 'Boot repair succeeded' "$OUT/agent-$PRE_NODE.log" | grep -F "volume_id=$PV" | head -1)
+    DTL=$(grep 'In-place repair succeeded' "$OUT/agent-$PRE_NODE.log" | grep -F "volume_id=$PV" | head -1)
+    T_AG=$(agent_started "$AP"); isnum "$T_AG" && R_AGENT=$(( T_AG - T_CDEL ))
+    T_BR=$(printf '%s\n' "$BRL" | awk 'NF {print $1}' | ts_epoch); isnum "$T_BR" && R_BR=$(( T_BR - T_CDEL ))
+    T_DT=$(printf '%s\n' "$DTL" | awk 'NF {print $1}' | ts_epoch); isnum "$T_DT" && R_DT=$(( T_DT - T_CDEL ))
+    if [ "$CONTROL" = no-boot-repair ]; then
+      say "CONTROL: $PV repaired by $( [ -n "$DTL" ] && echo "the detector at +${R_DT}s" || echo "neither path, per $AP's log")"
+    else
+      [ -n "$BRL" ] && say "boot repair: $PV rebuilt at +${R_BR}s after the delete (agent up at +${R_AGENT}s)" \
+        || bad "boot repair: no 'Boot repair succeeded' for $PV in $AP's log (agent-$PRE_NODE.log)"
+      [ -z "$DTL" ] || bad "boot repair: the detector repaired $PV at +${R_DT}s: the boot repair left it to the two-strike path"
+    fi
+    read -r PAUSE P_FROM P_TO P_N <<EOF
+$(stall_window $(( T_CDEL - 5 )) "$(epoch)")
+EOF
+    if ! isnum "${P_N:-}" || [ "$P_N" -lt 2 ]; then
+      PAUSE=-1; bad "pause: ${P_N:-no} acked commit(s) read from 5 s before the delete on: the pause is unmeasured"
+    else
+      R_BACK=$(( P_TO - T_CDEL ))
+      if [ "$PAUSE" -le "$PAUSE_MAX" ]; then
+        say "pause: ${PAUSE}s (bound ${PAUSE_MAX}s): delete +0, agent up +${R_AGENT}s, boot repair +${R_BR}s, first commit after the gap +${R_BACK}s"
+      else
+        bad "pause: ${PAUSE}s, over PAUSE_MAX=${PAUSE_MAX}s (delete +0, agent up +${R_AGENT}s, boot repair +${R_BR}s, detector +${R_DT}s, first commit after the gap +${R_BACK}s)"
+      fi
+    fi
+  fi
+  [ "${STALL:-0}" -le "$PAUSE_MAX" ] 2>/dev/null \
+    || bad "stall: the campaign's longest commit gap is ${STALL}s, over PAUSE_MAX=${PAUSE_MAX}s"
+elif [ $CONVERGE = yes ]; then
+  say "converge criteria not evaluated: the campaign ended ${END:-unconverged} (already a failed check)"
+fi
+if [ "$CONTROL" = no-boot-repair ]; then
+  case "$BAD" in
+    *"|pause:"*) say "CONTROL no-boot-repair: the pause check FAILED, as it must" ;;
+    *)           say "CONTROL no-boot-repair: the pause check PASSED: the bound cannot tell the boot repair from the detector" ;;
+  esac
+fi
+
+NUM="${CONTROL:+control=$CONTROL }mode=$( [ $CONVERGE = yes ] && echo converge || echo relocate ) from=$UPGRADE_FROM to=$UPGRADE_TO end=${END:-none} refused=${REFUSED_NODE:-none} moved_to=${MOVED_TO:-none} helm=+${T_UP}s campaign=+${T_CAMPAIGN}s move=${T_MOVE}s converged=+${T_FULL}s in_sync=+${T_INSYNC}s drains=$DRAINS rolled=$ROLLED min_in_sync=$MIN_SYNC unfenced=$UNFENCED samples=$NSAMP stall=${STALL}s"
+[ $CONVERGE = yes ] && NUM="$NUM pause=${PAUSE}s agent_up=+${R_AGENT}s boot_repair=+${R_BR}s detector=+${R_DT}s io_back=+${R_BACK}s"
 say "$NUM"
 EXPECT_RESCHEDULE=$ER READY_TIMEOUT=300 NOTES="upgrade $UPGRADE_FROM->$UPGRADE_TO end=${END:-none} converged=+${T_FULL}s stall=${STALL}s min_in_sync=$MIN_SYNC" \
   ./verify-drill.sh "$PHASE_LABEL" "$DRILL" "$T0" > "$OUT/verify.log" 2>&1

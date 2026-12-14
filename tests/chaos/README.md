@@ -31,6 +31,14 @@ documented operator step (move the consumer off that node) and requires the whol
 fleet on the candidate, never fewer than two of three legs in sync, and every
 acked commit present. `GATE_UPGRADE=skip` waives it, and the gate record says so.
 If the cluster is not wholly on the candidate afterwards, the gate stops.
+`GATE_UPGRADE_MODE=converge` runs it with the roller rolling the consumer's node
+itself (`maintenance.drainRoll.rollConsumerNodes` and `maintenance.bootRepair.enabled`
+on, `spdk-csi-driver/docs/roll-consumer-nodes.md`): no refusal and no operator step,
+no node rolled twice, the consumer never moved, every copy in sync from that node's
+delete on, the raid rebuilt by the boot repair, and its commit pause within 120 s
+(`GATE_UPGRADE_PAUSE_MAX`). The later stages then run with both settings on.
+`UPGRADE_CONTROL=no-boot-repair` (drill U alone) is that mode's control: it must
+fail on the pause.
 
 Then it runs `kernel-deadline-test.sh` (a same-node kernel controller waits out a
 target outage; the `ctrl_loss_tmo` backstop fails it; `delete_controller`
