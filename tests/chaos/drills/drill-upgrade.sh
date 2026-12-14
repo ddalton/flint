@@ -69,8 +69,12 @@
 #     no loop     no node abandoned ("abandoning a drained node"); no node had two pods deleted;
 #                 every csi-node pod's node rolled
 #     in place    pg-0 never moved: same node, same pod uid, no restart
-#     barrier     the last sample in the 20 s before pg-0's node's delete reads 3 in_sync and
-#                 base=3/3 (the pause starts with every copy in sync)
+#     barrier     at pg-0's node's pod delete the record read 3 in_sync, and the last sample in
+#                 the 20 s before it reads base=3/3 (the pause starts with every copy in sync).
+#                 The in_sync part comes from two watches, the PV's record and the csi-node pods,
+#                 ordered by resourceVersion (one etcd revision space): the 4.5 s sampler cannot
+#                 judge it, the roller acting about 1 s after the last replica went in_sync
+#                 (EC2 2026-12-14, the gate's stage 0: the sample before the delete read 2)
 #     no copy     from that delete to the end, every sample reads 3 in_sync and a raid that is
 #      lost       either gone (none) or whole (base=3/3). A 2-of-3 raid there would be the
 #                 degradable assembly, which the boot repair never builds
@@ -131,9 +135,11 @@ RELEASE=${RELEASE:-flint-csi}
 
 say() { echo "U $(date -u +%H:%M:%SZ) $*" | tee -a "$OUT/log"; }
 BAD=""; bad() { say "CHECK FAILED: $*"; BAD="$BAD|$*"; }
-SAMP_PID=""; CORDONED=""
+SAMP_PID=""; CORDONED=""; WATCH_PIDS=""
+kill_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
 cleanup() {
   [ -n "$SAMP_PID" ] && kill "$SAMP_PID" 2>/dev/null
+  for p in $WATCH_PIDS; do kill_tree "$p"; done
   [ -n "$CORDONED" ] && kubectl uncordon "$CORDONED" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -312,6 +318,42 @@ stall_window() {  # <t_start> <t_end>: "<gap> <from> <to> <acks> <open>", the lo
         END { o = b - a; if (NR) { o = b - prev; if (o > max) { max = o; from = prev; to = b } }
               print max + 0, from + 0, to + 0, NR + 0, o + 0 }'
 }
+barrier_at() {  # <pv-watch.log> <pod-watch.log> <pod>: "<rv of its delete> <in_sync then> <s it had been so> <record events before>"
+  # The delete is the first pod event with a deletionTimestamp; the record's state at it is the last
+  # PV event with a smaller resourceVersion. "- - - 0": no delete seen; "<rv> - - 0": no record before it
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys, json
+pvl, podl, pod = sys.argv[1:4]
+dl = None
+for l in open(podl, errors="replace"):
+    p = l.split()
+    if len(p) >= 5 and p[2] == pod:
+        try:
+            dl = (int(p[1]), float(p[0]))
+        except ValueError:
+            continue
+        break
+if dl is None:
+    print("- - - 0"); sys.exit()
+rows = []
+for l in open(pvl, errors="replace"):
+    p = l.rstrip("\n").split(" ", 2)
+    try:
+        t, rv = float(p[0]), int(p[1])
+        rs = json.loads(p[2]).get("replicas", []) if len(p) > 2 and p[2].strip() else []
+    except (ValueError, IndexError, AttributeError):
+        continue
+    rows.append((rv, t, sum(1 for r in rs if r.get("sync_state") == "in_sync")))
+n_at, run, nev = None, None, 0
+for rv, t, n in sorted(set(rows)):
+    if rv >= dl[0]:
+        break
+    if n != n_at:
+        run = t
+    n_at, nev = n, nev + 1
+print("%d - - 0" % dl[0] if n_at is None else "%d %d %.1f %d" % (dl[0], n_at, dl[1] - run, nev))
+PY
+}
 agent_started() {  # <pod>: epoch of the latest start among its node-agent containers, or "-"
   kubectl -n "$DRIVER_NS" get pod "$1" -o json 2>/dev/null \
     | jq -r '[.status.containerStatuses[]? | select(.name == "flint-csi-driver" or .name == "node-agent")
@@ -355,6 +397,20 @@ printf 't\tconsumer\tbase\tmarks\tin_sync\tpg_restarts\tack_age\n' > "$SAMP"
     sleep 3
   done ) &
 SAMP_PID=$!
+# the barrier's watches: every change of the PV's record and of a csi-node pod, each line the time
+# seen and its resourceVersion (barrier_at orders the two streams by it)
+stamp() { perl -MTime::HiRes=time -ne 'BEGIN { $| = 1 } printf "%.3f %s", time, $_'; }
+( while :; do
+    kubectl get pv "$PV" -w -o jsonpath='{.metadata.resourceVersion}{" "}{.metadata.annotations.disk\.chert\.us/replica-sync-state}{"\n"}' 2>/dev/null
+    sleep 1
+  done | stamp > "$OUT/pv-watch.log" ) &
+WATCH_PIDS="$!"
+( while :; do
+    kubectl get pods -n "$DRIVER_NS" -l app=flint-csi-node -w \
+      -o jsonpath='{.metadata.resourceVersion}{" "}{.metadata.name}{" "}{.spec.nodeName}{" "}{.metadata.deletionTimestamp}{"\n"}' 2>/dev/null
+    sleep 1
+  done | stamp > "$OUT/pod-watch.log" ) &
+WATCH_PIDS="$WATCH_PIDS $!"
 
 # ---- the upgrade
 say "helm upgrade $RELEASE $(basename "$UPGRADE_CHART") --reset-values ${VALUES_F:+-f values-from.yaml} $UPGRADE_ARGS"
@@ -503,6 +559,7 @@ if [ $CONVERGE = yes ] && [ "$END" = full ]; then
   fi
 fi
 kill "$SAMP_PID" 2>/dev/null; wait "$SAMP_PID" 2>/dev/null; SAMP_PID=""
+for p in $WATCH_PIDS; do kill_tree "$p"; done; WATCH_PIDS=""
 CONS_END=$(pg_node); BASE_END=$(raid_base "$CONS_END")
 [ "$BASE_END" = base=3/3 ] && say "composition on $CONS_END: $BASE_END" \
   || bad "composition on ${CONS_END:-none} at the end: $BASE_END, not base=3/3"
@@ -566,13 +623,24 @@ if [ $CONVERGE = yes ] && [ "$END" = full ]; then
     R_CDEL=$(( T_CDEL - T0 ))
     say "the roller rolled pg-0's node $PRE_NODE at +${R_CDEL}s"
     [ "$(kv after "$RR")" = - ] || bad "order: pods on $(kv after "$RR") were deleted after pg-0's node's (consumer nodes go last)"
+    CPOD=$(grep 'rolling a consumer node' "$OUT/controller.log" | grep -F "node=$PRE_NODE" | head -1 | sed -n 's/.* pod=\([^ ]*\).*/\1/p')
+    read -r B_RV B_N B_SINCE B_EV <<EOF
+$(barrier_at "$OUT/pv-watch.log" "$OUT/pod-watch.log" "${CPOD:-none}")
+EOF
+    if [ "${B_N:--}" = - ]; then
+      bad "barrier: unobserved: the watches saw no delete of ${CPOD:-pg-0's node's pod} (rv ${B_RV:--}) or no record before it (pod-watch.log, pv-watch.log)"
+    elif [ "$B_N" = 3 ]; then
+      say "barrier: at the delete of $CPOD (rv $B_RV) the record read 3 in_sync, so for ${B_SINCE}s ($B_EV record events before it)"
+    else
+      bad "barrier: at the delete of $CPOD (rv $B_RV) the record read $B_N in_sync, so for ${B_SINCE}s: the pause began short of full redundancy"
+    fi
     BS=$(awk -F'\t' -v c="$R_CDEL" 'NR > 1 && $1 < c && $1 >= c - 20' "$SAMP" | tail -1)
     if [ -z "$BS" ]; then
-      bad "barrier: no sample in the 20 s before pg-0's node's delete: the barrier is unobserved"
-    elif printf '%s\n' "$BS" | awk -F'\t' '$5 == "3" && $3 == "base=3/3" {f = 1} END {exit !f}'; then
-      say "barrier: the last sample before the delete (+$(printf '%s' "$BS" | cut -f1)s) reads in_sync 3, base=3/3"
+      bad "barrier: no sample in the 20 s before pg-0's node's delete: its composition is unobserved"
+    elif [ "$(printf '%s' "$BS" | cut -f3)" = base=3/3 ]; then
+      say "barrier: the last sample before the delete (+$(printf '%s' "$BS" | cut -f1)s) reads base=3/3 (in_sync $(printf '%s' "$BS" | cut -f5), sampled)"
     else
-      bad "barrier: the last sample before pg-0's node's delete reads in_sync $(printf '%s' "$BS" | cut -f5), $(printf '%s' "$BS" | cut -f3): the pause began short of full redundancy"
+      bad "barrier: the last sample before pg-0's node's delete reads $(printf '%s' "$BS" | cut -f3): the raid was short a base"
     fi
     NA=$(awk -F'\t' -v c="$R_CDEL" 'NR > 1 && $1 >= c && $5 ~ /^[0-9]+$/' "$SAMP" | wc -l | tr -d ' ')
     awk -F'\t' -v c="$R_CDEL" 'NR > 1 && $1 >= c && (($5 ~ /^[0-9]+$/ && $5 != 3) || ($3 != "none" && $3 != "base=3/3"))' \
