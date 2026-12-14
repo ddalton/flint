@@ -2224,9 +2224,9 @@ gaps above are closed in the model:
   The code's capture reaches the same states as the capture off, at every
   arm both ran, so the 2026-12-06 results cover it.
 - **The crash and the zombie move together,** the proof's setting. The
-  record shape holds at two and three replicas (so far up to three
-  replicas, two failures, two epochs: 441,531,712 states; three epochs is
-  queued).
+  record shape holds at two and three replicas, up to three replicas, two
+  failures and three epochs (`Code_R3f2e3_both`, the code's capture:
+  29,432,085,351 states), and the proof below covers any number.
 - **The resize, as the code does it with no stamp.** Rev 22 models:
   - no reserve and no move;
   - the belt checked once, when the request starts;
@@ -2244,7 +2244,11 @@ gaps above are closed in the model:
   here, unlike in the stamp shape. A NodeExpandVolume that runs during a
   later request can grow the fs past an in-sync leg the raid has dropped,
   but growing an fs is itself a write, and the barrier holds every write
-  until that leg is marked stale. Three replicas are queued.
+  until that leg is marked stale. At three replicas (one failure, two
+  epochs) every resize arm holds, in lost, crash, zombie and both, over two
+  grows, with and without a write past the second (up to 49,491,508,898
+  states, `Rz_R3_both_b13m3`), and with no barrier each fails
+  `Inv_NoNewLoss` at depth 7.
 
 Results: `formal/results/2026-12-07-record-r21/` and
 `formal/results/2026-12-07-record-resize/RESULTS.md`. That file also

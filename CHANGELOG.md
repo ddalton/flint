@@ -52,6 +52,10 @@ covered by the stability guarantee.
   what the restart gate runs before every release, the rejoin race it caught in
   1.67.0-rc1, how the gate itself was tested, and a brief benchmark beside
   Mayastor 2.12.2 on EC2.
+- **The record shape's volume resize, model-checked at three replicas**
+  (`formal/results/2026-12-07-record-resize/`): every arm holds in the lost,
+  crash, zombie and both shapes, up to 49.5 B states, and fails without the
+  barrier. It was queued at 1.65.0; the resize is model-checked, not proved.
 
 ## [1.67.0] - 2026-12-12
 

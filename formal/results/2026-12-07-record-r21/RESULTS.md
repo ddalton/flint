@@ -104,6 +104,12 @@ Each record line names every input's md5.
 
 ## Not done
 
-- The code's capture (best effort, no trust confirm) and the record shape's resize:
-  `../2026-12-07-record-resize/` (rev 22).
-- A proof of the record shape: `../2026-12-07-record-peel/` begins it.
+- `Rec_R3f2e3_both`'s second run (`r21-r3f2e3-both-2`, from 2026-12-09 18:30Z under a 24 h cap)
+  was not collected: its cluster is out of reach. Nothing rests on it. This arm is the design's
+  capture, and rev 22's `Code_R3f2e3_both`, the code's capture in the same shape, is a full pass
+  (29,432,085,351 states, `../2026-12-07-record-resize/`). `FlintCatchupRProof.tla` proves rev 22
+  with the code's capture, the crash and the zombie move, for any number of replicas
+  (`../../rproof/RESULTS.md`).
+
+Done since: the code's capture and the record shape's resize (`../2026-12-07-record-resize/`,
+rev 22), and the proof.

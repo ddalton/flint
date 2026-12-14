@@ -170,8 +170,9 @@ At MaxEpoch 3 (`f2e3`) they are close but not equal, at the same depths:
 
 The cluster's counts don't depend on the node count. `Code_R3f2e3_both`'s stopped runs on 33 and 32 nodes (below) match its full pass, to the state, at the depths they reached. Rev 21's `Rec_R3f2e3_both` also matched itself on 25 and 31 nodes through depth 34. So the difference is in the models, not in the checker.
 
-It may not come from the capture. The two sides also differ by model revision: rev 22 with `Resize` FALSE against 2026-12-06's model. Rev 21's capture-off arms matched 2026-12-06's counts wherever both ran (`R2f1e2` lost, crash and zombie), but neither rev 21 nor rev 22 has a capture-off run at `f2e3`. If the capture is the cause, then the argument above, that a capture mark is one the monitor could write just before the unstage, is not exact at `f2e3`. `NoCap_R3f2e3_lost`, a capture-off run of rev 22, is queued to tell which
-(Not done).
+It may not come from the capture. The two sides also differ by model revision: rev 22 with `Resize` FALSE against 2026-12-06's model. Rev 21's capture-off arms matched 2026-12-06's counts wherever both ran (`R2f1e2` lost, crash and zombie), but neither rev 21 nor rev 22 has a capture-off run at `f2e3`. If the capture is the cause, then the argument above, that a capture mark is one the monitor could write just before the unstage, is not exact at `f2e3`. `NoCap_R3f2e3_lost`, a capture-off run of rev 22, is queued to tell which,
+was not run (Not done). Safety does not rest on it: `FlintCatchupRProof.tla` proves the code's
+capture directly, for any number of replicas.
 
 `Code_R3f2e3_both` has no capture-off count, because rev 21's `RecNoCap_R3f2e3_both` was skipped. It is the first full pass of a `both` shape at `f2e3`.
 
@@ -284,13 +285,15 @@ nodes held before they spilled. No node's tables grew to 2^22 slots: the largest
 
 ## Not done
 
-- Rev 21's `Rec_R3f2e3_both`, queued again as `r21-r3f2e3-both-2` (the last row above), is
-  running; it started 2026-12-09 18:30:30Z. Through depth 34 its counts are the lost run's, to the
-  state: 64,277,160,627 generated, 15,380,009,882 distinct. It goes in rev 21's record,
-  `../2026-12-07-record-r21/RESULTS.md`.
-- `NoCap_R3f2e3_lost`, queued after it, says where the `f2e3` count differences come from. If it
-  gives 2026-12-06's 1,773,792,965, the capture makes the difference. If it gives `Code_`'s
-  1,773,792,966, the revision does.
+Both rows below were queued on a cluster that is now out of reach, and were not collected.
+- Rev 21's `Rec_R3f2e3_both`, queued again as `r21-r3f2e3-both-2` (the last row above), started
+  2026-12-09 18:30:30Z under a 24 h cap. Through depth 34 its counts were the lost run's, to the
+  state: 64,277,160,627 generated, 15,380,009,882 distinct. Nothing rests on it: see rev 21's
+  record, `../2026-12-07-record-r21/RESULTS.md`.
+- `NoCap_R3f2e3_lost`, queued after it, would say where the `f2e3` count differences come from.
+  If it gave 2026-12-06's 1,773,792,965, the capture would make the difference; if `Code_`'s
+  1,773,792,966, the revision would. It would take about an hour on the cluster (1.8 billion
+  states). Only the argument that the capture adds no states rests on it, not safety.
 - The liveness observation below is not modelled.
 
 ## A liveness observation (SPDK, not modelled)
