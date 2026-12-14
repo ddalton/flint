@@ -1,8 +1,10 @@
 # Rolling the consumer's node: the F62 refusal, lifted
 
 Status: **MODELLED 2026-12-12** (`formal/FlintReplication.tla`, roll-local
-tranche; gate 303 → 313 runs). **NOT CODED.** This document is the design and
-the model's verdict on it, written before any implementation.
+tranche; gate 303 → 313 runs). **CODED 2026-12-13, both settings off by
+default. DRILLED on EC2 2026-12-14** (Drills, below). The design and the model's verdict were
+written before the code; the "Code" section says what was built and what the
+code needed that the model could not show.
 
 ## What this changes
 
@@ -182,17 +184,62 @@ shipped repair recovers anything.
 
 ## Code
 
-- `maint_roll.rs`: sort instead of filter for `local_consumer_nodes`; keep
-  `local_last_serving`, the barrier and the F63 arm; a pre-pull check before
-  a consumer node's `DeletePod` (mechanism not chosen, and only if the
-  drill shows the pull matters); correct the refusal text, which says nothing
-  is left to rebuild the raid.
-- `node_agent.rs`: a boot-time repair pass for volumes attached and staged
-  here, through `repair_data_path` in a mode that assembles only when every
-  in-sync leg attaches; retried every few seconds until the two-strike path
-  would have fired, then left to it.
-- Chart: one setting for the roller's new behaviour and one for the
-  boot-time repair, both off by default until the drills below pass.
+Two settings, both off by default, each rendered into the chart only when on
+(so a chart that leaves them off renders exactly as before).
+
+**`maintenance.drainRoll.rollConsumerNodes`** (`FLINT_MAINT_ROLL_CONSUMER_NODES`
+on the controller), `maint_roll.rs`:
+
+- `plan_roll` queues consumer nodes last where it filtered them out. The
+  barrier and `local_last_serving` stand in front of the delete as before.
+- **Several volumes on one node, which the model cannot express.** A node can
+  host one volume's consumer and another volume's leg. That leg is drained
+  like any other, and the node is then marked. The F63 arm, applied
+  unchanged, would abandon it (it hosts a consumer), the next tick would
+  drain it again, and the campaign would never leave the node. So a marked
+  consumer node is split by what is consumed on it
+  (`RollView::local_consumers_redundant`): if every volume consumed there is
+  fully redundant, the mark is for some other volume and the pod is deleted;
+  if one is not, it is F63 proper and the node is abandoned.
+- **A simulation, because a planner that reads the world every tick can go
+  round in circles without any one step being wrong.** The tests drive the
+  real view derivation (`build_view`, lifted out of the tick) and the real
+  `plan_roll` over two volumes on three nodes: every placement, every
+  interleaving of roller ticks with the world's own moves, a consumer
+  rescheduled at any point, twice over. From every state reached the campaign must
+  finish, with no state seen twice and no step that changes nothing, and
+  every pod delete is checked against the fence and against full redundancy
+  of what is consumed on the node. Three controls show it can fail: without
+  the split it reports the loop; with the planner's redundancy inputs
+  blinded it reports the unsafe delete; with the setting misreported it
+  reports a consumer node rolled.
+- **A stop for what that did not think of.** A node drained and then
+  abandoned three times in one campaign is no longer drained, and is
+  reported (`AbandonedRepeatedly`). Counted in memory per DaemonSet
+  revision, and only under this setting.
+- The refusal's text no longer says nothing rebuilds the raid.
+
+**`maintenance.bootRepair.enabled`** (`FLINT_DATA_PATH_BOOT_REPAIR` on the
+node agent), `node_agent.rs` and `driver.rs`:
+
+- `create_raid_from_replicas_mode` with `AssemblyMode::CompleteOnly`: it
+  returns before anything is created or written unless every replica is
+  recorded in sync and every one attaches. It does not wait for the local
+  lvstore; it looks once and declines. `create_raid_from_replicas` is the
+  other mode and is unchanged; NodeStage, the detector's repair and the two
+  10 s export detectors all still use it.
+- `run_boot_repair`: from the moment the detector's clock starts, every five
+  seconds, each volume attached here with no raid is tried through
+  `repair_data_path` in that mode. It stops ten seconds before the
+  detector's repair is due, or as soon as nothing owed is missing.
+- This is the nvmeof backend's gap. On ublk the startup rehydrate seeds the
+  consumer chain and that backend's detector already repairs within
+  seconds, in the ordinary mode.
+
+Not built: the pre-pull. Whether the image pull matters was for the drill to
+say. On EC2 (2026-12-14) it did not: the new pod's agent was up 4 to 7 s after
+the old pod stopped serving, 34 to 37 s after the delete, the rest being the old
+pod's termination grace. A slower registry could change that.
 
 ## Drills
 
@@ -201,3 +248,20 @@ shipped repair recovers anything.
 - 2.11 gets the same bound once the boot trigger exists.
 - New: a remote leg made unreachable during the consumer node's restart.
 - New: two consumers on the rolled node.
+
+Results, EC2 2026-12-14 (3 x i4i.2xlarge; a three-replica postgres under a
+ledger load; every run upgraded from the published 1.67.0; the numbers are on
+PR #132):
+
+- Drill U converge, three runs (one of them the gate's stage 0): no refusal; the
+  consumer's node rolled last, each node once; the consumer never moved or
+  restarted; every copy in sync at the delete and after it. The boot repair
+  rebuilt the raid 35 to 38 s after the delete, and the commit pause was 9, 7
+  and 7 s. Drill U now bounds the pause at 60 s (#130).
+- The same with `bootRepair.enabled=false` (the control): the detector repaired
+  the raid at +156 s, a 127 s pause, and the drill failed on the pause.
+- The restart gate with both settings on: every drill passed but stage 0, which
+  failed a sampling race in the drill's own barrier check (fixed in #130). 2.11
+  stalled 18 s (138 s in the 1.67.0 gate).
+- Not drilled yet: the two new drills above, more than one volume on the rolled
+  node, one- and two-replica volumes there, and an RWX consumer during the roll.

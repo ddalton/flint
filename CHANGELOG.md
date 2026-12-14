@@ -14,6 +14,35 @@ covered by the stability guarantee.
 
 ### Added
 
+- **The maintenance roller can roll a node that hosts a consumer's raid**,
+  where it refuses today (`maintenance.drainRoll.rollConsumerNodes`, off by
+  default). Such a node is taken last. Its csi-node pod is deleted only with
+  every replica of what is consumed there in sync, the node agent rebuilds the
+  raids in place, and each consumer on the node pauses until it has. A node
+  drained while its volume was consumed elsewhere, onto which that consumer
+  then moves, is still abandoned and taken last. A node abandoned three times
+  in one campaign is no longer drained and is reported. With the setting off
+  the roller behaves as before. Design and model: `spdk-csi-driver/docs/roll-consumer-nodes.md`.
+  Drilled on EC2 (3 nodes, a three-replica postgres under load, upgraded from
+  1.67.0 with both settings on): the consumer's node was rolled last, the
+  consumer never moved, and its commits paused 7 to 9 s.
+- **The node agent can rebuild a raid it owes as soon as it starts**
+  (`maintenance.bootRepair.enabled`, off by default). On the nvmeof backend a
+  restarted csi-node pod's consumers wait about two minutes today, for the
+  detector to see the raid missing twice; the rebuild itself takes under a
+  second. With this on the agent tries at once and every five seconds, and
+  rebuilds only if every replica is recorded in sync and attaches. Otherwise
+  it creates nothing and the detector's repair runs when it would have. On
+  EC2 the consumer of a rolled node paused 7 to 9 s with it and 127 s without
+  it, and the restart gate's kill of every csi-node pod at once (2.11) stalled
+  18 s, against 138 s for 1.67.0.
+
+### Changed
+
+- The `MaintenanceNodeRefused` event no longer says that nothing rebuilds the
+  raid after a consumer node's pod is deleted. The node agent does; the roller
+  refuses because the consumer would pause while it does.
+
 - **A diagram of a three-replica block volume**, `docs/architecture/csi/` (SVG,
   PNG and the script that draws it): the application's node runs the RAID1 in its
   SPDK target over the local replica and NVMe-oF/TCP legs to the other two nodes,
