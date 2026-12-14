@@ -57,6 +57,20 @@ covered by the stability guarantee.
   crash, zombie and both shapes, up to 49.5 B states, and fails without the
   barrier. It was queued at 1.65.0; the resize is model-checked, not proved.
 
+### Fixed
+
+- **A multi-replica volume's legs are spread over the nodes, and one is on
+  the consumer's node.** Placement took the first nodes in the API's list
+  order and each one's first disk with room, and ignored the topology hint,
+  so every multi-replica volume landed on the same first nodes and the
+  consumer's raid often had no local leg. The first leg now goes on the
+  consumer's node (WaitForFirstConsumer's selected node) when it has room;
+  the rest go on the nodes with the fewest lvols, then the most free space,
+  each on its emptiest disk. The lvol count comes first because an unwritten
+  thin volume takes no free space. Existing volumes keep their legs. Two
+  volumes created at once can still pick the same disk: placement reserves
+  no space.
+
 ## [1.67.0] - 2026-12-12
 
 The CSI driver moves, and every image and chart moves with it. A replica
