@@ -749,7 +749,11 @@ pub enum OperationResult {
     LayoutGet(Nfs4Status, Option<Bytes>),     // Encoded layout data
     GetDeviceInfo(Nfs4Status, Option<Bytes>), // Encoded device info
     /// The status, and on NFS4_OK the stateid of a layout still held
-    /// after the return (`lrs_present`).
+    /// after the return: `lrs_present = TRUE` (RFC 8881 §18.44.2), the
+    /// client still holds part of the layout, and this is its stateid
+    /// with the seqid bumped. `None` is `lrs_present = FALSE`, "you hold
+    /// nothing on this file", which Linux acts on by invalidating the
+    /// whole layout (`pnfs_layoutreturn_free_lsegs`).
     LayoutReturn(Nfs4Status, Option<StateId>),
     /// LAYOUTCOMMIT result (RFC 8881 §18.42.2). On success, optionally
     /// reports the new file size to the client (`Some(size)` ⇔

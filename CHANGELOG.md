@@ -107,6 +107,22 @@ covered by the stability guarantee.
   load. The schema moves from 13 to 14, and flint has no migrations: an MDS
   started on a database written by an older build stops and says so.
   Delete the state file and the MDS rebuilds it.
+- **A pNFS block-layout (SCSI) client can write a second range of a file
+  it holds.** Linux asks for a block layout per contiguous run of dirty
+  pages, so a second LAYOUTGET while the first layout is held is the normal
+  case. Every one minted a new stateid, which Linux drops, and the write
+  went to the MDS, which answers NFS4ERR_IO for a block-layout file. The
+  MDS now extends the held layout under its stateid. A stateid it revoked,
+  or holds for another client or file, is refused NFS4ERR_BAD_STATEID
+  before anything is allocated. A LAYOUTRETURN of part of the layout keeps
+  the rest and says so in the reply. A LAYOUTGET and a LAYOUTRETURN for one
+  file no longer interleave between the extent allocator and the layout
+  the recall path finds.
+- **Block layouts work for every client id.** Client ids are random 64-bit
+  values, and the extent allocator refused any of 2^63 or more when it
+  granted, returned or fenced, so about half of all clients got
+  NFS4ERR_LAYOUTTRYLATER for every block LAYOUTGET. The allocator stores
+  the id's bits, as the rest of the state database already did.
 
 ## [1.67.0] - 2026-12-12
 

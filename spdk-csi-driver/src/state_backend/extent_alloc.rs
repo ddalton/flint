@@ -252,6 +252,20 @@ fn as_i64(v: u64, what: &'static str) -> Result<i64> {
     i64::try_from(v).map_err(|_| ExtentAllocError::InvalidRange(what))
 }
 
+/// A client id as its INTEGER column value. Client ids are random u64s
+/// (`ClientManager::exchange_id`), so half of them are above i64::MAX,
+/// and a range check here refused every grant, fence and return for
+/// those clients: their LAYOUTGETs were LAYOUTTRYLATER for ever. The id's
+/// bits are stored as they are, the two's-complement reinterpret
+/// `host_admit` already used and the main backend uses for every u64
+/// (`sqlite.rs`), and every read turns them back with `as u64`. That is
+/// lossless both ways, and the column is only ever compared for
+/// equality: ORDER BY on it gives a deterministic replay order, not a
+/// meaningful one.
+fn client_key(client_id: u64) -> i64 {
+    client_id as i64
+}
+
 /// Register a volume's allocation arena. Idempotent; the ceiling of an
 /// existing row is left untouched (growth is an expansion-path concern
 /// with its own guards, not a re-register side effect).
@@ -443,7 +457,7 @@ pub fn grant(
 ) -> Result<Vec<GrantedExtent>> {
     let start = as_i64(logical_offset, "offset exceeds i64")?;
     let end = checked_end(logical_offset, length)?;
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -645,7 +659,7 @@ pub fn grant_read(
 ) -> Result<Vec<GrantedExtent>> {
     let start = as_i64(logical_offset, "offset exceeds i64")?;
     let end = checked_end(logical_offset, length)?;
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let fenced_rows: i64 = tx.query_row(
@@ -718,7 +732,7 @@ pub fn layout_return(
 ) -> Result<usize> {
     let start = as_i64(logical_offset, "offset exceeds i64")?;
     let end = checked_end(logical_offset, length)?;
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // THE GENERATION MEMORY, written before the rows go. A returning
     // client is not a holder — that is the whole point of the return, and
@@ -763,7 +777,7 @@ pub fn layout_return(
 /// (FenceReaches), and that is exactly why the extents under these rows
 /// will quarantine rather than free.
 pub fn fence_client(conn: &mut Connection, volume: &str, client_id: u64) -> Result<usize> {
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n = tx.execute(
         "UPDATE extent_grants SET fenced = 1
@@ -1024,7 +1038,7 @@ pub fn commit_extents(
 ) -> Result<u64> {
     let start = as_i64(logical_offset, "offset exceeds i64")?;
     let end = checked_end(logical_offset, length)?;
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let targets = overlapping_extents(&tx, volume, file_id, start, end)?;
@@ -2130,7 +2144,7 @@ pub fn fence_record(
     client_id: u64,
     now_unix: i64,
 ) -> Result<String> {
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let host_nqn: String = tx
         .query_row(
@@ -2153,7 +2167,7 @@ pub fn fence_record(
 /// Is `client_id` fenced on `volume`? The admission guard: a fenced
 /// client's fresh LAYOUTGET must not re-admit it to the allow-list.
 pub fn is_fenced(conn: &Connection, volume: &str, client_id: u64) -> Result<bool> {
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM fenced_clients WHERE volume = ?1 AND client_id = ?2",
         params![volume, client],
@@ -2192,7 +2206,7 @@ pub fn mark_fence_delivered(
     client_id: u64,
     now_unix: i64,
 ) -> Result<bool> {
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let n = conn.execute(
         "UPDATE fenced_clients SET delivered_unix = ?3
          WHERE volume = ?1 AND client_id = ?2 AND delivered_unix = 0",
@@ -2239,7 +2253,7 @@ pub fn grant_clients(conn: &Connection) -> Result<Vec<(String, u64)>> {
 /// fence attempt confirms. Idempotent: a revoked client has no rows,
 /// and the delete of nothing is 0.
 pub fn revoke_client(conn: &mut Connection, volume: &str, client_id: u64) -> Result<u64> {
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let delivered: Option<i64> = tx
         .query_row(
@@ -2285,7 +2299,7 @@ pub fn revoke_client(conn: &mut Connection, volume: &str, client_id: u64) -> Res
 /// Clear a client's fence (the release / lease-recovery path). Returns
 /// whether a row was removed.
 pub fn unfence_record(conn: &mut Connection, volume: &str, client_id: u64) -> Result<bool> {
-    let client = as_i64(client_id, "client id exceeds i64")?;
+    let client = client_key(client_id);
     let n = conn.execute(
         "DELETE FROM fenced_clients WHERE volume = ?1 AND client_id = ?2",
         params![volume, client],
@@ -2867,6 +2881,43 @@ mod tests {
         assert!(!g1[0].needs_scrub, "virgin bump-allocated space reads zeros already");
         let g2 = grant(&mut conn, VOL, F, C1, 0, 8192, false).unwrap();
         assert_eq!(g1, g2, "re-grant returns the same extents, no new allocation");
+        verify_volume_invariants(&conn, VOL).unwrap();
+    }
+
+    /// Client ids are random u64s (`ClientManager::exchange_id`), so half
+    /// of them are above i64::MAX. Each allocator entry point a client id
+    /// reaches must hold such an id like any other, and give it back
+    /// unchanged: grant, the holders a conflict names, the client list
+    /// the lease sweep reads, a return, the fence record and its startup
+    /// replay, and the unfence. Before `client_key` a range check refused
+    /// every one of them for such a client, and its LAYOUTGETs were
+    /// LAYOUTTRYLATER for ever.
+    #[test]
+    fn client_ids_above_i64_max_are_held_like_any_other() {
+        const TOP: u64 = u64::MAX;
+        const HALF: u64 = 1 << 63;
+        let mut conn = setup();
+        assert_eq!(grant(&mut conn, VOL, F, TOP, 0, 8192, false).unwrap().len(), 1);
+        match grant(&mut conn, VOL, F, HALF, 4096, 8192, false) {
+            Err(ExtentAllocError::Conflict { holders }) => assert_eq!(holders, vec![TOP]),
+            other => panic!("expected Conflict naming the holder, got {other:?}"),
+        }
+        assert_eq!(grant(&mut conn, VOL, F, HALF, 8192, 8192, false).unwrap().len(), 1);
+        let mut clients = grant_clients(&conn).unwrap();
+        clients.sort();
+        assert_eq!(clients, vec![(VOL.to_string(), HALF), (VOL.to_string(), TOP)]);
+
+        assert!(layout_return(&mut conn, VOL, F, HALF, 0, 1 << 40).unwrap() > 0);
+        assert_eq!(grant_clients(&conn).unwrap(), vec![(VOL.to_string(), TOP)]);
+
+        let nqn = "nqn.2024-11.com.flint:node:top".to_string();
+        host_admit(&mut conn, VOL, TOP, &nqn, 0).unwrap();
+        assert_eq!(fence_record(&mut conn, VOL, TOP, 100).unwrap(), nqn);
+        assert!(is_fenced(&conn, VOL, TOP).unwrap());
+        assert!(!is_fenced(&conn, VOL, HALF).unwrap());
+        assert_eq!(fenced_all(&conn).unwrap(), vec![(VOL.to_string(), TOP)]);
+        assert!(unfence_record(&mut conn, VOL, TOP).unwrap());
+        assert!(!is_fenced(&conn, VOL, TOP).unwrap());
         verify_volume_invariants(&conn, VOL).unwrap();
     }
 
