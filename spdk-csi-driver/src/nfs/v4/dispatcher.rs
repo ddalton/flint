@@ -9062,6 +9062,85 @@ mod tests {
         assert_eq!(keys.verify(&fh, b"w2.corp"), None, "not for another node");
     }
 
+    /// The range on the wire, through the real MDS handler: a one-page
+    /// READ or RW request (what Linux sends once the file has cached
+    /// pages, or while it already holds a layout for it) is answered
+    /// `[0, NFS4_UINT64_MAX)`.
+    #[tokio::test]
+    async fn layouts_go_out_whole_file_for_read_and_rw() {
+        use crate::pnfs::mds::device::{DeviceInfo, DeviceRegistry};
+        use crate::pnfs::mds::layout::LayoutManager;
+        let t = TempDir::new().unwrap();
+        let export = t.path().canonicalize().unwrap();
+        let registry = Arc::new(DeviceRegistry::new());
+        for id in ["ds-1", "ds-2"] {
+            registry.register(DeviceInfo::new(id.into(), format!("{id}:2049"), vec![])).unwrap();
+        }
+        let mgr = Arc::new(LayoutManager::new(
+            Arc::clone(&registry),
+            crate::pnfs::config::LayoutPolicy::Stripe,
+            8 << 20,
+            crate::state_backend::memory_backend(),
+        ));
+        let handler =
+            crate::pnfs::mds::operations::PnfsOperationHandler::new(mgr, registry, "/data/exports".into());
+        let d = CompoundDispatcher::new_with_pnfs(
+            Arc::new(FileHandleManager::new(export.clone())),
+            Arc::new(StateManager::new_in_memory("")),
+            Arc::new(LockManager::new()),
+            Some(Arc::new(handler) as Arc<dyn crate::pnfs::PnfsOperations>),
+        );
+        std::fs::write(export.join("f"), b"").unwrap();
+        d.state_mgr.leases.end_grace();
+        let s = d.state_mgr.sessions.create_session(73, 0, 0, 65536, 65536, 16384, 16, 16, 0, None, 1);
+        let mut ctx = CompoundContext::new(1);
+        ctx.session_id = Some(s.session_id);
+        ctx.current_fh = Some(d.file_handler.fh_manager().path_to_filehandle(&export.join("f")).unwrap());
+
+        // LAYOUTGET4resok up to the first layout4's iomode and type.
+        async fn range_on_the_wire(
+            d: &CompoundDispatcher,
+            ctx: &mut CompoundContext,
+            iomode: u32,
+            offset: u64,
+            length: u64,
+        ) -> (u64, u64, u32) {
+            let op = Operation::LayoutGet {
+                signal_layout_avail: false,
+                layout_type: 1,
+                iomode,
+                offset,
+                length,
+                minlength: 4096,
+                stateid: StateId { seqid: 0, other: [0; 12] },
+                maxcount: 65536,
+            };
+            let r = d.dispatch_operation(op, ctx).await;
+            let OperationResult::LayoutGet(Nfs4Status::Ok, Some(body)) = r else {
+                panic!("no layout: {r:?}");
+            };
+            let mut dec = crate::nfs::xdr::XdrDecoder::new(body);
+            dec.decode_bool().unwrap(); // return_on_close
+            dec.decode_fixed_opaque(16).unwrap(); // stateid
+            assert_eq!(dec.decode_u32().unwrap(), 1, "one layout4");
+            let range = (dec.decode_u64().unwrap(), dec.decode_u64().unwrap());
+            let iomode = dec.decode_u32().unwrap();
+            assert_eq!(dec.decode_u32().unwrap(), 1, "files layout");
+            (range.0, range.1, iomode)
+        }
+
+        assert_eq!(
+            range_on_the_wire(&d, &mut ctx, 1, 55_287_808, 4096).await,
+            (0, u64::MAX, 1),
+            "READ: whole file"
+        );
+        assert_eq!(
+            range_on_the_wire(&d, &mut ctx, 2, 40 << 20, 4096).await,
+            (0, u64::MAX, 2),
+            "RW: whole file"
+        );
+    }
+
     #[tokio::test]
     async fn gss_callers_get_layouts_only_while_every_data_server_refuses_auth_sys() {
         let t = TempDir::new().unwrap();

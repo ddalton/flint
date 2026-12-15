@@ -404,6 +404,10 @@ impl PnfsOperationHandler {
             }
         }
 
+        // What the grant covers: the whole file, whatever was asked —
+        // see `GRANTED_RANGE`.
+        let (grant_offset, grant_length) = GRANTED_RANGE;
+
         // Generate layout (grants go through the file's pinned
         // placement; a pinned-but-missing DS is a refusal, not a
         // re-map).
@@ -412,8 +416,8 @@ impl PnfsOperationHandler {
                 args.owner,
                 args.filehandle.clone(),
                 &args.file_key,
-                args.offset,
-                args.length,
+                grant_offset,
+                grant_length,
                 args.iomode,
             )
             .map_err(|e| {
@@ -446,8 +450,8 @@ impl PnfsOperationHandler {
             return_on_close: layout.return_on_close,
             stateid: layout.stateid,
             layouts: vec![Layout {
-                offset: args.offset,
-                length: args.length,
+                offset: grant_offset,
+                length: grant_length,
                 iomode: args.iomode,
                 layout_type: args.layout_type,
                 segments: layout.segments,
@@ -896,6 +900,46 @@ impl PnfsOperationHandler {
         })
     }
 }
+
+/// `NFS4_UINT64_MAX` as a layout length: from the offset through
+/// end-of-file, however long the file grows (RFC 8881 §18.43.3).
+pub const NFS4_UINT64_MAX: u64 = u64::MAX;
+
+/// The byte range every files or flexfiles LAYOUTGET grants, as
+/// `(offset, length)`: the whole file, `[0, NFS4_UINT64_MAX)`, whatever
+/// was asked, READ and RW alike.
+///
+/// Linux asks for a whole-file layout inside OPEN only when it holds no
+/// layout for the file and, for a reader, the file has no cached pages
+/// (`_lgopen_prepare_attached`). Every other layout comes from a
+/// LAYOUTGET for just the pages it is about to read or write:
+/// `req_offset` and `wb_bytes`, page-aligned (`filelayout_pg_init_read`,
+/// `filelayout_pg_init_write`). Reads take that path on every open of a
+/// file read before, since its pages are cached; writes take it when the
+/// client already holds a layout for the file (a reader has it open),
+/// when it opened the file under a delegation and sent no OPEN, and after
+/// a recall. Echoing the range meant the next I/O anywhere else in the
+/// file, such as a Parquet column chunk after the footer, needed another
+/// LAYOUTGET, and every DS READ or WRITE stopped at the layout's end
+/// (`pnfs_generic_pg_test`), so at 4 KiB. Every grant mints a new
+/// stateid, and a reply whose stateid differs from the one the client
+/// holds reads to Linux as "an entirely new state ID": it marks every
+/// segment it holds for return, drops the reply and sends that I/O
+/// through the MDS (`pnfs_layout_process`). So a second range cost two
+/// LAYOUTGETs, a LAYOUTRETURN and a trip through the MDS, and the layout
+/// it had was gone. A whole-file grant covers every later I/O while the
+/// layout is held.
+///
+/// RFC 8881 allows it. Table 22 bounds a reply only from below: its
+/// offset MUST be <= the request's, and it must reach at least
+/// `minlength` past it (through EOF for a READ that asks for
+/// `NFS4_UINT64_MAX`, and `NFS4_UINT64_MAX` itself for RW). The range
+/// gives a client no access it did not have: a DS handle
+/// (`pnfs::ds_fh`) names a file and a stripe, never a range or an
+/// iomode. And nothing in flint reads a granted range back: recalls,
+/// delegation conflicts, the truncate gate and LAYOUTCOMMIT all work per
+/// file. knfsd's flexfiles layouts are whole-file for both iomodes too.
+pub const GRANTED_RANGE: (u64, u64) = (0, NFS4_UINT64_MAX);
 
 // ============================================================================
 // Operation Arguments and Results
@@ -4144,6 +4188,296 @@ mod fallback_tests {
         );
 
         handler.layout_manager.clear_truncate_dirty_if(&gate, 0);
-        assert!(handler.layoutget(args).is_ok(), "gate lifted → layouts flow again");
+        let res = handler.layoutget(args).expect("gate lifted → layouts flow again");
+        assert_eq!(
+            (res.layouts[0].offset, res.layouts[0].length),
+            (0, NFS4_UINT64_MAX),
+            "and a layout after the gate lifts is whole-file too"
+        );
+    }
+
+    // ── What a LAYOUTGET grants ─────────────────────────────────────────
+
+    const MIB: u64 = 1 << 20;
+
+    /// A files-layout LAYOUTGET for `f.bin` from `client_id`, as the
+    /// dispatcher builds it.
+    fn lg(iomode: IoMode, offset: u64, length: u64, minlength: u64, client_id: u64) -> LayoutGetArgs {
+        LayoutGetArgs {
+            signal_layout_avail: false,
+            layout_type: LayoutType::NfsV4_1Files,
+            iomode,
+            offset,
+            length,
+            minlength,
+            stateid: [0u8; 16],
+            maxcount: 4096,
+            filehandle: vec![1],
+            file_key: "f.bin".to_string(),
+            owner: LayoutOwner { client_id, session_id: [0u8; 16], fsid: 1 },
+        }
+    }
+
+    /// One past a range's last byte; a length of NFS4_UINT64_MAX runs
+    /// through EOF, whatever the offset.
+    fn range_end(offset: u64, length: u64) -> u64 {
+        if length == NFS4_UINT64_MAX {
+            u64::MAX
+        } else {
+            offset.saturating_add(length)
+        }
+    }
+
+    /// RFC 8881 §18.43.3 Table 22: what a reply to `req` may be. The
+    /// file's length is not known here, so each READ row is checked
+    /// against the stricter RW bound beside it (no EOF clamp).
+    fn assert_table_22(req: &LayoutGetArgs, l: &Layout) {
+        let ctx = format!(
+            "request {:?} [{}, +{}) minlength {} → reply {:?} [{}, +{})",
+            req.iomode, req.offset, req.length, req.minlength, l.iomode, l.offset, l.length
+        );
+        assert!(l.offset <= req.offset, "the reply's offset MUST be <= a_off: {ctx}");
+        if req.iomode == IoMode::ReadWrite {
+            assert_eq!(l.iomode, IoMode::ReadWrite, "an RW request MUST get an RW layout: {ctx}");
+        } else {
+            assert!(matches!(l.iomode, IoMode::Read | IoMode::ReadWrite), "{ctx}");
+        }
+        match req.minlength {
+            NFS4_UINT64_MAX => assert_eq!(l.length, NFS4_UINT64_MAX, "through EOF: {ctx}"),
+            0 => assert!(l.length > 0, "a layout of any length, but not none: {ctx}"),
+            m => {
+                let need = req.offset.checked_add(m).expect("a valid request");
+                assert!(range_end(l.offset, l.length) >= need, "must cover a_off + minlength: {ctx}");
+            }
+        }
+    }
+
+    /// READ and RW layouts cover the whole file, whatever was asked, so
+    /// any later read or write of the file is already covered: no second
+    /// LAYOUTGET, no new stateid for the client to treat as a fresh
+    /// layout, and no DS I/O cut at the end of a page-sized layout. The
+    /// requests are the shapes Linux sends: one page at a page-aligned
+    /// offset (`filelayout_pg_init_read`/`_write`), through EOF (OPEN),
+    /// past EOF, and minlength 0.
+    #[test]
+    fn layoutget_grants_the_whole_file_for_read_and_rw() {
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2", "ds-3", "ds-4"], "f.bin");
+        let requests = [
+            (0, 4096, 4096),
+            (40 * MIB + 8192, 4096, 4096), // a column chunk, mid-stripe
+            (55_287_808, 4096, 4096),      // an offset Linux asked for in the benchmark
+            (40 * MIB, 8 * MIB, 4096),
+            (1 << 40, MIB, 4096),          // far past EOF
+            (0, NFS4_UINT64_MAX, 4096),    // OPEN's ask for a reader
+            (0, NFS4_UINT64_MAX, NFS4_UINT64_MAX), // and for a writer
+            (12 * MIB, NFS4_UINT64_MAX, NFS4_UINT64_MAX),
+            (16 * MIB, NFS4_UINT64_MAX, 4096),
+            (12 * MIB, 64 * 1024, 0),
+        ];
+        let mut client = 10;
+        for iomode in [IoMode::Read, IoMode::ReadWrite] {
+            for (offset, length, minlength) in requests {
+                client += 1;
+                let req = lg(iomode, offset, length, minlength, client);
+                let res = handler.layoutget(req.clone()).expect("layout granted");
+                assert_eq!(res.layouts.len(), 1);
+                let l = &res.layouts[0];
+                assert_eq!(
+                    (l.offset, l.length),
+                    (0, NFS4_UINT64_MAX),
+                    "{iomode:?} [{offset}, +{length}) must be granted whole-file"
+                );
+                assert_eq!(l.iomode, iomode);
+                assert_table_22(&req, l);
+                // The stripe map is the placement's, untouched by the range.
+                assert_eq!(l.stripe_width, 4);
+                assert_eq!(l.stripe_unit, 8 * MIB);
+                // What the manager holds is what went on the wire.
+                let held = handler.layout_manager.get_layout(&res.stateid).expect("the grant is held");
+                assert_eq!(held.iomode, iomode);
+                assert_eq!(held.segments.len(), 4, "one segment per pinned DS");
+                for s in &held.segments {
+                    assert_eq!((s.offset, s.length, s.pattern_offset), (0, NFS4_UINT64_MAX, 0));
+                }
+            }
+        }
+    }
+
+    /// A whole-file layout, READ or RW, is still recalled by a truncate,
+    /// an RW one still counts its client as a writer, and either is still
+    /// dropped by a LAYOUTRETURN of any range (Linux returns
+    /// `[0, NFS4_UINT64_MAX)`; flint drops the whole stateid either way).
+    #[test]
+    fn a_whole_file_layout_is_recalled_and_returned_like_any_other() {
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2"], "f.bin");
+        let gate = truncate_gate_key(&handler.layout_manager.placement_for("f.bin").unwrap(), "f.bin");
+        for (client, iomode) in [(30, IoMode::Read), (31, IoMode::ReadWrite)] {
+            let res = handler.layoutget(lg(iomode, 24 * MIB, 4096, 4096, client)).unwrap();
+            let key = crate::pnfs::mds::layout::state_key(&res.stateid);
+            let writer = || handler.layout_manager.write_capable_holders(&gate).contains(&client);
+            assert_eq!(writer(), iomode == IoMode::ReadWrite, "{iomode:?}");
+
+            let recalled: Vec<_> = handler
+                .layout_manager
+                .recall_layouts_for_file(&gate)
+                .into_iter()
+                .map(|(_, sid, _)| crate::pnfs::mds::layout::state_key(&sid))
+                .collect();
+            assert!(recalled.contains(&key), "a truncate recalls the whole-file {iomode:?} layout");
+
+            handler
+                .layoutreturn(LayoutReturnArgs {
+                    reclaim: false,
+                    layout_type: LayoutType::NfsV4_1Files,
+                    iomode,
+                    return_type: LayoutReturnType::File {
+                        offset: 24 * MIB,
+                        length: 4096,
+                        stateid: res.stateid,
+                        layout_body: vec![],
+                    },
+                    client_id: client,
+                    fsid: 1,
+                })
+                .expect("LAYOUTRETURN ok");
+            assert!(handler.layout_manager.get_layout(&res.stateid).is_none());
+            assert!(handler.layout_manager.layouts_for_client(client).is_empty());
+            assert!(!writer(), "a returned {iomode:?} layout leaves no writer behind");
+        }
+    }
+
+    /// Concurrent LAYOUTGETs, READ and RW at random offsets from eight
+    /// clients, with a truncate arming the gate partway through in
+    /// note_truncate's order: mark, then the recall scan. Every grant is
+    /// whole-file, and none escapes both the gate and the recall (audit
+    /// C6): whatever succeeded is in what the recall selected, nothing
+    /// succeeds once the mark is armed, and a refused grant leaves
+    /// nothing behind.
+    #[test]
+    fn concurrent_layoutgets_racing_a_truncate_are_whole_file_and_keep_the_gate() {
+        use rand::{Rng, SeedableRng};
+        use std::collections::{BTreeSet, HashSet};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const THREADS: u64 = 8;
+        const BEFORE_ARMING: usize = 400; // grants, across all threads
+        const AFTER_ARMING: usize = 50; // attempts, per thread
+        struct Grant {
+            stateid: [u8; 16],
+            iomode: IoMode,
+            client: u64,
+            asked_after_arming: bool,
+        }
+
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2", "ds-3", "ds-4"], "f.bin");
+        let gate = truncate_gate_key(&handler.layout_manager.placement_for("f.bin").unwrap(), "f.bin");
+        let granted = AtomicUsize::new(0);
+        let armed = AtomicBool::new(false);
+
+        let (grants, refused, recalled) = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (handler, granted, armed) = (&handler, &granted, &armed);
+                    s.spawn(move || {
+                        let mut rng = rand::rngs::StdRng::seed_from_u64(0x1a70_0000 + t);
+                        let client = 100 + t;
+                        let (mut grants, mut refused, mut after) = (Vec::new(), 0usize, 0usize);
+                        while after < AFTER_ARMING {
+                            let iomode = if rng.gen_bool(0.7) { IoMode::Read } else { IoMode::ReadWrite };
+                            let offset = rng.gen_range(0..256 * MIB) & !4095;
+                            let (length, minlength) = match rng.gen_range(0..3) {
+                                0 => (4096, 4096),
+                                1 => (NFS4_UINT64_MAX, 4096),
+                                _ => (8 * MIB, 0),
+                            };
+                            let req = lg(iomode, offset, length, minlength, client);
+                            let asked_after_arming = armed.load(Ordering::SeqCst);
+                            match handler.layoutget(req.clone()) {
+                                Ok(res) => {
+                                    let l = &res.layouts[0];
+                                    assert_table_22(&req, l);
+                                    assert_eq!((l.offset, l.length), (0, NFS4_UINT64_MAX));
+                                    grants.push(Grant {
+                                        stateid: res.stateid,
+                                        iomode,
+                                        client,
+                                        asked_after_arming,
+                                    });
+                                    granted.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(LayoutGetError::TryLater) => refused += 1,
+                                Err(e) => panic!("unexpected refusal {e:?} for {req:?}"),
+                            }
+                            if asked_after_arming {
+                                after += 1;
+                            }
+                        }
+                        (grants, refused)
+                    })
+                })
+                .collect();
+
+            // Workers that died on an assertion never reach the quota;
+            // stop waiting and let the join below report the failure.
+            while granted.load(Ordering::SeqCst) < BEFORE_ARMING
+                && !workers.iter().all(|w| w.is_finished())
+            {
+                std::thread::yield_now();
+            }
+            handler.layout_manager.mark_truncate_dirty(&gate, 0);
+            armed.store(true, Ordering::SeqCst);
+            let recalled: HashSet<_> = handler
+                .layout_manager
+                .recall_layouts_for_file(&gate)
+                .into_iter()
+                .map(|(_, sid, _)| crate::pnfs::mds::layout::state_key(&sid))
+                .collect();
+
+            let (mut grants, mut refused) = (Vec::new(), 0usize);
+            for w in workers {
+                let (g, r) = w.join().expect("worker");
+                grants.extend(g);
+                refused += r;
+            }
+            (grants, refused, recalled)
+        });
+
+        // Not vacuous: grants flowed before the mark, refusals after.
+        assert!(grants.len() >= BEFORE_ARMING, "{} grants", grants.len());
+        assert!(refused >= THREADS as usize * AFTER_ARMING, "{refused} refusals");
+        assert!(grants.iter().any(|g| g.iomode == IoMode::Read));
+        assert!(grants.iter().any(|g| g.iomode == IoMode::ReadWrite));
+
+        for g in &grants {
+            assert!(!g.asked_after_arming, "a LAYOUTGET asked after the mark was granted");
+            assert!(
+                recalled.contains(&crate::pnfs::mds::layout::state_key(&g.stateid)),
+                "a grant escaped both the gate and the recall"
+            );
+            let held = handler.layout_manager.get_layout(&g.stateid).expect("granted layouts are held");
+            assert_eq!(held.iomode, g.iomode);
+            assert!(held.segments.iter().all(|s| (s.offset, s.length) == (0, NFS4_UINT64_MAX)));
+        }
+
+        // Refused grants left nothing: every layout held is a grant (or
+        // pinned_handler's own), and every one of them was recalled.
+        let held = handler.layout_manager.active_layouts();
+        assert_eq!(held.len(), grants.len() + 1, "pinned_handler's layout plus the grants");
+        for l in &held {
+            assert!(recalled.contains(&crate::pnfs::mds::layout::state_key(&l.stateid)));
+        }
+        let mut writers: BTreeSet<u64> =
+            grants.iter().filter(|g| g.iomode != IoMode::Read).map(|g| g.client).collect();
+        writers.insert(owner().client_id);
+        let holders: BTreeSet<u64> =
+            handler.layout_manager.write_capable_holders(&gate).into_iter().collect();
+        assert_eq!(holders, writers, "the per-file index matches the grants");
+
+        // Once the cut confirms, layouts flow again, whole-file.
+        assert!(handler.layout_manager.clear_truncate_dirty_if(&gate, 0));
+        for iomode in [IoMode::Read, IoMode::ReadWrite] {
+            let res = handler.layoutget(lg(iomode, 64 * MIB, 4096, 4096, 99)).unwrap();
+            assert_eq!((res.layouts[0].offset, res.layouts[0].length), (0, NFS4_UINT64_MAX));
+        }
     }
 }

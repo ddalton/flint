@@ -70,6 +70,17 @@ covered by the stability guarantee.
   thin volume takes no free space. Existing volumes keep their legs. Two
   volumes created at once can still pick the same disk: placement reserves
   no space.
+- **pNFS READ and RW layouts cover the whole file, so a reread or a write
+  to a file already open no longer goes through the MDS.** The MDS granted
+  the range the client asked for, and Linux asks for a single page whenever
+  the file has cached pages or a layout is already held. Each grant also
+  carried a new stateid, which Linux treats as new state: it drops the
+  reply, marks the layout it holds for return and sends the I/O through the
+  MDS. On EC2, with four data servers, the MDS relayed about 77% of a cold
+  Sail run's 12.7 GB of reads; with whole-file layouts it relayed 0.01 GB.
+  Ten cold queries over a 10.8 GB Parquet table went from 57.3 to 44.4 s
+  with Comet and from 50.2 to 44.2 s with Sail. RFC 8881 allows a reply
+  wider than the request, and nothing in flint reads a granted range back.
 
 ## [1.67.0] - 2026-12-12
 
