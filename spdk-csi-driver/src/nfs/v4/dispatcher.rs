@@ -137,6 +137,18 @@ struct ScsiSegment {
     state: u32,
 }
 
+/// The bytes a scsi READ layout covers at least, from its offset and up
+/// to EOF: `FLINT_PNFS_SCSI_READ_WINDOW`, default 1 GiB (the grant cap).
+fn scsi_read_window() -> u64 {
+    static WINDOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        std::env::var("FLINT_PNFS_SCSI_READ_WINDOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1 << 30)
+    })
+}
+
 impl CompoundDispatcher {
     /// Create a new COMPOUND dispatcher (standalone NFS mode)
     pub fn new(
@@ -3895,8 +3907,8 @@ impl CompoundDispatcher {
         // file_id = the stub's inode — the identity the fileid attr
         // reports and the extent tables key on.
         use std::os::unix::fs::MetadataExt;
-        let file_id = match std::fs::metadata(fs_path) {
-            Ok(m) => m.ino(),
+        let (file_id, file_size) = match std::fs::metadata(fs_path) {
+            Ok(m) => (m.ino(), m.len()),
             Err(e) => {
                 warn!("❌ LAYOUTGET (scsi): stat {:?}: {}", fs_path, e);
                 return OperationResult::LayoutGet(Nfs4Status::Stale, None);
@@ -3909,6 +3921,16 @@ impl CompoundDispatcher {
         // the ceiling is the allocator's honest answer.
         let i64_room = (i64::MAX as u64).saturating_sub(offset);
         let want = length.min(1 << 30).max(minlength).min(i64_room);
+        // A READ grant covers at least the read window, clamped to EOF.
+        // Linux asks for exactly the I/O's range on an O_DIRECT read
+        // (`nfs_dreq_bytes_left`), so a layout of only that range costs
+        // every next read its own LAYOUTGET, one at a time. EOF bounds
+        // it so the NONE_DATA filler stays inside the file.
+        let want = if im == IoMode::Read {
+            want.max(scsi_read_window().min(file_size.saturating_sub(offset))).min(i64_room)
+        } else {
+            want
+        };
         if want == 0 {
             return OperationResult::LayoutGet(Nfs4Status::Inval, None);
         }
@@ -4038,7 +4060,8 @@ impl CompoundDispatcher {
                     m.layoutget_granted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let (lo_offset, lo_length, segments) = if im == IoMode::Read {
-                    // The read layout covers exactly the requested window;
+                    // The read layout covers the grant window (the read
+                    // window up to EOF, or what was asked if more);
                     // holes read as zeros via NONE_DATA fillers.
                     (offset, want, Self::scsi_read_segments(&extents, offset, want))
                 } else {
@@ -7621,6 +7644,12 @@ mod tests {
             self.d.dispatch_operation(op, &mut ctx).await
         }
 
+        /// Set the stub's size, which is what LAYOUTCOMMIT advances.
+        fn set_size(&self, size: u64) {
+            let path = self._temp.path().canonicalize().unwrap().join(&self.file_key);
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(size).unwrap();
+        }
+
         /// The live unfenced holders of grant rows over a range.
         async fn holders(&self, offset: u64, length: u64) -> Vec<u64> {
             self.backend
@@ -7708,6 +7737,90 @@ mod tests {
         assert!(matches!(full, OperationResult::LayoutReturn(Nfs4Status::Ok, None)), "{full:?}");
         assert_eq!(rig.lm.layout_count(), 0);
         assert!(rig.holders(0, 2 * MIB).await.is_empty());
+    }
+
+    /// A granted scsi READ layout off the wire: the layout4's (offset,
+    /// length), then each extent's (file offset, length, state).
+    fn granted_scsi_read(r: &OperationResult) -> ((u64, u64), Vec<(u64, u64, u32)>) {
+        let OperationResult::LayoutGet(Nfs4Status::Ok, Some(body)) = r else {
+            panic!("expected a granted LAYOUTGET, got {r:?}");
+        };
+        let mut dec = crate::nfs::xdr::XdrDecoder::new(body.clone());
+        dec.decode_bool().unwrap(); // logr_return_on_close
+        dec.decode_fixed_opaque(16).unwrap(); // logr_stateid
+        assert_eq!(dec.decode_u32().unwrap(), 1, "one layout4");
+        let range = (dec.decode_u64().unwrap(), dec.decode_u64().unwrap());
+        assert_eq!(dec.decode_u32().unwrap(), 1, "LAYOUTIOMODE4_READ");
+        assert_eq!(dec.decode_u32().unwrap(), 5, "LAYOUT4_SCSI");
+        let mut body = crate::nfs::xdr::XdrDecoder::new(dec.decode_opaque().unwrap());
+        let extents = (0..body.decode_u32().unwrap())
+            .map(|_| {
+                body.decode_fixed_opaque(16).unwrap(); // se_vol_id
+                let file_offset = body.decode_u64().unwrap();
+                let length = body.decode_u64().unwrap();
+                body.decode_u64().unwrap(); // se_storage_offset
+                (file_offset, length, body.decode_u32().unwrap())
+            })
+            .collect();
+        (range, extents)
+    }
+
+    /// Linux asks for exactly the I/O's range on an O_DIRECT read
+    /// (`nfs_dreq_bytes_left`). A READ layout of only that range cost
+    /// every next read its own LAYOUTGET, one at a time: on the box rig,
+    /// one pass over a 1 GiB file took 1,024 of them at 1 MiB per read
+    /// and 8,192 at 128 KiB. The grant now covers the read window from
+    /// the asked offset, clamped to EOF, and never less than was asked.
+    #[tokio::test]
+    async fn a_scsi_read_layout_covers_the_read_window_up_to_eof() {
+        const READ_DATA: u32 = 1;
+        const NONE_DATA: u32 = 3;
+        let rig = ScsiRig::new("pvc-window").await;
+        // 8 MiB written and committed, behind a stub of that size.
+        let rw = granted_stateid(&rig.layoutget(2, 0, 8 * MIB, rig.open).await);
+        rig.backend
+            .extent_commit(&rig.volume, rig.ino, rig.client_id, 0, 8 * MIB)
+            .await
+            .unwrap()
+            .unwrap();
+        rig.set_size(8 * MIB);
+
+        // An O_DIRECT reader's first 1 MiB: the layout runs to EOF.
+        let r = rig.layoutget(1, 0, MIB, rw).await;
+        let (range, extents) = granted_scsi_read(&r);
+        assert_eq!(range, (0, 8 * MIB), "to EOF, not to the end of the read");
+        assert!(extents.iter().all(|e| e.2 == READ_DATA), "{extents:?}");
+        assert_eq!(extents.iter().map(|e| e.1).sum::<u64>(), 8 * MIB, "{extents:?}");
+
+        // From the middle: from the read to EOF.
+        let r = rig.layoutget(1, 5 * MIB, MIB, granted_stateid(&r)).await;
+        assert_eq!(granted_scsi_read(&r).0, (5 * MIB, 3 * MIB));
+
+        // At EOF there is no window left: what was asked, as before.
+        let r = rig.layoutget(1, 8 * MIB, MIB, granted_stateid(&r)).await;
+        assert_eq!(granted_scsi_read(&r), ((8 * MIB, MIB), vec![(8 * MIB, MIB, NONE_DATA)]));
+
+        // A file longer than the window: the window, 1 GiB, with the
+        // unwritten rest as NONE_DATA.
+        rig.set_size(3 << 30);
+        let r = rig.layoutget(1, 0, MIB, granted_stateid(&r)).await;
+        let (range, extents) = granted_scsi_read(&r);
+        assert_eq!(range, (0, 1 << 30));
+        assert_eq!(extents.last(), Some(&(8 * MIB, (1 << 30) - 8 * MIB, NONE_DATA)), "{extents:?}");
+        assert_eq!(
+            extents.iter().filter(|e| e.2 == READ_DATA).map(|e| e.1).sum::<u64>(),
+            8 * MIB,
+            "{extents:?}"
+        );
+
+        // A WRITE grant is still what it allocates for the asked range.
+        let room = rig.backend.extent_volume_headroom(&rig.volume).await.unwrap().unwrap();
+        granted_stateid(&rig.layoutget(2, 8 * MIB, MIB, granted_stateid(&r)).await);
+        assert_eq!(
+            rig.backend.extent_volume_headroom(&rig.volume).await.unwrap().unwrap(),
+            room - MIB,
+            "no read window on writes"
+        );
     }
 
     /// A reclaim's recall revokes the handle server-side; a client that
