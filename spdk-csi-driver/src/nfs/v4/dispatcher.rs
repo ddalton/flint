@@ -3951,6 +3951,20 @@ impl CompoundDispatcher {
         // other.
         let _serial = pnfs.serialize_scsi_layout(client_id, file_id).await;
 
+        // Not while the file's extents are being reclaimed: the reclaim
+        // recalls every layout on the file and fences whoever still holds
+        // rows when it is done, so a grant now would make this client one
+        // of those (`LayoutManager::begin_scsi_reclaim`). Held to the
+        // handle commit, which a reclaim starting meanwhile waits for.
+        let Ok(_grant) = pnfs.enter_scsi_grant(&volume, file_id) else {
+            refused(&self.f68a);
+            info!(
+                "LAYOUTGET (scsi) '{}': extents being reclaimed → RECALLCONFLICT",
+                file_key
+            );
+            return OperationResult::LayoutGet(Nfs4Status::RecallConflict, None);
+        };
+
         // Which layout this grant belongs to, asked BEFORE the allocator
         // runs so a refusal allocates nothing (RFC 8881 §12.5.3: a client
         // holding a layout presents its stateid; anything else here is
@@ -4469,7 +4483,8 @@ impl CompoundDispatcher {
                         // now accumulates every range the client was
                         // granted, so whether it survives this return is
                         // decided below, once the rows are dropped.
-                        let Some((owner_client, file_ident)) = pnfs.scsi_layout_holder(&sid)
+                        let Some((owner_client, file_ident, layout_fh)) =
+                            pnfs.scsi_layout_holder(&sid)
                         else {
                             // Already returned or server-side revoked —
                             // the benign shape, same as the files path
@@ -4490,14 +4505,29 @@ impl CompoundDispatcher {
                             .find(|c| !c.is_empty())
                             .unwrap_or("")
                             .to_string();
-                        let export =
-                            self.file_handler.fh_manager().get_export_path().to_path_buf();
-                        use std::os::unix::fs::MetadataExt;
-                        let file_id = std::fs::metadata(export.join(&file_ident))
-                            .map(|m| m.ino())
-                            .unwrap_or(0);
+                        // The file the layout was granted on, by the inode
+                        // its filehandle carries. The path is no good after
+                        // a REMOVE, which is when the file's reclaim recalls
+                        // this layout and waits for this very return: rows
+                        // left behind make the client a holder, fenced for
+                        // returning on time. The path can also name another
+                        // file by now. Handles without an inode fall back to
+                        // the path.
+                        let file_id = crate::nfs::v4::filehandle::FileHandleManager::object_ino(
+                            &Nfs4FileHandle { data: layout_fh },
+                        )
+                        .filter(|&ino| ino != 0)
+                        .unwrap_or_else(|| {
+                            let export =
+                                self.file_handler.fh_manager().get_export_path().to_path_buf();
+                            use std::os::unix::fs::MetadataExt;
+                            std::fs::metadata(export.join(&file_ident))
+                                .map(|m| m.ino())
+                                .unwrap_or(0)
+                        });
                         if volume.is_empty() || file_id == 0 {
-                            // File already removed: the grant rows will be
+                            // A handle with no inode, on a file already
+                            // removed: the grant rows will be
                             // swept by REMOVE's reclaim, or — if this
                             // client never returns again — by the lease
                             // sweep (start_lease_sweep). Loud, not
@@ -7690,7 +7720,8 @@ mod tests {
     async fn a_layoutget_presenting_a_revoked_scsi_layout_is_bad_stateid_and_allocates_nothing() {
         let rig = ScsiRig::new("pvc-revoked").await;
         let s1 = granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
-        // The reclaim's step 1, as `recall_layouts_for_truncate` does it.
+        // A reclaim's step 1, on a recall that failed or was not
+        // followed by a return in time (`recall_scsi_holders`).
         let recalls = rig.lm.recall_layouts_for_file(&rig.file_key);
         assert_eq!(recalls.len(), 1);
         assert!(rig.lm.revoke_layout(&recalls[0].1));
@@ -7708,6 +7739,64 @@ mod tests {
 
         let fresh = granted_stateid(&rig.layoutget(2, MIB, MIB, rig.open).await);
         assert_ne!(fresh.other, s1.other, "the open stateid starts a new layout");
+    }
+
+    /// While the file's extents are being reclaimed, a LAYOUTGET on it is
+    /// NFS4ERR_RECALLCONFLICT — before anything is allocated or granted,
+    /// since the reclaim fences whoever holds rows when its recalls are
+    /// done — and is granted again once the reclaim is over.
+    #[tokio::test]
+    async fn a_layoutget_during_a_reclaim_of_the_file_is_recallconflict() {
+        let rig = ScsiRig::new("pvc-reclaiming").await;
+        let reclaim = rig
+            .lm
+            .begin_scsi_reclaim(
+                &rig.volume,
+                rig.ino,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            )
+            .await;
+        let room = rig.backend.extent_volume_headroom(&rig.volume).await.unwrap().unwrap();
+        let r = rig.layoutget(2, 0, MIB, rig.open).await;
+        assert!(matches!(r, OperationResult::LayoutGet(Nfs4Status::RecallConflict, None)), "{r:?}");
+        let mut e = crate::nfs::xdr::XdrEncoder::new();
+        crate::nfs::v4::compound::CompoundResponse::encode_result(&mut e, r);
+        let mut dec = crate::nfs::xdr::XdrDecoder::new(e.finish());
+        assert_eq!(dec.decode_u32().unwrap(), 50, "OP_LAYOUTGET");
+        assert_eq!(dec.decode_u32().unwrap(), 10061, "NFS4ERR_RECALLCONFLICT");
+        assert_eq!(
+            rig.backend.extent_volume_headroom(&rig.volume).await.unwrap().unwrap(),
+            room,
+            "nothing allocated"
+        );
+        assert!(rig.holders(0, MIB).await.is_empty(), "nothing granted");
+        assert_eq!(rig.lm.layout_count(), 0, "no handle minted");
+
+        drop(reclaim);
+        granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
+    }
+
+    /// A LAYOUTRETURN after the file was removed still drops the client's
+    /// rows. That is the moment REMOVE's reclaim recalls the layout and
+    /// waits for this return; finding the file by its path, which is
+    /// gone, left the rows behind and made the client a holder, fenced
+    /// for returning on time. The handle's filehandle carries the inode.
+    #[tokio::test]
+    async fn a_layoutreturn_after_the_file_is_removed_drops_its_rows() {
+        let rig = ScsiRig::new("pvc-removed").await;
+        assert_eq!(
+            FileHandleManager::object_ino(&rig.fh),
+            Some(rig.ino),
+            "the rig's handles carry the inode"
+        );
+        let s = granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
+        assert_eq!(rig.holders(0, MIB).await, vec![rig.client_id]);
+        std::fs::remove_file(rig._temp.path().join(&rig.file_key)).unwrap();
+
+        let r = rig.layoutreturn(0, u64::MAX, s).await;
+        assert!(matches!(r, OperationResult::LayoutReturn(Nfs4Status::Ok, None)), "{r:?}");
+        assert!(rig.holders(0, MIB).await.is_empty(), "the rows go with the return");
+        assert_eq!(rig.lm.layout_count(), 0);
     }
 
     /// A second-range LAYOUTGET and a full LAYOUTRETURN of the same

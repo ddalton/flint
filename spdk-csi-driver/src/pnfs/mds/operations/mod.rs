@@ -2484,16 +2484,17 @@ pub async fn lease_sweep_pass(
 }
 
 /// The scsi reclaim driver — §8's GC, FlintExtents' reclaim machine in
-/// code: recall every layout handle on the file (server-side revoke
-/// regardless of delivery, the F65 shape — an unreachable client is
-/// bound by the FENCE, not the recall), then drive the free through the
-/// belted path: complete → NotQuiescent{holders} → fence → retry.
-/// Bounded at 3 rounds because convergence is real — returned holders
-/// free clean, fenced holders quarantine, and the only thing that can
-/// extend the loop is a NEW grant racing in (the FreeRevalidates belt
-/// refusing is the machine-checked behaviour, not a bug). A
-/// non-converged reclaim leaves the rows for the next attempt and says
-/// so loudly.
+/// code: keep new grants out of the file, recall every layout handle on
+/// it and wait for the clients that took the recall to return
+/// (`recall_scsi_holders`; an unreachable client is bound by the FENCE,
+/// not the recall), then drive the free through the belted path:
+/// complete → NotQuiescent{holders} → fence → retry. Bounded at 3
+/// rounds because convergence is real — returned holders free clean,
+/// fenced holders quarantine, and the only thing that can extend the
+/// loop is a NEW grant racing in past the gate's deadline (the
+/// FreeRevalidates belt refusing is the machine-checked behaviour, not
+/// a bug). A non-converged reclaim leaves the rows for the next attempt
+/// and says so loudly.
 ///
 /// `from` = first byte to reclaim: 0 for REMOVE, new_size for a
 /// truncate-shrink. Returns the outcome, `None` = gave up (rows leak
@@ -2505,6 +2506,51 @@ pub async fn reclaim_scsi_extents(
     file_id: u64,
     from: u64,
 ) -> Option<crate::state_backend::extent_alloc::FreeOutcome> {
+    // As long as one callback may take to be answered: a client that
+    // answered the recall has had its I/O in flight for no longer.
+    let wait = callbacks
+        .map_or(crate::pnfs::mds::callback::DEFAULT_CB_TIMEOUT, |cb| cb.timeout());
+    let recall = callbacks.map(|cb| {
+        let cb = Arc::clone(cb);
+        move |session: crate::pnfs::mds::layout::SessionIdBytes,
+              stateid: crate::pnfs::mds::layout::LayoutStateId,
+              fh: Vec<u8>,
+              from: u64| {
+            let cb = Arc::clone(&cb);
+            async move {
+                cb.recall_scsi_layout(
+                    &crate::nfs::v4::protocol::SessionId(session),
+                    &stateid,
+                    fh,
+                    from,
+                )
+                .await
+            }
+        }
+    });
+    reclaim_scsi_extents_with(layout_manager, recall, wait, file_key, file_id, from).await
+}
+
+/// [`reclaim_scsi_extents`], with the CB_LAYOUTRECALL made by `recall`
+/// (`None` = no callback manager: every holder is fenced) and returns
+/// waited for up to `wait`.
+pub(crate) async fn reclaim_scsi_extents_with<R, Fut>(
+    layout_manager: &crate::pnfs::mds::layout::LayoutManager,
+    recall: Option<R>,
+    wait: Duration,
+    file_key: &str,
+    file_id: u64,
+    from: u64,
+) -> Option<crate::state_backend::extent_alloc::FreeOutcome>
+where
+    R: Fn(
+        crate::pnfs::mds::layout::SessionIdBytes,
+        crate::pnfs::mds::layout::LayoutStateId,
+        Vec<u8>,
+        u64,
+    ) -> Fut,
+    Fut: std::future::Future<Output = crate::pnfs::mds::callback::ScsiRecallAnswer>,
+{
     use crate::state_backend::extent_alloc::ExtentAllocError;
 
     let backend = layout_manager.state_backend();
@@ -2543,28 +2589,22 @@ pub async fn reclaim_scsi_extents(
         return None;
     }
 
-    // 1. Recall + revoke every handle on the file. The helper revokes
-    //    server-side whatever the delivery outcome; a client with no
-    //    back channel simply never hears, which is exactly why step 2
-    //    fences instead of waiting.
-    if let Some(cb) = callbacks {
-        let recalls = layout_manager.recall_layouts_for_file(file_key);
-        if !recalls.is_empty() {
-            let pairs: Vec<(crate::nfs::v4::protocol::SessionId, _, _)> = recalls
-                .into_iter()
-                .map(|(sid, stateid, fh)| (crate::nfs::v4::protocol::SessionId(sid), stateid, fh))
-                .collect();
-            crate::pnfs::mds::callback::recall_layouts_for_truncate(
-                cb,
-                layout_manager,
-                file_key,
-                from,
-                &pairs,
-            )
-            .await;
+    // 0. No new grants on the file until the free is done, and none
+    //    still on their way to a handle the recall below cannot see
+    //    (`LayoutManager::begin_scsi_reclaim`).
+    let _reclaiming = layout_manager
+        .begin_scsi_reclaim(&volume, file_id, tokio::time::Instant::now() + wait)
+        .await;
+
+    // 1. Recall every handle on the file and wait for the returns. A
+    //    client that cannot be reached, or does not return in time, has
+    //    its handle revoked, and step 2 fences it.
+    match recall {
+        Some(recall) => {
+            recall_scsi_holders(layout_manager, &recall, &volume, file_key, file_id, from, length, wait)
+                .await
         }
-    } else {
-        debug!("reclaim of '{}': no callback manager — holders will be fenced", file_key);
+        None => debug!("reclaim of '{}': no callback manager — holders will be fenced", file_key),
     }
 
     // 2. Fence-and-free. The snapshot the recall worked from is
@@ -2627,6 +2667,172 @@ pub async fn reclaim_scsi_extents(
         file_key, from
     );
     None
+}
+
+/// The longest pause between two looks for the returns a reclaim waits
+/// for. The first is 10 ms: a client with no I/O in flight returns
+/// within a round trip of answering.
+const RECLAIM_RETURN_MAX_PAUSE: Duration = Duration::from_millis(200);
+
+/// Step 1 of the reclaim: recall every layout on the file, and wait up to
+/// `wait` for the clients that took the recall to return it.
+///
+/// Fencing is for clients that cannot be reached, and a client that
+/// answered the recall and is draining its I/O is not one. This step
+/// used to revoke each handle as soon as its recall was answered, and
+/// the free that followed found that client's rows still there — its
+/// LAYOUTRETURN comes after the answer, once its I/O is done — and
+/// fenced it: its reservation on the volume preempted and the extents
+/// quarantined, for a client that did everything right. knfsd waits for
+/// the return instead (`nfsd4_cb_layout_done` polls the recall until the
+/// client's layouts are gone) and fences only once that wait runs out.
+///
+/// So, per answer:
+/// - accepted: wait until the client holds no rows in the range, which
+///   is its LAYOUTRETURN landing; still holding at the deadline, its
+///   handle is revoked and step 2 fences it;
+/// - no layout, for the whole file (`from` 0): it holds nothing of the
+///   file, so the rows the server still has for it are stale; they are
+///   dropped as its return would drop them, and the handle revoked, as
+///   knfsd drops the layouts when a recall finds none;
+/// - no layout, past a truncate point: waited for as if accepted. Its
+///   return may be on the way; and its rows in the range cannot simply
+///   be dropped, since one may be on an extent that straddles the
+///   truncate point, under a layout below it that the client still
+///   reads through;
+/// - failed: revoked at once, as before; only the fence binds it.
+#[allow(clippy::too_many_arguments)]
+async fn recall_scsi_holders<R, Fut>(
+    layout_manager: &crate::pnfs::mds::layout::LayoutManager,
+    recall: &R,
+    volume: &str,
+    file_key: &str,
+    file_id: u64,
+    from: u64,
+    length: u64,
+    wait: Duration,
+) where
+    R: Fn(
+        crate::pnfs::mds::layout::SessionIdBytes,
+        crate::pnfs::mds::layout::LayoutStateId,
+        Vec<u8>,
+        u64,
+    ) -> Fut,
+    Fut: std::future::Future<Output = crate::pnfs::mds::callback::ScsiRecallAnswer>,
+{
+    use crate::pnfs::mds::callback::ScsiRecallAnswer;
+
+    let backend = layout_manager.state_backend();
+    let recalls = layout_manager.recall_layouts_for_file(file_key);
+    if recalls.is_empty() {
+        return;
+    }
+    info!(
+        "📢 {} block-layout recall(s) for reclaim of '{}' [{}, ∞)",
+        recalls.len(),
+        file_key,
+        from
+    );
+    // Whose each layout is, read before a return can take the handle.
+    let owners: Vec<Option<u64>> = recalls
+        .iter()
+        .map(|(_, sid, _)| layout_manager.get_layout(sid).map(|l| l.owner.client_id))
+        .collect();
+    // Concurrent across sessions; one session's recalls queue on its
+    // back-channel slot (`send_layoutrecall_range`).
+    let answers = futures::future::join_all(
+        recalls.iter().map(|(session, sid, fh)| recall(*session, *sid, fh.clone(), from)),
+    )
+    .await;
+
+    let mut returning: Vec<(u64, crate::pnfs::mds::layout::LayoutStateId)> = Vec::new();
+    for (((_, sid, _), owner), answer) in recalls.iter().zip(&owners).zip(answers) {
+        match (answer, owner) {
+            // Gone already: its return dropped its rows.
+            (ScsiRecallAnswer::Accepted | ScsiRecallAnswer::NoLayout, None) => {}
+            (ScsiRecallAnswer::Accepted, Some(client)) => returning.push((*client, *sid)),
+            (ScsiRecallAnswer::NoLayout, Some(client)) if from > 0 => {
+                returning.push((*client, *sid))
+            }
+            (ScsiRecallAnswer::NoLayout, Some(client)) => {
+                let why = match backend
+                    .extent_layout_return(volume, file_id, *client, from, length)
+                    .await
+                {
+                    Ok(Ok(n)) => {
+                        if n > 0 {
+                            info!(
+                                "♻️  reclaim '{}': client {} holds no layout — dropped its {} \
+                                 stale grant row(s)",
+                                file_key, client, n
+                            );
+                        }
+                        None
+                    }
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(why) = why {
+                    warn!(
+                        "reclaim '{}': rows of client {} (no layout) not dropped: {} — the \
+                         free will fence it",
+                        file_key, client, why
+                    );
+                }
+                layout_manager.revoke_layout(sid);
+            }
+            (ScsiRecallAnswer::Failed(why), owner) => {
+                warn!(
+                    "❌ block-layout recall for reclaim of '{}' failed (client {:?}): {} — \
+                     revoked; the fence binds it",
+                    file_key, owner, why
+                );
+                layout_manager.revoke_layout(sid);
+            }
+        }
+    }
+    if returning.is_empty() {
+        return;
+    }
+
+    let started = tokio::time::Instant::now();
+    let deadline = started + wait;
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match backend.extent_reclaim_snapshot(volume, file_id, from, length).await {
+            Ok(Ok(holders)) => returning.retain(|(client, _)| holders.contains(client)),
+            Ok(Err(e)) => {
+                warn!("reclaim '{}': holders unknown ({}) — the free decides", file_key, e);
+                break;
+            }
+            Err(e) => {
+                warn!("reclaim '{}': holders unknown ({}) — the free decides", file_key, e);
+                break;
+            }
+        }
+        if returning.is_empty() {
+            info!(
+                "♻️  reclaim '{}': every recalled layout returned in {:?}",
+                file_key,
+                started.elapsed()
+            );
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(pause.min(deadline - now)).await;
+        pause = (pause * 2).min(RECLAIM_RETURN_MAX_PAUSE);
+    }
+    for (client, sid) in &returning {
+        warn!(
+            "♻️  reclaim '{}': client {} took the recall but did not return within {:?} — \
+             revoked, to be fenced",
+            file_key, client, wait
+        );
+        layout_manager.revoke_layout(sid);
+    }
 }
 
 // Implement PnfsOperations trait for PnfsOperationHandler
@@ -2724,10 +2930,19 @@ impl crate::pnfs::PnfsOperations for PnfsOperationHandler {
         ))
     }
 
-    fn scsi_layout_holder(&self, stateid: &[u8; 16]) -> Option<(u64, String)> {
+    fn scsi_layout_holder(&self, stateid: &[u8; 16]) -> Option<(u64, String, Vec<u8>)> {
         self.layout_manager
             .get_layout(stateid)
-            .map(|l| (l.owner.client_id, l.file_ident))
+            .map(|l| (l.owner.client_id, l.file_ident, l.filehandle))
+    }
+
+    fn enter_scsi_grant(
+        &self,
+        volume: &str,
+        file_id: u64,
+    ) -> Result<crate::pnfs::mds::layout::ScsiGrantTicket, crate::pnfs::mds::layout::ScsiReclaimInProgress>
+    {
+        self.layout_manager.enter_scsi_grant(volume, file_id)
     }
 
     fn keep_scsi_layout(&self, stateid: &[u8; 16]) -> Option<[u8; 16]> {
@@ -3118,6 +3333,213 @@ mod fallback_tests {
             .expect("clean path converges");
         assert_eq!(out.freed_extents, 1, "returned holder ⇒ clean free");
         assert_eq!(out.quarantined_extents, 0);
+    }
+
+    /// A block-layout file `{volume}/f` (inode 42) with one 8 KiB grant
+    /// and one recall handle per client: the reclaim tests' start.
+    async fn scsi_file_held_by(
+        volume: &str,
+        clients: &[u64],
+    ) -> (Arc<dyn crate::state_backend::StateBackend>, Arc<LayoutManager>, Vec<[u8; 16]>) {
+        let backend: Arc<dyn crate::state_backend::StateBackend> =
+            Arc::new(crate::state_backend::SqliteBackend::open_in_memory().unwrap());
+        let lm = Arc::new(LayoutManager::new(
+            Arc::new(DeviceRegistry::new()),
+            LayoutPolicy::RoundRobin,
+            8 * 1024 * 1024,
+            Arc::clone(&backend),
+        ));
+        lm.set_volume_geometry(
+            volume,
+            crate::pnfs::mds::layout::VolumeGeometry {
+                stripe_size: 0,
+                stripe_width: 0,
+                layout_class: crate::pnfs::mds::layout::LayoutClass::Scsi,
+            },
+        )
+        .await;
+        lm.register_extent_arena(volume, 1 << 20).await.unwrap();
+        let mut sids = Vec::new();
+        for (i, &client) in clients.iter().enumerate() {
+            backend.extent_grant(volume, 42, client, i as u64 * 8192, 8192, true).await.unwrap().unwrap();
+            let owner = LayoutOwner { client_id: client, session_id: [i as u8 + 1; 16], fsid: 1 };
+            sids.push(lm.register_scsi_layout(owner, Vec::new(), &format!("{volume}/f"), IoMode::ReadWrite));
+        }
+        (backend, lm, sids)
+    }
+
+    /// What a client does with a recall it takes: finish its I/O, then
+    /// LAYOUTRETURN [0, NFS4_UINT64_MAX), as Linux does — its rows drop
+    /// and the handle goes.
+    fn returns_after(
+        backend: &Arc<dyn crate::state_backend::StateBackend>,
+        lm: &Arc<LayoutManager>,
+        volume: &str,
+        client: u64,
+        sid: [u8; 16],
+        after: Duration,
+    ) {
+        let (backend, lm, volume) = (Arc::clone(backend), Arc::clone(lm), volume.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            backend
+                .extent_layout_return(&volume, 42, client, 0, i64::MAX as u64)
+                .await
+                .unwrap()
+                .unwrap();
+            lm.take_scsi_layout(&sid);
+        });
+    }
+
+    /// The bug: a client that took the recall and returned its layout a
+    /// moment later — its I/O draining, as every writer's is — was
+    /// fenced, because the reclaim revoked its handle on the answer and
+    /// freed at once, finding the rows the return had not dropped yet.
+    /// Waiting for the return frees its extents clean: no fence, no
+    /// quarantine.
+    #[tokio::test]
+    async fn a_client_that_returns_after_taking_the_recall_is_not_fenced() {
+        use crate::pnfs::mds::callback::ScsiRecallAnswer;
+        let (backend, lm, sids) = scsi_file_held_by("volR", &[7]).await;
+        let (b, l) = (Arc::clone(&backend), Arc::clone(&lm));
+        let recall = move |_session: [u8; 16], sid: [u8; 16], _fh: Vec<u8>, from: u64| {
+            assert_eq!(from, 0);
+            returns_after(&b, &l, "volR", 7, sid, Duration::from_millis(50));
+            async { ScsiRecallAnswer::Accepted }
+        };
+        assert_eq!(sids.len(), 1);
+        let started = std::time::Instant::now();
+        let out = reclaim_scsi_extents_with(&lm, Some(recall), Duration::from_secs(5), "volR/f", 42, 0)
+            .await
+            .expect("converges");
+        assert_eq!((out.freed_extents, out.quarantined_extents), (1, 0), "freed clean, not fenced");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(lm.layout_count(), 0, "the client's own return took the handle");
+    }
+
+    /// Of two clients that took the recall, the one that never returns
+    /// is revoked at the deadline and fenced; the one that returned is
+    /// not, and its extent frees clean beside the other's quarantine.
+    #[tokio::test]
+    async fn a_client_that_takes_the_recall_and_never_returns_is_fenced_at_the_deadline() {
+        use crate::pnfs::mds::callback::ScsiRecallAnswer;
+        let (backend, lm, sids) = scsi_file_held_by("volS", &[7, 8]).await;
+        let (b, l, returner) = (Arc::clone(&backend), Arc::clone(&lm), sids[0]);
+        let recall = move |_session: [u8; 16], sid: [u8; 16], _fh: Vec<u8>, _from: u64| {
+            if sid[4..] == returner[4..] {
+                returns_after(&b, &l, "volS", 7, sid, Duration::from_millis(30));
+            }
+            async { ScsiRecallAnswer::Accepted }
+        };
+        let wait = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let out = reclaim_scsi_extents_with(&lm, Some(recall), wait, "volS/f", 42, 0)
+            .await
+            .expect("converges");
+        assert!(started.elapsed() >= wait, "waited the deadline out: {:?}", started.elapsed());
+        assert_eq!((out.freed_extents, out.quarantined_extents), (1, 1));
+        assert_eq!(
+            lm.check_scsi_stateid(&sids[1], 8, "volS/f"),
+            Err(crate::pnfs::mds::layout::ScsiStateidRefusal::Revoked),
+            "the silent client's layout is revoked"
+        );
+    }
+
+    /// A client answering NOMATCHING_LAYOUT to a recall of the whole
+    /// file holds nothing of it: the rows still on the books for it are
+    /// stale, so they drop as its return would drop them, and there is
+    /// neither a wait nor a fence.
+    #[tokio::test]
+    async fn a_client_with_no_layout_left_is_neither_waited_for_nor_fenced() {
+        use crate::pnfs::mds::callback::ScsiRecallAnswer;
+        let (_backend, lm, sids) = scsi_file_held_by("volN", &[7]).await;
+        let recall =
+            |_session: [u8; 16], _sid: [u8; 16], _fh: Vec<u8>, _from: u64| async { ScsiRecallAnswer::NoLayout };
+        let started = std::time::Instant::now();
+        let out = reclaim_scsi_extents_with(&lm, Some(recall), Duration::from_secs(5), "volN/f", 42, 0)
+            .await
+            .expect("converges");
+        assert!(started.elapsed() < Duration::from_secs(1), "no wait: {:?}", started.elapsed());
+        assert_eq!((out.freed_extents, out.quarantined_extents), (1, 0));
+        assert_eq!(
+            lm.check_scsi_stateid(&sids[0], 7, "volN/f"),
+            Err(crate::pnfs::mds::layout::ScsiStateidRefusal::Revoked)
+        );
+    }
+
+    /// Past a truncate point NOMATCHING is not taken as leave to drop the
+    /// client's rows (one may sit on an extent that straddles the point,
+    /// under a layout the client still holds below it): it is waited for
+    /// like a recall taken, and fenced at the deadline if the rows stay.
+    #[tokio::test]
+    async fn no_layout_past_a_truncate_point_is_waited_for_not_dropped() {
+        use crate::pnfs::mds::callback::ScsiRecallAnswer;
+        let (_backend, lm, _sids) = scsi_file_held_by("volT", &[7]).await;
+        let recall = |_session: [u8; 16], _sid: [u8; 16], _fh: Vec<u8>, from: u64| {
+            assert_eq!(from, 4096);
+            async { ScsiRecallAnswer::NoLayout }
+        };
+        let wait = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let out = reclaim_scsi_extents_with(&lm, Some(recall), wait, "volT/f", 42, 4096).await;
+        assert!(started.elapsed() >= wait, "waited: {:?}", started.elapsed());
+        assert!(out.as_ref().is_some_and(|o| o.freed_extents == 0), "fenced, not freed clean: {out:?}");
+    }
+
+    /// A recall the client refused, or that never reached it, is not
+    /// waited on: revoked at once, and the free fences the holder.
+    #[tokio::test]
+    async fn a_failed_recall_is_fenced_without_waiting() {
+        use crate::pnfs::mds::callback::ScsiRecallAnswer;
+        let (_backend, lm, sids) = scsi_file_held_by("volF", &[7]).await;
+        let recall = |_session: [u8; 16], _sid: [u8; 16], _fh: Vec<u8>, _from: u64| async {
+            ScsiRecallAnswer::Failed("CB_LAYOUTRECALL BadStateId".into())
+        };
+        let started = std::time::Instant::now();
+        let out = reclaim_scsi_extents_with(&lm, Some(recall), Duration::from_secs(5), "volF/f", 42, 0)
+            .await
+            .expect("converges");
+        assert!(started.elapsed() < Duration::from_secs(1), "no wait: {:?}", started.elapsed());
+        assert_eq!((out.freed_extents, out.quarantined_extents), (0, 1), "fenced");
+        assert_eq!(
+            lm.check_scsi_stateid(&sids[0], 7, "volF/f"),
+            Err(crate::pnfs::mds::layout::ScsiStateidRefusal::Revoked)
+        );
+    }
+
+    /// The reclaim's gate on its file: LAYOUTGETs are refused from the
+    /// moment it begins (RECALLCONFLICT), a grant already past that
+    /// check is waited for, other files are untouched, and the file
+    /// opens again when the reclaim is done. A grant that never commits
+    /// holds the reclaim up only to its deadline.
+    #[tokio::test]
+    async fn a_reclaim_keeps_new_grants_out_and_waits_for_those_in_flight() {
+        let (_backend, lm, _sids) = scsi_file_held_by("volG", &[]).await;
+        let far = || tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let in_flight = lm.enter_scsi_grant("volG", 42).expect("no reclaim yet");
+        let begin = lm.begin_scsi_reclaim("volG", 42, far());
+        tokio::pin!(begin);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut begin).await.is_err(),
+            "the reclaim waits for the grant in flight"
+        );
+        assert!(lm.enter_scsi_grant("volG", 42).is_err(), "and refuses new ones meanwhile");
+        let other = lm.enter_scsi_grant("volG", 43).expect("another file is not reclaimed");
+        drop(in_flight);
+        let reclaim = tokio::time::timeout(Duration::from_secs(1), begin)
+            .await
+            .expect("goes on once the grant commits");
+        assert!(lm.enter_scsi_grant("volG", 42).is_err(), "refused for as long as it lasts");
+        drop(reclaim);
+        drop(other);
+        let ticket = lm.enter_scsi_grant("volG", 42).expect("open again once it is done");
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(150);
+        let _stuck = lm.begin_scsi_reclaim("volG", 42, deadline).await;
+        assert!(tokio::time::Instant::now() >= deadline, "a stuck grant holds it to the deadline");
+        drop(ticket);
     }
 
     /// The functional-fence backstop: a fence during reclaim evicts the
