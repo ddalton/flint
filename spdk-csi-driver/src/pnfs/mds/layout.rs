@@ -2171,8 +2171,8 @@ impl LayoutManager {
     ///     appeared in more than one unit.
     ///
     /// The byte ranges never reached the wire and were never missed:
-    /// LAYOUTGET's `layout4` offset/length come from the REQUEST (see
-    /// `operations::layoutget`), and the stripe pattern itself travels
+    /// LAYOUTGET's `layout4` offset/length are the granted range (see
+    /// `operations::GRANTED_RANGE`), and the stripe pattern itself travels
     /// as stripe_unit + `nfl_first_stripe_index`. Rotation-aware
     /// chunking, where it is genuinely needed (the fallback proxy), is
     /// [`FilePlacement::split_at_stripe_bounds`] — which rotates, as
