@@ -76,6 +76,14 @@ pub const LAYOUT_SEQID_BASE: u32 = 1;
 /// up-front gate check gives) rather than a hard error.
 pub const GRANT_RACED_TRUNCATE: &str = "grant raced a truncate";
 
+/// `grant_layout`'s refusal of the stateid a LAYOUTGET presented: a
+/// layout stateid this server revoked, or holds for another client or
+/// another file, or whose seqid is ahead of the one held. layoutget
+/// answers NFS4ERR_BAD_STATEID, and Linux drops its layout for the file
+/// and asks again with its OPEN stateid
+/// (`nfs4_layoutget_handle_exception`).
+pub const PRESENTED_STATEID_INVALID: &str = "presented layout stateid is not valid here";
+
 /// F67 sentinel prefix: a nonzero-size stub has NO placement binding
 /// anywhere (backend and stub xattr both empty). Minting a fresh
 /// file_id here would strand any striped data behind a new identity —
@@ -126,6 +134,31 @@ pub fn state_key(stateid: &LayoutStateId) -> LayoutStateId {
 /// The seqid currently on a stateid.
 pub fn seqid_of(stateid: &LayoutStateId) -> u32 {
     u32::from_be_bytes([stateid[0], stateid[1], stateid[2], stateid[3]])
+}
+
+/// The seqid after `seqid`, for a LAYOUTGET that extends a layout and
+/// for a CB_LAYOUTRECALL. §20.3.3 forbids a zero seqid, so a wrap skips
+/// it.
+pub fn next_seqid(seqid: u32) -> u32 {
+    match seqid.wrapping_add(1) {
+        0 => LAYOUT_SEQID_BASE,
+        n => n,
+    }
+}
+
+/// The iomode a layout holding `segments` is held for: write-capable if
+/// any segment is, READ otherwise. A layout with no segments, a scsi
+/// recall handle, keeps `current`.
+fn held_iomode(segments: &[LayoutSegment], current: IoMode) -> IoMode {
+    if segments.is_empty() {
+        current
+    } else if segments.iter().any(|s| s.iomode == IoMode::ReadWrite) {
+        IoMode::ReadWrite
+    } else if segments.iter().any(|s| s.iomode == IoMode::Any) {
+        IoMode::Any
+    } else {
+        IoMode::Read
+    }
 }
 
 /// 16-byte NFSv4.1 session id (mirrors `nfs::v4::protocol::SessionId`).
@@ -1974,13 +2007,32 @@ impl LayoutManager {
         self.unindex_file(&layout);
         self.persist_delete(*stateid);
         if let Some(mut v) = self.by_owner.get_mut(&layout.owner.client_id) {
-            v.retain(|s| s != stateid);
+            v.retain(|s| state_key(s) != state_key(stateid));
         }
         Some(layout)
     }
 
-    pub fn generate_layout(
+    /// LAYOUTGET's grant: the layout the client holds for the file,
+    /// extended in place, or a new one.
+    ///
+    /// `presented` is the stateid the LAYOUTGET carried. A client that
+    /// holds a layout for a file sends that layout's stateid, and RFC
+    /// 8881 §12.5.3 keeps one layout stateid per client and file: the
+    /// reply carries the same `other` with the seqid bumped. A new
+    /// stateid instead reads to Linux as "an entirely new state ID"
+    /// (`pnfs_layout_process`): it marks every segment it holds for
+    /// return, drops the reply and sends that I/O through the MDS. A
+    /// writer that opened a file a reader on the same client held a READ
+    /// layout for took that path for its whole writeback.
+    ///
+    /// Any other stateid is the client's first LAYOUTGET for the file
+    /// (an OPEN, lock or delegation stateid) and gets a new layout. A
+    /// layout stateid this server revoked is refused instead: the client
+    /// still thinks it holds the layout, and a new stateid would take it
+    /// down the same path.
+    pub fn grant_layout(
         &self,
+        presented: &LayoutStateId,
         owner: LayoutOwner,
         filehandle: Vec<u8>,
         file_key: &str,
@@ -1988,6 +2040,117 @@ impl LayoutManager {
         length: u64,
         iomode: IoMode,
     ) -> Result<LayoutState, String> {
+        let key = state_key(presented);
+        if self.layouts.contains_key(&key) {
+            return self.extend_layout(&key, presented, owner, file_key, offset, length, iomode);
+        }
+        if self.revoked.contains_key(&key) {
+            debug!(
+                "LAYOUTGET presented revoked layout stateid {:?} for '{}' → BAD_STATEID",
+                &presented[4..8],
+                file_key,
+            );
+            return Err(PRESENTED_STATEID_INVALID.to_string());
+        }
+        self.generate_layout(owner, filehandle, file_key, offset, length, iomode)
+    }
+
+    /// Extend the layout `key` names to cover `iomode` too, in place:
+    /// the same `other` with the seqid bumped, this iomode's segments
+    /// regenerated from the file's pinned placement beside the ones the
+    /// client holds for the other iomode, and the layout write-capable if
+    /// either is. The state returned carries this grant's segments, the
+    /// ones the reply encodes.
+    ///
+    /// The truncate gate is read while this entry is locked, and that is
+    /// what keeps audit C6 closed here without `generate_layout`'s
+    /// publish-then-recheck. The entry is already in `layouts`, so the
+    /// truncate recall's scan selects it, and the recall's seqid bump
+    /// (`bump_recall_stateid`) takes this same lock. If the bump comes
+    /// first, the mark was armed before it and is seen here: the
+    /// extension is refused and nothing changes. If this comes first,
+    /// the recall covers the extended layout, one seqid above the
+    /// reply's. An entry the recall has already revoked is gone, and the
+    /// client's stateid with it: refused, never put back.
+    #[allow(clippy::too_many_arguments)]
+    fn extend_layout(
+        &self,
+        key: &LayoutStateId,
+        presented: &LayoutStateId,
+        owner: LayoutOwner,
+        file_key: &str,
+        offset: u64,
+        length: u64,
+        iomode: IoMode,
+    ) -> Result<LayoutState, String> {
+        // Whatever reads other maps is done before the entry is locked;
+        // the gate is the only one read under it.
+        let (placement, segments) = self.grant_segments(file_key, offset, length, iomode)?;
+        let gate_ident = truncate_gate_key(&placement, file_key);
+
+        let Some(mut entry) = self.layouts.get_mut(key) else {
+            // Returned or revoked since grant_layout looked.
+            return Err(PRESENTED_STATEID_INVALID.to_string());
+        };
+        let held = seqid_of(&entry.stateid);
+        // knfsd's check (`nfsd4_stateid_generation_after`): a seqid ahead
+        // of the one held was never handed out. One behind is a client
+        // that has not yet seen a reply or a recall, which is no error.
+        let ahead = (seqid_of(presented).wrapping_sub(held) as i32) > 0;
+        if entry.owner.client_id != owner.client_id || entry.file_ident != gate_ident || ahead {
+            warn!(
+                "LAYOUTGET for '{}' presented layout stateid {:?} (seqid {}) held by client {} \
+                 for '{}' at seqid {} → BAD_STATEID",
+                file_key,
+                &presented[4..8],
+                seqid_of(presented),
+                entry.owner.client_id,
+                entry.file_ident,
+                held,
+            );
+            return Err(PRESENTED_STATEID_INVALID.to_string());
+        }
+        if self.truncate_dirty.contains_key(&gate_ident) {
+            warn!(
+                "⏳ LAYOUTGET extending a held layout on '{}' raced a truncate — mark armed \
+                 after the gate check; refusing and leaving the layout as it was",
+                file_key,
+            );
+            return Err(GRANT_RACED_TRUNCATE.to_string());
+        }
+        let next = next_seqid(held);
+        entry.stateid[0..4].copy_from_slice(&next.to_be_bytes());
+        // Linux holds a segment per iomode (READ and RW lsegs side by
+        // side), and returns them per iomode.
+        entry.segments.retain(|s| s.iomode != iomode);
+        entry.segments.extend(segments.iter().cloned());
+        entry.iomode = held_iomode(&entry.segments, entry.iomode);
+        // The session this LAYOUTGET came on is the one the client uses
+        // now, so a recall goes there.
+        entry.owner.session_id = owner.session_id;
+        let snapshot = entry.clone();
+        drop(entry);
+        self.persist(&snapshot);
+        debug!(
+            "Extended layout {:?} for '{}' to {:?} at seqid {}, client {}",
+            &snapshot.stateid[4..8],
+            file_key,
+            snapshot.iomode,
+            next,
+            owner.client_id,
+        );
+        Ok(LayoutState { segments, ..snapshot })
+    }
+
+    /// The file's pinned placement and the stripe segments a grant on it
+    /// carries, for a new layout and an extended one alike.
+    fn grant_segments(
+        &self,
+        file_key: &str,
+        offset: u64,
+        length: u64,
+        iomode: IoMode,
+    ) -> Result<(FilePlacement, Vec<LayoutSegment>), String> {
         // Every grant goes through the file's pinned placement — never
         // the live registry's current membership/order. A file whose
         // pinned DS is gone gets a refusal (client retries/backs off),
@@ -2018,16 +2181,29 @@ impl LayoutManager {
 
         let segments = match self.policy {
             LayoutPolicyImpl::RoundRobin => {
-                self.generate_roundrobin_layout(offset, length, &devices)?
+                self.generate_roundrobin_layout(offset, length, iomode, &devices)?
             }
             LayoutPolicyImpl::Stripe => {
-                self.generate_stripe_layout(offset, length, &devices, placement.stripe_size)?
+                self.generate_stripe_layout(offset, length, iomode, &devices, placement.stripe_size)?
             }
             LayoutPolicyImpl::Locality => {
                 // TODO: Implement locality-aware layout
-                self.generate_roundrobin_layout(offset, length, &devices)?
+                self.generate_roundrobin_layout(offset, length, iomode, &devices)?
             }
         };
+        Ok((placement, segments))
+    }
+
+    pub fn generate_layout(
+        &self,
+        owner: LayoutOwner,
+        filehandle: Vec<u8>,
+        file_key: &str,
+        offset: u64,
+        length: u64,
+        iomode: IoMode,
+    ) -> Result<LayoutState, String> {
+        let (placement, segments) = self.grant_segments(file_key, offset, length, iomode)?;
 
         let stateid = Self::generate_stateid();
         let gate_ident = truncate_gate_key(&placement, file_key);
@@ -2119,6 +2295,7 @@ impl LayoutManager {
         &self,
         offset: u64,
         length: u64,
+        iomode: IoMode,
         devices: &[DeviceInfo],
     ) -> Result<Vec<LayoutSegment>, String> {
         if devices.is_empty() {
@@ -2131,7 +2308,9 @@ impl LayoutManager {
             .map(|(i, device)| LayoutSegment {
                 offset,
                 length,
-                iomode: IoMode::ReadWrite,
+                // The grant's own: a LAYOUTRETURN of one iomode takes the
+                // segments of that iomode and leaves the rest.
+                iomode,
                 device_id: device.device_id.clone(),
                 stripe_index: i as u32,
                 pattern_offset: 0,
@@ -2181,6 +2360,7 @@ impl LayoutManager {
         &self,
         offset: u64,
         length: u64,
+        iomode: IoMode,
         devices: &[DeviceInfo],
         stripe_size: u64,
     ) -> Result<Vec<LayoutSegment>, String> {
@@ -2201,7 +2381,7 @@ impl LayoutManager {
             .map(|(i, device)| LayoutSegment {
                 offset,
                 length,
-                iomode: IoMode::ReadWrite,
+                iomode,
                 device_id: device.device_id.clone(),
                 stripe_index: i as u32,
                 pattern_offset: stripe_start,
@@ -2233,37 +2413,121 @@ impl LayoutManager {
             return Ok(());
         }
         if let Some((_, layout)) = self.layouts.remove(&state_key(stateid)) {
-            self.unindex_file(&layout);
             debug!(
                 "Layout returned: stateid={:?}, segments={}, client={}",
                 &stateid[0..4],
                 layout.segments.len(),
                 layout.owner.client_id,
             );
-
-            // Drop from the by-client index. Empty entries are removed so the
-            // map doesn't accumulate stale clientid keys after long-running
-            // clients hand back all their layouts.
-            if let Some(mut entry) = self.by_owner.get_mut(&layout.owner.client_id) {
-                entry.retain(|s| state_key(s) != state_key(stateid));
-                let now_empty = entry.is_empty();
-                drop(entry);
-                if now_empty {
-                    self.by_owner.remove(&layout.owner.client_id);
-                }
-            }
-
-            // Decrement active layout counts for affected devices
-            for segment in &layout.segments {
-                let _ = self.device_registry.decrement_layout_count(&segment.device_id);
-            }
-
-            self.persist_delete(*stateid);
-
+            self.forget_returned(&layout);
             Ok(())
         } else {
             Err(format!("Layout not found: {:?}", &stateid[0..4]))
         }
+    }
+
+    /// The indexes, device counts and record of a layout just taken out
+    /// of `layouts` by a return.
+    fn forget_returned(&self, layout: &LayoutState) {
+        self.unindex_file(layout);
+        // Drop from the by-client index. Empty entries are removed so the
+        // map doesn't accumulate stale clientid keys after long-running
+        // clients hand back all their layouts.
+        if let Some(mut entry) = self.by_owner.get_mut(&layout.owner.client_id) {
+            entry.retain(|s| state_key(s) != state_key(&layout.stateid));
+            let now_empty = entry.is_empty();
+            drop(entry);
+            if now_empty {
+                self.by_owner.remove(&layout.owner.client_id);
+            }
+        }
+        // Decrement active layout counts for affected devices
+        for segment in &layout.segments {
+            let _ = self.device_registry.decrement_layout_count(&segment.device_id);
+        }
+        self.persist_delete(layout.stateid);
+    }
+
+    /// LAYOUTRETURN of one file's layout for `iomode` (RFC 8881
+    /// §18.44.3): its segments of that iomode go, all of them for ANY.
+    /// A layout with none left is gone, as `return_layout` drops it, and
+    /// the answer is `None` (no `lrs_present`). One with segments left
+    /// stays, and the answer is its stateid, with the seqid bumped if a
+    /// segment went: the reply's `lrs_stateid`, which Linux takes as the
+    /// layout it still holds (`pnfs_layoutreturn_free_lsegs`).
+    ///
+    /// Linux returns per iomode. A writer closing while a reader on the
+    /// same client still has the file open returns RW and keeps its READ
+    /// segment (`pnfs_roc` skips READ segments while a READ open
+    /// remains). Dropping the whole layout instead, with no
+    /// `lrs_present`, made the client drop its READ segment too, and the
+    /// reader's next read cost a LAYOUTGET.
+    ///
+    /// The range is not consulted. Every segment is whole-file
+    /// (`GRANTED_RANGE`), so any range a return names intersects it, and
+    /// Linux frees a segment that a returned range intersects whole
+    /// (`pnfs_mark_matching_lsegs_invalid`). A revoked layout's return is
+    /// `None`, as `return_layout` answers it.
+    pub fn return_layout_iomode(
+        &self,
+        stateid: &LayoutStateId,
+        iomode: IoMode,
+    ) -> Result<Option<LayoutStateId>, String> {
+        let key = state_key(stateid);
+        if self.revoked.remove(&key).is_some() {
+            debug!(
+                "LAYOUTRETURN of revoked stateid {:?} — answering OK (we took it)",
+                &stateid[0..4],
+            );
+            return Ok(None);
+        }
+        let returned = |s: &LayoutSegment| iomode == IoMode::Any || s.iomode == iomode;
+        // One lock across deciding and acting: the entry API holds the
+        // shard, so an extension cannot add a segment between the two.
+        let mut entry = match self.layouts.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(e) => e,
+            dashmap::mapref::entry::Entry::Vacant(_) => {
+                return Err(format!("Layout not found: {:?}", &stateid[0..4]));
+            }
+        };
+        if entry.get().segments.iter().all(returned) {
+            let (_, layout) = entry.remove_entry();
+            debug!(
+                "Layout returned ({:?}): stateid={:?}, segments={}, client={}",
+                iomode,
+                &stateid[0..4],
+                layout.segments.len(),
+                layout.owner.client_id,
+            );
+            self.forget_returned(&layout);
+            return Ok(None);
+        }
+        let l = entry.get_mut();
+        let (kept, gone): (Vec<LayoutSegment>, Vec<LayoutSegment>) =
+            std::mem::take(&mut l.segments).into_iter().partition(|s| !returned(s));
+        l.segments = kept;
+        if !gone.is_empty() {
+            let next = next_seqid(seqid_of(&l.stateid));
+            l.stateid[0..4].copy_from_slice(&next.to_be_bytes());
+            l.iomode = held_iomode(&l.segments, l.iomode);
+        }
+        let snapshot = l.clone();
+        drop(entry);
+        if !gone.is_empty() {
+            for segment in &gone {
+                let _ = self.device_registry.decrement_layout_count(&segment.device_id);
+            }
+            self.persist(&snapshot);
+            debug!(
+                "Layout {:?} returned for {:?}: {} segment(s) kept, now {:?} at seqid {}",
+                &stateid[4..8],
+                iomode,
+                snapshot.segments.len(),
+                snapshot.iomode,
+                seqid_of(&snapshot.stateid),
+            );
+        }
+        Ok(Some(snapshot.stateid))
     }
 
     /// Server-side forcible removal of a layout — RFC 5661 §12.5.5.2
@@ -2411,8 +2675,7 @@ impl LayoutManager {
         key: &LayoutStateId,
     ) -> Option<(SessionIdBytes, LayoutStateId, Vec<u8>)> {
         let mut entry = self.layouts.get_mut(key)?;
-        let next = seqid_of(&entry.stateid).wrapping_add(1);
-        let next = if next == 0 { LAYOUT_SEQID_BASE } else { next };
+        let next = next_seqid(seqid_of(&entry.stateid));
         entry.stateid[0..4].copy_from_slice(&next.to_be_bytes());
         let to_send = entry.stateid;
         let owner_session = entry.owner.session_id;
@@ -3622,6 +3885,69 @@ mod tests {
         let fresh = recall_fixture();
         fresh.load_records(vec![restored.to_record()]);
         assert_eq!(fresh.recall_layouts_for_file(&layout.file_ident).len(), 1);
+    }
+
+    /// A layout's record follows its seqid. Extending the layout (a
+    /// LAYOUTGET presenting its stateid) and recalling it each move the
+    /// seqid on, and each move replaces the layout's row rather than
+    /// adding one. A return, at the current seqid or at one the client
+    /// holds from before a recall reached it, and a revoke leave no row.
+    /// A row left behind is a layout nobody holds after the next MDS
+    /// restart: a writer in `write_capable_holders`, a recall for a
+    /// layout the client gave back.
+    #[tokio::test]
+    async fn a_layouts_record_follows_its_seqid_and_goes_with_it() {
+        let mgr = recall_fixture();
+        let backend = mgr.state_backend();
+        let rows = || {
+            let backend = Arc::clone(&backend);
+            async move { backend.list_layouts().await.unwrap() }
+        };
+        let only_row = |rows: Vec<LayoutRecord>| {
+            assert_eq!(rows.len(), 1, "one row per layout: {rows:?}");
+            LayoutState::from_record(rows.into_iter().next().unwrap())
+        };
+        let grant = |presented: &LayoutStateId, iomode| {
+            mgr.grant_layout(presented, test_owner(1), vec![0xA], "file-a", 0, u64::MAX, iomode)
+                .unwrap()
+        };
+
+        let read = grant(&[0u8; 16], IoMode::Read);
+        assert_eq!(only_row(rows().await).stateid, read.stateid);
+
+        let rw = grant(&read.stateid, IoMode::ReadWrite);
+        assert_eq!(state_key(&rw.stateid), state_key(&read.stateid));
+        assert_eq!(seqid_of(&rw.stateid), 2);
+        let row = only_row(rows().await);
+        assert_eq!((row.stateid, row.iomode), (rw.stateid, IoMode::ReadWrite), "the extension's row");
+
+        let recalled = mgr.recall_layouts_for_file(&read.file_ident);
+        assert_eq!(recalled.len(), 1);
+        let at_recall = recalled[0].1;
+        assert_eq!(seqid_of(&at_recall), 3);
+        assert_eq!(only_row(rows().await).stateid, at_recall, "the recall's row");
+
+        // What a restart loads back is the layout as it stands.
+        let fresh = recall_fixture();
+        fresh.load_records(rows().await);
+        assert_eq!(fresh.layouts_for_client(1).len(), 1);
+        let restored = fresh.get_layout(&read.stateid).unwrap();
+        assert_eq!((restored.stateid, restored.iomode), (at_recall, IoMode::ReadWrite));
+
+        // A return of RW leaves READ, at the next seqid, in the row too.
+        let kept = mgr.return_layout_iomode(&at_recall, IoMode::ReadWrite).unwrap().unwrap();
+        assert_eq!(seqid_of(&kept), 4);
+        let row = only_row(rows().await);
+        assert_eq!((row.stateid, row.iomode), (kept, IoMode::Read), "the partial return's row");
+
+        // Returned at the seqid the client had before the recall reached it.
+        mgr.return_layout(&rw.stateid).unwrap();
+        assert!(rows().await.is_empty(), "a returned layout leaves no row");
+
+        let again = grant(&[0u8; 16], IoMode::Read);
+        let again = grant(&again.stateid, IoMode::ReadWrite);
+        assert!(mgr.revoke_layout(&again.stateid));
+        assert!(rows().await.is_empty(), "a revoked layout leaves no row");
     }
 
     #[test]

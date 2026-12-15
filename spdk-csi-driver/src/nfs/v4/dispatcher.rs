@@ -3422,6 +3422,17 @@ impl CompoundDispatcher {
         
         debug!("📥📥📥 LAYOUTGET RECEIVED 📥📥📥");
         debug!("📥 LAYOUTGET: offset={}, length={}, iomode={}, layout_type={}", offset, length, iomode, layout_type);
+
+        // A layout is granted READ or RW. LAYOUTIOMODE4_ANY is for
+        // LAYOUTRETURN and CB_LAYOUTRECALL, and a LAYOUTGET asking for it
+        // "MUST return NFS4ERR_BADIOMODE" (RFC 8881 §18.43.3), as one
+        // asking for anything that is not an iomode does. Ahead of the
+        // delegation fence and the scsi path, so it starts no recall and
+        // reaches no grant.
+        if !matches!(iomode, 1 | 2) {
+            warn!("❌ LAYOUTGET for iomode {} — only READ (1) and RW (2) are granted → BADIOMODE", iomode);
+            return OperationResult::LayoutGet(Nfs4Status::BadIoMode, None);
+        }
         
         // Get current filehandle
         let (filehandle, file_key, fs_path) = match context.current_fh {
@@ -3530,9 +3541,8 @@ impl CompoundDispatcher {
             }
         }
 
-        // Conflict site 9 (design §5.2, slice 5): a write-capable
-        // layout — RW, or ANY, which the client may write under — on a
-        // file some other client holds a READ delegation on. The
+        // Conflict site 9 (design §5.2, slice 5): an RW layout on a file
+        // some other client holds a READ delegation on. The
         // holder's cache would go stale with no RPC ever crossing the
         // MDS, so recall first and answer LAYOUTTRYLATER: the same
         // "come back once the stripes are consistent" the truncate-
@@ -3542,7 +3552,7 @@ impl CompoundDispatcher {
         // across the grant so rule 6's index sees the layout before
         // any grant can re-check. Both classes: a scsi RW layout is a
         // block-level writer the MDS sees even less of.
-        let _deleg_guard = if matches!(iomode, 2 | 3) {
+        let _deleg_guard = if iomode == 2 {
             match self.deleg_fence_stub_path(&fs_path, context, "layoutget_rw") {
                 Ok(g) => g,
                 Err(_) => {
@@ -3603,11 +3613,8 @@ impl CompoundDispatcher {
             iomode: match iomode {
                 1 => IoMode::Read,
                 2 => IoMode::ReadWrite,
-                3 => IoMode::Any,
-                _ => {
-                    warn!("❌ Bad iomode: {}", iomode);
-                    return OperationResult::LayoutGet(Nfs4Status::BadIoMode, None);
-                }
+                // Refused above.
+                _ => return OperationResult::LayoutGet(Nfs4Status::BadIoMode, None),
             },
             offset,
             length,
@@ -3741,6 +3748,12 @@ impl CompoundDispatcher {
                     // confirmed.
                     crate::pnfs::mds::operations::LayoutGetError::TryLater => {
                         Nfs4Status::LayoutTrylater
+                    }
+                    // A layout stateid that cannot be extended: Linux
+                    // drops its layout for the file and asks again with
+                    // its OPEN stateid.
+                    crate::pnfs::mds::operations::LayoutGetError::BadStateId => {
+                        Nfs4Status::BadStateId
                     }
                     _ => Nfs4Status::LayoutUnavail,
                 };
@@ -4360,7 +4373,7 @@ impl CompoundDispatcher {
             Some(h) => h,
             None => {
                 warn!("LAYOUTRETURN received but pNFS not configured");
-                return OperationResult::LayoutReturn(Nfs4Status::NotSupp);
+                return OperationResult::LayoutReturn(Nfs4Status::NotSupp, None);
             }
         };
 
@@ -4375,7 +4388,7 @@ impl CompoundDispatcher {
                 .unwrap_or(0),
             None => {
                 warn!("LAYOUTRETURN without preceding SEQUENCE");
-                return OperationResult::LayoutReturn(Nfs4Status::OpNotInSession);
+                return OperationResult::LayoutReturn(Nfs4Status::OpNotInSession, None);
             }
         };
 
@@ -4396,7 +4409,7 @@ impl CompoundDispatcher {
             4 => LayoutType::FlexFiles,  // RFC 8435 — accepted on return only
             5 => {
                 let Some(pnfs) = &self.pnfs_handler else {
-                    return OperationResult::LayoutReturn(Nfs4Status::Ok);
+                    return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                 };
                 match return_body {
                     LayoutReturn4Body::File { offset, length, stateid, .. } => {
@@ -4409,14 +4422,14 @@ impl CompoundDispatcher {
                             // the benign shape, same as the files path
                             // after a revoke.
                             debug!("LAYOUTRETURN (scsi): unknown stateid — treating as done");
-                            return OperationResult::LayoutReturn(Nfs4Status::Ok);
+                            return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                         };
                         // Drop the allocator's grant rows: this is the
                         // client's quiescence promise, and what lets a
                         // reclaim of these extents complete cleanly
                         // instead of quarantining.
                         let Some(backend) = pnfs.extent_backend() else {
-                            return OperationResult::LayoutReturn(Nfs4Status::Ok);
+                            return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                         };
                         let volume = file_ident
                             .split('/')
@@ -4440,7 +4453,7 @@ impl CompoundDispatcher {
                                  left for the reclaim/lease sweep",
                                 file_ident
                             );
-                            return OperationResult::LayoutReturn(Nfs4Status::Ok);
+                            return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                         }
                         match backend
                             .extent_layout_return(&volume, file_id, owner_client, offset, length.min((i64::MAX as u64).saturating_sub(offset)))
@@ -4468,7 +4481,7 @@ impl CompoundDispatcher {
                                 );
                             }
                         }
-                        return OperationResult::LayoutReturn(Nfs4Status::Ok);
+                        return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                     }
                     LayoutReturn4Body::Fsid | LayoutReturn4Body::All => {
                         // Bulk scsi returns (unmount): per-stateid rows are
@@ -4481,17 +4494,17 @@ impl CompoundDispatcher {
                              remaining grant rows await the lease/reclaim sweep (owed)",
                             if matches!(return_body, LayoutReturn4Body::All) { "ALL" } else { "FSID" }
                         );
-                        return OperationResult::LayoutReturn(Nfs4Status::Ok);
+                        return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                     }
                 }
             }
-            _ => return OperationResult::LayoutReturn(Nfs4Status::UnknownLayoutType),
+            _ => return OperationResult::LayoutReturn(Nfs4Status::UnknownLayoutType, None),
         };
         let im = match iomode {
             1 => IoMode::Read,
             2 => IoMode::ReadWrite,
             3 => IoMode::Any,
-            _ => return OperationResult::LayoutReturn(Nfs4Status::BadIoMode),
+            _ => return OperationResult::LayoutReturn(Nfs4Status::BadIoMode, None),
         };
 
         let return_type = match return_body {
@@ -4521,12 +4534,23 @@ impl CompoundDispatcher {
         };
 
         match pnfs.layoutreturn(args) {
-            Ok(()) => {
+            Ok(kept) => {
                 if let Some(m) = &self.f68a {
                     m.layouts_returned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                info!("📥 LAYOUTRETURN ok (client_id={:#x})", client_id);
-                OperationResult::LayoutReturn(Nfs4Status::Ok)
+                info!(
+                    "📥 LAYOUTRETURN ok (client_id={:#x}{})",
+                    client_id,
+                    if kept.is_some() { ", layout still held" } else { "" }
+                );
+                // A layout still held under the stateid goes back to the
+                // client as lrs_stateid, which it adopts.
+                let kept = kept.map(|sid| {
+                    let mut other = [0u8; 12];
+                    other.copy_from_slice(&sid[4..16]);
+                    StateId { seqid: u32::from_be_bytes([sid[0], sid[1], sid[2], sid[3]]), other }
+                });
+                OperationResult::LayoutReturn(Nfs4Status::Ok, kept)
             }
             Err(e) => {
                 // SERVERFAULT was wrong for every one of these and actively
@@ -4542,7 +4566,7 @@ impl CompoundDispatcher {
                     LayoutReturnError::Inval => Nfs4Status::Inval,
                 };
                 warn!("LAYOUTRETURN failed: {:?} → {:?}", e, status);
-                OperationResult::LayoutReturn(status)
+                OperationResult::LayoutReturn(status, None)
             }
         }
     }
@@ -6962,8 +6986,8 @@ mod tests {
         fn layoutreturn(
             &self,
             _args: crate::pnfs::mds::operations::LayoutReturnArgs,
-        ) -> Result<(), crate::pnfs::mds::operations::LayoutReturnError> {
-            Ok(())
+        ) -> Result<Option<[u8; 16]>, crate::pnfs::mds::operations::LayoutReturnError> {
+            Ok(None)
         }
 
         fn is_pnfs_managed(&self, file_key: &str) -> bool {
@@ -8913,9 +8937,10 @@ mod tests {
         assert_eq!(captured.lock().unwrap().len(), 1, "exactly one recall order");
         assert_eq!(captured.lock().unwrap()[0].stateid, deleg);
         assert_eq!(d.state_mgr.delegations.meter().delay_count("layoutget_rw"), 1);
-        // ANY is write-capable too: still fenced, still no second recall.
+        // ANY is not an iomode a layout is granted in: BADIOMODE, and
+        // no second recall.
         let r = d.dispatch_operation(layoutget(3), &mut ctx).await;
-        assert!(matches!(r, OperationResult::LayoutGet(Nfs4Status::LayoutTrylater, None)));
+        assert!(matches!(r, OperationResult::LayoutGet(Nfs4Status::BadIoMode, None)), "{r:?}");
         assert_eq!(captured.lock().unwrap().len(), 1, "single-flight");
 
         // The holder returns; the fence lifts and the RW request reaches
@@ -8988,8 +9013,8 @@ mod tests {
         fn layoutreturn(
             &self,
             _args: crate::pnfs::mds::operations::LayoutReturnArgs,
-        ) -> Result<(), crate::pnfs::mds::operations::LayoutReturnError> {
-            Ok(())
+        ) -> Result<Option<[u8; 16]>, crate::pnfs::mds::operations::LayoutReturnError> {
+            Ok(None)
         }
 
         fn write_layout_holders(&self, _file_key: &str) -> Vec<u64> {
@@ -9138,6 +9163,167 @@ mod tests {
             range_on_the_wire(&d, &mut ctx, 2, 40 << 20, 4096).await,
             (0, u64::MAX, 2),
             "RW: whole file"
+        );
+    }
+
+    /// LAYOUTGET's iomode is READ or RW. ANY "MUST" be refused
+    /// NFS4ERR_BADIOMODE (RFC 8881 §18.43.3), as is anything that is not
+    /// an iomode at all. The fake handler refuses every layout
+    /// LAYOUTUNAVAIL, so BADIOMODE coming back shows the request never
+    /// reached it.
+    #[tokio::test]
+    async fn a_layoutget_for_iomode_any_is_badiomode() {
+        let (d, t) = create_test_dispatcher_pnfs(&[], crate::pnfs::FallbackIoDisposition::Serve);
+        let export = t.path().canonicalize().unwrap();
+        std::fs::write(export.join("f"), b"x").unwrap();
+        d.state_mgr.leases.end_grace();
+        let s = d.state_mgr.sessions.create_session(74, 0, 0, 65536, 65536, 16384, 16, 16, 0, None, 1);
+        let mut ctx = CompoundContext::new(1);
+        ctx.session_id = Some(s.session_id);
+        ctx.current_fh = Some(d.file_handler.fh_manager().path_to_filehandle(&export.join("f")).unwrap());
+        for (iomode, want) in [
+            (1, Nfs4Status::LayoutUnavail),
+            (2, Nfs4Status::LayoutUnavail),
+            (3, Nfs4Status::BadIoMode),
+            (0, Nfs4Status::BadIoMode),
+            (4, Nfs4Status::BadIoMode),
+        ] {
+            let op = Operation::LayoutGet {
+                signal_layout_avail: false,
+                layout_type: 1,
+                iomode,
+                offset: 0,
+                length: u64::MAX,
+                minlength: 4096,
+                stateid: StateId { seqid: 0, other: [0; 12] },
+                maxcount: 65536,
+            };
+            let r = d.dispatch_operation(op, &mut ctx).await;
+            assert!(
+                matches!(&r, OperationResult::LayoutGet(s, None) if *s == want),
+                "iomode {iomode}: {r:?}"
+            );
+        }
+    }
+
+    /// The stateid on the wire, through the real MDS handler: an RW
+    /// LAYOUTGET presenting the layout stateid a READ one got back is
+    /// answered with the same `other` and the next seqid, which Linux
+    /// takes as the layout it holds, extended. A seqid the server never
+    /// handed out is NFS4ERR_BAD_STATEID.
+    #[tokio::test]
+    async fn a_holders_layoutget_gets_its_own_stateid_back() {
+        use crate::pnfs::mds::device::{DeviceInfo, DeviceRegistry};
+        use crate::pnfs::mds::layout::LayoutManager;
+        let t = TempDir::new().unwrap();
+        let export = t.path().canonicalize().unwrap();
+        let registry = Arc::new(DeviceRegistry::new());
+        for id in ["ds-1", "ds-2"] {
+            registry.register(DeviceInfo::new(id.into(), format!("{id}:2049"), vec![])).unwrap();
+        }
+        let mgr = Arc::new(LayoutManager::new(
+            Arc::clone(&registry),
+            crate::pnfs::config::LayoutPolicy::Stripe,
+            8 << 20,
+            crate::state_backend::memory_backend(),
+        ));
+        let handler =
+            crate::pnfs::mds::operations::PnfsOperationHandler::new(mgr, registry, "/data/exports".into());
+        let d = CompoundDispatcher::new_with_pnfs(
+            Arc::new(FileHandleManager::new(export.clone())),
+            Arc::new(StateManager::new_in_memory("")),
+            Arc::new(LockManager::new()),
+            Some(Arc::new(handler) as Arc<dyn crate::pnfs::PnfsOperations>),
+        );
+        std::fs::write(export.join("f"), b"").unwrap();
+        d.state_mgr.leases.end_grace();
+        let s = d.state_mgr.sessions.create_session(73, 0, 0, 65536, 65536, 16384, 16, 16, 0, None, 1);
+        let mut ctx = CompoundContext::new(1);
+        ctx.session_id = Some(s.session_id);
+        ctx.current_fh = Some(d.file_handler.fh_manager().path_to_filehandle(&export.join("f")).unwrap());
+
+        // The status, and on NFS4_OK the reply's stateid and first iomode.
+        async fn layoutget(
+            d: &CompoundDispatcher,
+            ctx: &mut CompoundContext,
+            iomode: u32,
+            stateid: StateId,
+        ) -> (Nfs4Status, Option<(StateId, u32)>) {
+            let op = Operation::LayoutGet {
+                signal_layout_avail: false,
+                layout_type: 1,
+                iomode,
+                offset: 8 << 20,
+                length: 4096,
+                minlength: 4096,
+                stateid,
+                maxcount: 65536,
+            };
+            match d.dispatch_operation(op, ctx).await {
+                OperationResult::LayoutGet(Nfs4Status::Ok, Some(body)) => {
+                    let mut dec = crate::nfs::xdr::XdrDecoder::new(body);
+                    dec.decode_bool().unwrap(); // return_on_close
+                    let sid = dec.decode_fixed_opaque(16).unwrap();
+                    assert_eq!(dec.decode_u32().unwrap(), 1, "one layout4");
+                    dec.decode_u64().unwrap();
+                    dec.decode_u64().unwrap();
+                    let iomode = dec.decode_u32().unwrap();
+                    let mut other = [0u8; 12];
+                    other.copy_from_slice(&sid[4..16]);
+                    let seqid = u32::from_be_bytes([sid[0], sid[1], sid[2], sid[3]]);
+                    (Nfs4Status::Ok, Some((StateId { seqid, other }, iomode)))
+                }
+                OperationResult::LayoutGet(status, _) => (status, None),
+                r => panic!("not a LAYOUTGET result: {r:?}"),
+            }
+        }
+
+        let open = StateId { seqid: 1, other: [0x0e; 12] };
+        let (status, read) = layoutget(&d, &mut ctx, 1, open).await;
+        let (read, _) = read.unwrap_or_else(|| panic!("READ: {status:?}"));
+        assert_eq!(read.seqid, 1);
+        assert_ne!(read.other, open.other, "a layout stateid of its own");
+
+        let (status, rw) = layoutget(&d, &mut ctx, 2, read).await;
+        let (rw, iomode) = rw.unwrap_or_else(|| panic!("RW: {status:?}"));
+        assert_eq!((rw.other, rw.seqid, iomode), (read.other, 2, 2), "the same layout, seqid bumped, RW");
+
+        let ahead = StateId { seqid: 9, other: read.other };
+        assert_eq!(layoutget(&d, &mut ctx, 2, ahead).await.0, Nfs4Status::BadStateId);
+
+        // The writer's close: RW returned, READ kept. The reply carries
+        // the stateid the READ segments are still held under.
+        let ret = |iomode, stateid| Operation::LayoutReturn {
+            reclaim: false,
+            layout_type: 1,
+            iomode,
+            return_body: crate::nfs::v4::compound::LayoutReturn4Body::File {
+                offset: 0,
+                length: u64::MAX,
+                stateid,
+                body: Default::default(),
+            },
+        };
+        let r = d.dispatch_operation(ret(2, rw), &mut ctx).await;
+        let OperationResult::LayoutReturn(Nfs4Status::Ok, Some(kept)) = &r else {
+            panic!("RW return: {r:?}");
+        };
+        let kept = *kept;
+        assert_eq!((kept.other, kept.seqid), (read.other, 3));
+        // layoutreturn_stateid on the wire: lrs_present TRUE, then it.
+        let mut enc = crate::nfs::xdr::XdrEncoder::new();
+        CompoundResponse::encode_result(&mut enc, r);
+        let mut dec = crate::nfs::xdr::XdrDecoder::new(enc.finish());
+        assert_eq!(dec.decode_u32().unwrap(), 51, "LAYOUTRETURN");
+        assert_eq!(dec.decode_u32().unwrap(), 0, "NFS4_OK");
+        assert!(dec.decode_bool().unwrap(), "lrs_present");
+        assert_eq!(dec.decode_u32().unwrap(), 3, "seqid");
+        assert_eq!(&dec.decode_fixed_opaque(12).unwrap()[..], &read.other[..]);
+
+        let r = d.dispatch_operation(ret(1, kept), &mut ctx).await;
+        assert!(
+            matches!(r, OperationResult::LayoutReturn(Nfs4Status::Ok, None)),
+            "the last segments returned: no stateid back, {r:?}"
         );
     }
 

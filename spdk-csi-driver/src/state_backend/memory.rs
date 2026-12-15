@@ -29,7 +29,8 @@ pub struct MemoryBackend {
     sessions: DashMap<[u8; 16], SessionRecord>,
     stateids: DashMap<[u8; 12], StateIdRecord>,
     locks: DashMap<[u8; 12], LockRecord>,
-    layouts: DashMap<[u8; 16], LayoutRecord>,
+    /// Keyed by the stateid's `other` (`layout_other`).
+    layouts: DashMap<[u8; 12], LayoutRecord>,
     placements: DashMap<String, PlacementRecord>,
     volume_geometry: DashMap<String, VolumeGeometryRecord>,
     fh_mappings: DashMap<u64, FhMappingRecord>,
@@ -300,10 +301,10 @@ impl StateBackend for MemoryBackend {
                 self.locks.remove(&o);
             }
             WriteOp::PutLayout(l) => {
-                self.layouts.insert(l.stateid, l);
+                self.layouts.insert(super::layout_other(&l.stateid), l);
             }
             WriteOp::DeleteLayout(s) => {
-                self.layouts.remove(&s);
+                self.layouts.remove(&super::layout_other(&s));
             }
             WriteOp::PutPlacement(p) => {
                 self.placements.insert(p.file_key.clone(), p);
@@ -403,12 +404,12 @@ impl StateBackend for MemoryBackend {
     }
 
     async fn put_layout(&self, l: &LayoutRecord) -> StateBackendResult<()> {
-        self.layouts.insert(l.stateid, l.clone());
+        self.layouts.insert(super::layout_other(&l.stateid), l.clone());
         Ok(())
     }
 
     async fn get_layout(&self, stateid: &[u8; 16]) -> StateBackendResult<Option<LayoutRecord>> {
-        Ok(self.layouts.get(stateid).map(|r| r.clone()))
+        Ok(self.layouts.get(&super::layout_other(stateid)).map(|r| r.clone()))
     }
 
     async fn list_layouts(&self) -> StateBackendResult<Vec<LayoutRecord>> {
@@ -416,7 +417,7 @@ impl StateBackend for MemoryBackend {
     }
 
     async fn delete_layout(&self, stateid: &[u8; 16]) -> StateBackendResult<()> {
-        self.layouts.remove(stateid);
+        self.layouts.remove(&super::layout_other(stateid));
         Ok(())
     }
 
@@ -1205,8 +1206,8 @@ impl StateBackend for MemoryBackend {
 mod tests {
     use super::*;
     use crate::state_backend::tests::{
-        instance_counter_monotonic, put_overwrites, round_trip_all,
-        server_id_stable_and_nonzero,
+        instance_counter_monotonic, layout_records_are_keyed_by_other, put_overwrites,
+        round_trip_all, server_id_stable_and_nonzero,
     };
 
     #[tokio::test]
@@ -1225,6 +1226,11 @@ mod tests {
     async fn memory_put_is_upsert() {
         let b = MemoryBackend::new();
         put_overwrites(&b).await;
+    }
+
+    #[tokio::test]
+    async fn memory_layout_records_are_keyed_by_other() {
+        layout_records_are_keyed_by_other(&MemoryBackend::new()).await;
     }
 
     #[tokio::test]

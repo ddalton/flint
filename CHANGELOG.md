@@ -81,6 +81,32 @@ covered by the stability guarantee.
   Ten cold queries over a 10.8 GB Parquet table went from 57.3 to 44.4 s
   with Comet and from 50.2 to 44.2 s with Sail. RFC 8881 allows a reply
   wider than the request, and nothing in flint reads a granted range back.
+- **A pNFS client that holds a layout keeps its stateid when it asks for
+  more** (RFC 8881 §12.5.3). A LAYOUTGET presenting a layout stateid now
+  extends that layout in place, with the seqid bumped, instead of minting
+  a second one, which Linux drops. A write to a file that a reader on the
+  same client held a READ layout for went entirely through the MDS: on a
+  test rig, 256 MB through the MDS before, 0 after, all of it to the data
+  servers. A layout stateid the MDS revoked, or holds for another client or
+  file, or with a seqid ahead of its own, is refused NFS4ERR_BAD_STATEID,
+  and the client asks again with its OPEN stateid.
+- **A pNFS LAYOUTRETURN returns only the iomode it names.** A writer
+  closing while a reader on the same client has the file open returns RW
+  and keeps READ, and the reply now says which stateid the READ segments
+  are still held under. The whole layout was dropped, so the reader's next
+  read cost a LAYOUTGET.
+- **A CB_LAYOUTRECALL answered NFS4ERR_DELAY is sent again**, with the same
+  stateid, until the client takes it or the callback timeout passes. Linux
+  answers DELAY when the recall overtakes the LAYOUTGET reply it follows.
+  The MDS counted DELAY as a refusal and revoked the layout, which the
+  client went on holding.
+- **A LAYOUTGET for iomode ANY is refused NFS4ERR_BADIOMODE**, as RFC 8881
+  §18.43.3 requires, before it can start a delegation recall.
+- The pNFS state database keys a layout by its stateid's `other`, so a
+  layout whose seqid moved on leaves no stale row for the next MDS start to
+  load. The schema moves from 13 to 14, and flint has no migrations: an MDS
+  started on a database written by an older build stops and says so.
+  Delete the state file and the MDS rebuilds it.
 
 ## [1.67.0] - 2026-12-12
 

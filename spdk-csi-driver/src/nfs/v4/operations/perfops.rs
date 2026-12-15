@@ -2148,8 +2148,8 @@ mod tests {
         fn layoutreturn(
             &self,
             _args: crate::pnfs::mds::operations::LayoutReturnArgs,
-        ) -> Result<(), crate::pnfs::mds::operations::LayoutReturnError> {
-            Ok(())
+        ) -> Result<Option<[u8; 16]>, crate::pnfs::mds::operations::LayoutReturnError> {
+            Ok(None)
         }
         fn is_pnfs_managed(&self, file_key: &str) -> bool {
             self.0.contains(file_key)
