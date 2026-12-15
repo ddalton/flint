@@ -727,7 +727,9 @@ pub enum WriteOpKey {
     Session([u8; 16]),
     Stateid([u8; 12]),
     Lock([u8; 12]),
-    Layout([u8; 16]),
+    /// A layout stateid's `other`: its seqid moves on while the layout
+    /// is held, and every op for the layout coalesces under one key.
+    Layout([u8; 12]),
     Placement(String),
     VolumeGeometry(String),
     FhMapping(u64),
@@ -843,6 +845,14 @@ pub struct TierEvictedRow {
     pub hydrating_unix: Option<u64>,
 }
 
+/// A layout stateid's `other`, the identity its record is keyed by: the
+/// 12 bytes after the seqid.
+pub fn layout_other(stateid: &[u8; 16]) -> [u8; 12] {
+    let mut other = [0u8; 12];
+    other.copy_from_slice(&stateid[4..16]);
+    other
+}
+
 impl WriteOp {
     pub fn key(&self) -> WriteOpKey {
         match self {
@@ -854,8 +864,8 @@ impl WriteOp {
             WriteOp::DeleteStateid(o) => WriteOpKey::Stateid(*o),
             WriteOp::PutLock(l) => WriteOpKey::Lock(l.other),
             WriteOp::DeleteLock(o) => WriteOpKey::Lock(*o),
-            WriteOp::PutLayout(l) => WriteOpKey::Layout(l.stateid),
-            WriteOp::DeleteLayout(s) => WriteOpKey::Layout(*s),
+            WriteOp::PutLayout(l) => WriteOpKey::Layout(layout_other(&l.stateid)),
+            WriteOp::DeleteLayout(s) => WriteOpKey::Layout(layout_other(s)),
             WriteOp::PutPlacement(p) => WriteOpKey::Placement(p.file_key.clone()),
             WriteOp::DeletePlacement(k) => WriteOpKey::Placement(k.clone()),
             WriteOp::PutVolumeGeometry(g) => WriteOpKey::VolumeGeometry(g.volume.clone()),
@@ -956,7 +966,12 @@ pub trait StateBackend: Send + Sync {
     async fn list_locks(&self) -> StateBackendResult<Vec<LockRecord>>;
     async fn delete_lock(&self, other: &[u8; 12]) -> StateBackendResult<()>;
 
-    // Layouts
+    // Layouts, one record per layout, keyed by the stateid's `other`
+    // ([`layout_other`]): the seqid moves on with every LAYOUTGET that
+    // extends the layout and every recall, and the record is replaced,
+    // found and deleted whatever seqid the stateid passed carries. A row
+    // keyed by the whole stateid was left behind by each bump, and an
+    // MDS restart loaded it back as a layout nobody held.
     async fn put_layout(&self, l: &LayoutRecord) -> StateBackendResult<()>;
     async fn get_layout(&self, stateid: &[u8; 16]) -> StateBackendResult<Option<LayoutRecord>>;
     async fn list_layouts(&self) -> StateBackendResult<Vec<LayoutRecord>>;
@@ -1794,5 +1809,43 @@ mod tests {
         assert!(got.confirmed);
         assert_eq!(got.last_cs_sequence, Some(2));
         assert_eq!(b.list_clients().await.unwrap().len(), 1, "upsert, not append");
+    }
+
+    /// A layout's record is keyed by its stateid's `other`. A put at a
+    /// later seqid (a LAYOUTGET that extended the layout, a recall)
+    /// replaces it, and a get or a delete at any seqid finds it: the
+    /// client returning a layout may present the seqid it had before a
+    /// recall reached it. Through the awaited methods and through
+    /// `enqueue_write`, whose ops for one layout coalesce.
+    pub(crate) async fn layout_records_are_keyed_by_other<B: StateBackend>(b: &B) {
+        let at = |seqid: u32, iomode| {
+            let mut stateid = [5u8; 16];
+            stateid[0..4].copy_from_slice(&seqid.to_be_bytes());
+            LayoutRecord {
+                stateid,
+                owner_client_id: 7,
+                owner_session_id: [1u8; 16],
+                owner_fsid: 1,
+                filehandle: vec![0xAB],
+                segments: vec![],
+                iomode,
+                return_on_close: true,
+                file_ident: "id:00000000000000aa".into(),
+            }
+        };
+        let (read, rw) = (at(1, IoModeRecord::Read), at(2, IoModeRecord::ReadWrite));
+        b.put_layout(&read).await.unwrap();
+        b.put_layout(&rw).await.unwrap();
+        assert_eq!(b.list_layouts().await.unwrap(), vec![rw.clone()], "replaced, not added");
+        assert_eq!(b.get_layout(&read.stateid).await.unwrap(), Some(rw.clone()), "found at an older seqid");
+        b.delete_layout(&read.stateid).await.unwrap();
+        assert!(b.list_layouts().await.unwrap().is_empty(), "deleted at an older seqid");
+
+        b.enqueue_write(WriteOp::PutLayout(read.clone()));
+        b.enqueue_write(WriteOp::PutLayout(rw.clone()));
+        assert_eq!(b.list_layouts().await.unwrap(), vec![rw.clone()]);
+        b.enqueue_write(WriteOp::PutLayout(at(3, IoModeRecord::ReadWrite)));
+        b.enqueue_write(WriteOp::DeleteLayout(rw.stateid));
+        assert!(b.list_layouts().await.unwrap().is_empty(), "the delete is the last op for the layout");
     }
 }

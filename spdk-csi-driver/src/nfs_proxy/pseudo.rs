@@ -194,7 +194,7 @@ pub fn answer<L: RootListing>(ns: &L, ctx: &mut LocalCtx, op: &Operation, opcode
             OperationResult::TestStateId(Nfs4Status::Ok, Some(vec![Nfs4Status::BadStateId; ids.len()]))
         }
         Operation::DelegPurge { .. } => OperationResult::DelegPurge(Nfs4Status::NotSupp),
-        Operation::LayoutReturn { .. } => OperationResult::LayoutReturn(Nfs4Status::Ok),
+        Operation::LayoutReturn { .. } => OperationResult::LayoutReturn(Nfs4Status::Ok, Option::None),
         _ if no_fh(ctx) => OperationResult::Unsupported { opcode, status: Nfs4Status::NoFileHandle },
         Operation::GetFh => OperationResult::GetFh(
             Nfs4Status::Ok,

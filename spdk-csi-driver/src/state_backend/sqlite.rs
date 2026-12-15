@@ -95,7 +95,7 @@ use tokio::sync::oneshot;
 /// misread — a dropped column reads as NULL, and a NULL that decodes to
 /// a default is exactly the silent-wrong-answer class this codebase
 /// keeps finding.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 /// One request to the writer thread.
 enum Req {
@@ -622,11 +622,12 @@ fn apply_write_op(conn: &Connection, op: &WriteOp) -> rusqlite::Result<()> {
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             conn.prepare_cached(
                 "INSERT OR REPLACE INTO layouts
-                 (stateid, owner_client_id, owner_session_id, owner_fsid,
+                 (other, stateid, owner_client_id, owner_session_id, owner_fsid,
                   filehandle, segments, iomode, return_on_close, file_ident)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?
             .execute(params![
+                super::layout_other(&l.stateid).to_vec(),
                 l.stateid.to_vec(),
                 u64_to_i64(l.owner_client_id),
                 l.owner_session_id.to_vec(),
@@ -639,8 +640,8 @@ fn apply_write_op(conn: &Connection, op: &WriteOp) -> rusqlite::Result<()> {
             ])?;
         }
         WriteOp::DeleteLayout(s) => {
-            conn.prepare_cached("DELETE FROM layouts WHERE stateid = ?1")?
-                .execute(params![s.to_vec()])?;
+            conn.prepare_cached("DELETE FROM layouts WHERE other = ?1")?
+                .execute(params![super::layout_other(s).to_vec()])?;
         }
         WriteOp::PutPlacement(p) => {
             let device_ids_json = serde_json::to_string(&p.device_ids)
@@ -1529,13 +1530,13 @@ impl StateBackend for SqliteBackend {
     }
 
     async fn get_layout(&self, stateid: &[u8; 16]) -> StateBackendResult<Option<LayoutRecord>> {
-        let key = stateid.to_vec();
+        let key = super::layout_other(stateid).to_vec();
         let row = self
             .with_conn(move |conn| {
                 conn.query_row(
                     "SELECT stateid, owner_client_id, owner_session_id, owner_fsid,
                             filehandle, segments, iomode, return_on_close, file_ident
-                     FROM layouts WHERE stateid = ?1",
+                     FROM layouts WHERE other = ?1",
                     params![key],
                     decode_layout_row,
                 )
@@ -2673,8 +2674,14 @@ CREATE TABLE IF NOT EXISTS locks (
     length INTEGER NOT NULL
 );
 
+-- Keyed by the layout stateid's `other`, not the whole stateid: the
+-- seqid moves on with every LAYOUTGET that extends the layout and every
+-- recall, and a row keyed by it was left behind by each bump for an MDS
+-- restart to load back as a layout nobody held. `stateid` is the whole
+-- stateid as last handed out.
 CREATE TABLE IF NOT EXISTS layouts (
-    stateid BLOB PRIMARY KEY,
+    other BLOB PRIMARY KEY,
+    stateid BLOB NOT NULL,
     owner_client_id INTEGER NOT NULL,
     owner_session_id BLOB NOT NULL,
     owner_fsid INTEGER NOT NULL,
@@ -3135,8 +3142,8 @@ CREATE TABLE IF NOT EXISTS block_leases (
 mod tests {
     use super::*;
     use crate::state_backend::tests::{
-        instance_counter_monotonic, put_overwrites, round_trip_all,
-        server_id_stable_and_nonzero,
+        instance_counter_monotonic, layout_records_are_keyed_by_other, put_overwrites,
+        round_trip_all, server_id_stable_and_nonzero,
     };
     use std::sync::Arc;
 
@@ -3430,6 +3437,11 @@ mod tests {
     async fn sqlite_put_is_upsert() {
         let b = SqliteBackend::open_in_memory().unwrap();
         put_overwrites(&b).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_layout_records_are_keyed_by_other() {
+        layout_records_are_keyed_by_other(&SqliteBackend::open_in_memory().unwrap()).await;
     }
 
     #[tokio::test]

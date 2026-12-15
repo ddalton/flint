@@ -408,11 +408,13 @@ impl PnfsOperationHandler {
         // see `GRANTED_RANGE`.
         let (grant_offset, grant_length) = GRANTED_RANGE;
 
-        // Generate layout (grants go through the file's pinned
-        // placement; a pinned-but-missing DS is a refusal, not a
-        // re-map).
+        // The layout the client holds for the file, extended, when the
+        // LAYOUTGET presented its stateid; a new one otherwise. Grants go
+        // through the file's pinned placement; a pinned-but-missing DS is
+        // a refusal, not a re-map.
         let layout = self.layout_manager
-            .generate_layout(
+            .grant_layout(
+                &args.stateid,
                 args.owner,
                 args.filehandle.clone(),
                 &args.file_key,
@@ -428,6 +430,8 @@ impl PnfsOperationHandler {
                 // late client are indistinguishable to the client.
                 if e == crate::pnfs::mds::layout::GRANT_RACED_TRUNCATE {
                     LayoutGetError::TryLater
+                } else if e == crate::pnfs::mds::layout::PRESENTED_STATEID_INVALID {
+                    LayoutGetError::BadStateId
                 } else {
                     warn!("❌ Layout generation failed: {}", e);
                     LayoutGetError::LayoutUnavailable
@@ -582,6 +586,7 @@ impl PnfsOperationHandler {
             }
         }
 
+        let mut new_stateid = None;
         match args.return_type {
             LayoutReturnType::File { stateid, layout_body, .. } => {
                 // Process FFLv4 layout return body if present
@@ -590,9 +595,11 @@ impl PnfsOperationHandler {
                     self.process_fflv4_layout_return(&body_bytes, &stateid)?;
                 }
 
-                // Return specific layout
-                self.layout_manager
-                    .return_layout(&stateid)
+                // This iomode's segments; a layout with others left stays,
+                // and the reply carries its stateid.
+                new_stateid = self
+                    .layout_manager
+                    .return_layout_iomode(&stateid, args.iomode)
                     .map_err(|e| {
                         warn!("Layout return failed: {}", e);
                         LayoutReturnError::BadStateId
@@ -621,9 +628,7 @@ impl PnfsOperationHandler {
             }
         }
 
-        Ok(LayoutReturnResult {
-            new_stateid: None,
-        })
+        Ok(LayoutReturnResult { new_stateid })
     }
 
     /// Process FFLv4 layout return body (errors and statistics)
@@ -921,14 +926,16 @@ pub const NFS4_UINT64_MAX: u64 = u64::MAX;
 /// a recall. Echoing the range meant the next I/O anywhere else in the
 /// file, such as a Parquet column chunk after the footer, needed another
 /// LAYOUTGET, and every DS READ or WRITE stopped at the layout's end
-/// (`pnfs_generic_pg_test`), so at 4 KiB. Every grant mints a new
+/// (`pnfs_generic_pg_test`), so at 4 KiB. Every grant then minted a new
 /// stateid, and a reply whose stateid differs from the one the client
 /// holds reads to Linux as "an entirely new state ID": it marks every
 /// segment it holds for return, drops the reply and sends that I/O
 /// through the MDS (`pnfs_layout_process`). So a second range cost two
 /// LAYOUTGETs, a LAYOUTRETURN and a trip through the MDS, and the layout
 /// it had was gone. A whole-file grant covers every later I/O while the
-/// layout is held.
+/// layout is held, and a LAYOUTGET that still comes, an RW one from a
+/// client holding READ, extends the held layout under its own stateid
+/// (`LayoutManager::grant_layout`).
 ///
 /// RFC 8881 allows it. Table 22 bounds a reply only from below: its
 /// offset MUST be <= the request's, and it must reach at least
@@ -2637,8 +2644,8 @@ impl crate::pnfs::PnfsOperations for PnfsOperationHandler {
         self.getdeviceinfo(args)
     }
     
-    fn layoutreturn(&self, args: LayoutReturnArgs) -> Result<(), LayoutReturnError> {
-        self.layoutreturn(args).map(|_| ())
+    fn layoutreturn(&self, args: LayoutReturnArgs) -> Result<Option<[u8; 16]>, LayoutReturnError> {
+        self.layoutreturn(args).map(|r| r.new_stateid)
     }
 
     fn is_pnfs_managed(&self, file_key: &str) -> bool {
@@ -4479,5 +4486,359 @@ mod fallback_tests {
             let res = handler.layoutget(lg(iomode, 64 * MIB, 4096, 4096, 99)).unwrap();
             assert_eq!((res.layouts[0].offset, res.layouts[0].length), (0, NFS4_UINT64_MAX));
         }
+    }
+
+    // ── A LAYOUTGET from a client that holds a layout ───────────────────
+
+    /// `lg` presenting `stateid`, as a client holding that layout sends it.
+    fn lg_holding(iomode: IoMode, stateid: [u8; 16], client_id: u64) -> LayoutGetArgs {
+        LayoutGetArgs { stateid, ..lg(iomode, 8 * MIB, 4096, 4096, client_id) }
+    }
+
+    fn return_file(handler: &PnfsOperationHandler, stateid: [u8; 16], iomode: IoMode, client_id: u64) {
+        handler
+            .layoutreturn(LayoutReturnArgs {
+                reclaim: false,
+                layout_type: LayoutType::NfsV4_1Files,
+                iomode,
+                return_type: LayoutReturnType::File {
+                    offset: 0,
+                    length: NFS4_UINT64_MAX,
+                    stateid,
+                    layout_body: vec![],
+                },
+                client_id,
+                fsid: 1,
+            })
+            .expect("LAYOUTRETURN ok");
+    }
+
+    /// The box rig's overwrite-while-held phase: a writer opens a file
+    /// that a reader on the same client holds a READ layout for, and the
+    /// client asks for RW presenting that layout's stateid. The reply
+    /// keeps the stateid's `other` and bumps its seqid (RFC 8881
+    /// §12.5.3), so Linux takes it as the next version of the layout it
+    /// holds. A new stateid is "an entirely new state ID" to Linux
+    /// (`pnfs_layout_process`): it dropped the reply and sent the whole
+    /// writeback through the MDS. One layout is held, now write-capable;
+    /// a READ after it moves the seqid and nothing else; one
+    /// LAYOUTRETURN ends it.
+    #[test]
+    fn a_layoutget_from_a_holder_extends_its_layout_under_the_same_stateid() {
+        use crate::pnfs::mds::layout::{seqid_of, state_key};
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2"], "f.bin");
+        let gate = truncate_gate_key(&handler.layout_manager.placement_for("f.bin").unwrap(), "f.bin");
+        let client = 40;
+        let writer = || handler.layout_manager.write_capable_holders(&gate).contains(&client);
+
+        let read = handler.layoutget(lg(IoMode::Read, 0, NFS4_UINT64_MAX, 0, client)).unwrap();
+        assert_eq!(seqid_of(&read.stateid), 1);
+        assert!(!writer());
+
+        let rw = handler.layoutget(lg_holding(IoMode::ReadWrite, read.stateid, client)).unwrap();
+        assert_eq!(state_key(&rw.stateid), state_key(&read.stateid), "the same layout stateid");
+        assert_eq!(seqid_of(&rw.stateid), 2, "with its seqid bumped");
+        let l = &rw.layouts[0];
+        assert_eq!((l.offset, l.length, l.iomode), (0, NFS4_UINT64_MAX, IoMode::ReadWrite));
+        assert_eq!((l.stripe_width, l.segments.len()), (2, 2));
+        assert_eq!(handler.layout_manager.layouts_for_client(client).len(), 1, "one layout, extended");
+        let held = handler.layout_manager.get_layout(&rw.stateid).unwrap();
+        assert_eq!((held.stateid, held.iomode), (rw.stateid, IoMode::ReadWrite));
+        assert!(writer(), "the extended layout is write-capable");
+
+        let again = handler.layoutget(lg_holding(IoMode::Read, rw.stateid, client)).unwrap();
+        assert_eq!(state_key(&again.stateid), state_key(&read.stateid));
+        assert_eq!(seqid_of(&again.stateid), 3);
+        assert_eq!(again.layouts[0].iomode, IoMode::Read, "a READ request gets a READ layout");
+        assert!(writer(), "and does not take back the RW the client holds");
+
+        return_file(&handler, again.stateid, IoMode::Any, client);
+        assert!(handler.layout_manager.layouts_for_client(client).is_empty());
+        assert!(!writer());
+    }
+
+    /// The return Linux sends when a writer closes while a reader on the
+    /// same client still has the file open: RW only (`pnfs_roc` keeps
+    /// READ segments while a READ open remains). The RW segments go and
+    /// the READ ones stay, under the stateid with its seqid bumped, which
+    /// the reply hands back (`lrs_present`); the layout is no longer
+    /// write-capable. Returning an iomode the layout does not hold
+    /// changes nothing and moves no seqid. The return that takes the last
+    /// segments ends the layout, with no stateid in the reply, and ANY
+    /// takes every iomode at once.
+    #[test]
+    fn a_layoutreturn_of_one_iomode_keeps_the_others() {
+        use crate::pnfs::mds::layout::{seqid_of, state_key};
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2"], "f.bin");
+        let mgr = &handler.layout_manager;
+        let gate = truncate_gate_key(&mgr.placement_for("f.bin").unwrap(), "f.bin");
+        let client = 60;
+        let writer = || mgr.write_capable_holders(&gate).contains(&client);
+        let ret = |stateid, iomode| {
+            handler
+                .layoutreturn(LayoutReturnArgs {
+                    reclaim: false,
+                    layout_type: LayoutType::NfsV4_1Files,
+                    iomode,
+                    return_type: LayoutReturnType::File {
+                        offset: 0,
+                        length: NFS4_UINT64_MAX,
+                        stateid,
+                        layout_body: vec![],
+                    },
+                    client_id: client,
+                    fsid: 1,
+                })
+                .expect("LAYOUTRETURN ok")
+                .new_stateid
+        };
+        let held = |stateid| {
+            let l = mgr.get_layout(&stateid).expect("held");
+            let mut modes: Vec<_> = l.segments.iter().map(|s| s.iomode as u32).collect();
+            modes.sort();
+            (l.stateid, l.iomode, modes)
+        };
+        let (r, w) = (IoMode::Read as u32, IoMode::ReadWrite as u32);
+
+        let read = handler.layoutget(lg(IoMode::Read, 0, NFS4_UINT64_MAX, 0, client)).unwrap().stateid;
+        let rw = handler.layoutget(lg_holding(IoMode::ReadWrite, read, client)).unwrap().stateid;
+        assert_eq!(held(rw), (rw, IoMode::ReadWrite, vec![r, r, w, w]), "a READ and an RW segment per DS");
+
+        let kept = ret(rw, IoMode::ReadWrite).expect("the READ segments are still held");
+        assert_eq!((state_key(&kept), seqid_of(&kept)), (state_key(&read), 3));
+        assert_eq!(held(kept), (kept, IoMode::Read, vec![r, r]));
+        assert!(!writer(), "no longer write-capable");
+        assert_eq!(ret(kept, IoMode::ReadWrite), Some(kept), "no RW left to return: nothing moves");
+
+        let rw = handler.layoutget(lg_holding(IoMode::ReadWrite, kept, client)).unwrap().stateid;
+        assert_eq!(seqid_of(&rw), 4);
+        let kept = ret(rw, IoMode::Read).expect("the RW segments are still held");
+        assert_eq!(seqid_of(&kept), 5);
+        assert_eq!(held(kept), (kept, IoMode::ReadWrite, vec![w, w]));
+        assert!(writer());
+        assert_eq!(ret(kept, IoMode::ReadWrite), None, "the last segments: the layout is gone");
+        assert!(mgr.layouts_for_client(client).is_empty());
+        assert!(!writer());
+
+        let read = handler.layoutget(lg(IoMode::Read, 0, NFS4_UINT64_MAX, 0, client)).unwrap().stateid;
+        let rw = handler.layoutget(lg_holding(IoMode::ReadWrite, read, client)).unwrap().stateid;
+        assert_eq!(ret(rw, IoMode::Any), None, "ANY returns both");
+        assert!(mgr.layouts_for_client(client).is_empty());
+    }
+
+    /// The stateids an extension refuses, each answered BAD_STATEID with
+    /// the held layout left as it was: one held by another client, one
+    /// for another file, one at a seqid the server never handed out, and
+    /// one the server revoked. Linux answers BAD_STATEID by dropping its
+    /// layout for the file and asking again with its OPEN stateid. A
+    /// layout stateid the server has no record of at all reads as such
+    /// an OPEN stateid, and gets a new layout.
+    #[test]
+    fn a_layoutget_presenting_a_layout_stateid_it_may_not_extend_is_bad_stateid() {
+        use crate::pnfs::mds::layout::{seqid_of, state_key};
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2"], "f.bin");
+        let mgr = &handler.layout_manager;
+        let client = 41;
+        let held = handler.layoutget(lg(IoMode::Read, 0, NFS4_UINT64_MAX, 0, client)).unwrap().stateid;
+        let elsewhere = mgr
+            .generate_layout(
+                LayoutOwner { client_id: client, session_id: [0u8; 16], fsid: 1 },
+                vec![2],
+                "g.bin",
+                0,
+                NFS4_UINT64_MAX,
+                IoMode::Read,
+            )
+            .unwrap()
+            .stateid;
+        let mut ahead = held;
+        ahead[0..4].copy_from_slice(&2u32.to_be_bytes());
+        let unchanged = || {
+            let l = mgr.get_layout(&held).expect("still held");
+            assert_eq!((l.stateid, l.iomode), (held, IoMode::Read), "the held layout is unchanged");
+        };
+
+        for (what, presented, from) in [
+            ("another client's", held, 42),
+            ("another file's", elsewhere, client),
+            ("a seqid ahead of the held one", ahead, client),
+        ] {
+            assert!(
+                matches!(
+                    handler.layoutget(lg_holding(IoMode::ReadWrite, presented, from)),
+                    Err(LayoutGetError::BadStateId)
+                ),
+                "{what} stateid"
+            );
+            unchanged();
+        }
+        assert!(mgr.layouts_for_client(42).is_empty(), "nothing granted to the other client");
+
+        assert!(mgr.revoke_layout(&held));
+        assert!(matches!(
+            handler.layoutget(lg_holding(IoMode::ReadWrite, held, client)),
+            Err(LayoutGetError::BadStateId)
+        ));
+        assert!(mgr.get_layout(&held).is_none(), "a revoked layout is not put back");
+
+        mgr.return_layout(&elsewhere).unwrap();
+        let fresh = handler
+            .layoutget(LayoutGetArgs { file_key: "g.bin".into(), ..lg_holding(IoMode::ReadWrite, elsewhere, client) })
+            .unwrap();
+        assert_ne!(state_key(&fresh.stateid), state_key(&elsewhere), "a returned stateid gets a new layout");
+        assert_eq!(seqid_of(&fresh.stateid), 1);
+    }
+
+    /// An extension is gated like a new grant. The gate is checked
+    /// before the grant and again with the held layout locked, and a
+    /// refusal leaves the layout exactly as it was: the iomode, and the
+    /// seqid that a recall's must be exactly one above. A client that
+    /// presents a seqid from before a recall reached it is extended
+    /// past the recall's.
+    #[test]
+    fn an_extension_is_gated_and_leaves_a_refused_layout_as_it_was() {
+        use crate::pnfs::mds::layout::{seqid_of, state_key, GRANT_RACED_TRUNCATE};
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2"], "f.bin");
+        let mgr = &handler.layout_manager;
+        let gate = truncate_gate_key(&mgr.placement_for("f.bin").unwrap(), "f.bin");
+        let client = 50;
+        let read = handler.layoutget(lg(IoMode::Read, 0, NFS4_UINT64_MAX, 0, client)).unwrap().stateid;
+        let unchanged = || {
+            let l = mgr.get_layout(&read).unwrap();
+            assert_eq!((l.stateid, l.iomode), (read, IoMode::Read));
+        };
+
+        mgr.mark_truncate_dirty(&gate, 0);
+        assert!(matches!(
+            handler.layoutget(lg_holding(IoMode::ReadWrite, read, client)),
+            Err(LayoutGetError::TryLater)
+        ));
+        unchanged();
+        // Past layoutget's own check, as a request that passed it just
+        // before the mark armed: the check under the lock refuses it.
+        let owner = LayoutOwner { client_id: client, session_id: [0u8; 16], fsid: 1 };
+        assert_eq!(
+            mgr.grant_layout(&read, owner, vec![1], "f.bin", 0, NFS4_UINT64_MAX, IoMode::ReadWrite)
+                .unwrap_err(),
+            GRANT_RACED_TRUNCATE
+        );
+        unchanged();
+
+        assert!(mgr.clear_truncate_dirty_if(&gate, 0));
+        let recalled: Vec<_> =
+            mgr.recall_layouts_for_file(&gate).into_iter().map(|(_, sid, _)| sid).collect();
+        let at_recall = *recalled.iter().find(|s| state_key(s) == state_key(&read)).unwrap();
+        assert_eq!(seqid_of(&at_recall), 2, "the recall carries one above what the client holds");
+        let rw = handler.layoutget(lg_holding(IoMode::ReadWrite, read, client)).unwrap();
+        assert_eq!(state_key(&rw.stateid), state_key(&read));
+        assert_eq!(seqid_of(&rw.stateid), 3, "past the recall's seqid");
+    }
+
+    /// Clients holding READ layouts extend them, RW and READ at random,
+    /// each presenting the stateid it last got back, while a truncate
+    /// arms the gate in note_truncate's order: mark, the recall's scan
+    /// and seqid bump, then the revoke. No extension escapes both the
+    /// gate and the recall: every one that succeeded is covered by the
+    /// recall, at a seqid below the one the recall sent (so the client
+    /// holds exactly one less when the recall reaches it); none succeeds
+    /// once the recall has run; and none puts a revoked layout back.
+    #[test]
+    fn extensions_racing_a_truncate_recall_are_recalled_or_refused() {
+        use crate::pnfs::mds::layout::{seqid_of, state_key};
+        use rand::{Rng, SeedableRng};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const CLIENTS: u64 = 8;
+        const BEFORE_ARMING: usize = 400; // extensions, across all clients
+        const AFTER_RECALL: usize = 50; // attempts, per client
+        struct Extension {
+            stateid: [u8; 16],
+            iomode: IoMode,
+            asked_after_recall: bool,
+        }
+
+        let (_registry, handler) = pinned_handler(&["ds-1", "ds-2", "ds-3", "ds-4"], "f.bin");
+        let gate = truncate_gate_key(&handler.layout_manager.placement_for("f.bin").unwrap(), "f.bin");
+        let first: Vec<[u8; 16]> = (0..CLIENTS)
+            .map(|t| handler.layoutget(lg(IoMode::Read, 0, NFS4_UINT64_MAX, 0, 200 + t)).unwrap().stateid)
+            .collect();
+        let extended = AtomicUsize::new(0);
+        let recall_done = AtomicBool::new(false);
+
+        let (extensions, refused, recalled) = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..CLIENTS)
+                .map(|t| {
+                    let (handler, extended, recall_done) = (&handler, &extended, &recall_done);
+                    let mut stateid = first[t as usize];
+                    s.spawn(move || {
+                        let mut rng = rand::rngs::StdRng::seed_from_u64(0x57a7_0000 + t);
+                        let (mut out, mut refused, mut after) = (Vec::new(), 0usize, 0usize);
+                        while after < AFTER_RECALL {
+                            let iomode = if rng.gen_bool(0.5) { IoMode::Read } else { IoMode::ReadWrite };
+                            let asked_after_recall = recall_done.load(Ordering::SeqCst);
+                            match handler.layoutget(lg_holding(iomode, stateid, 200 + t)) {
+                                Ok(res) => {
+                                    assert_eq!(state_key(&res.stateid), state_key(&stateid));
+                                    assert_eq!(seqid_of(&res.stateid), seqid_of(&stateid) + 1);
+                                    stateid = res.stateid;
+                                    out.push(Extension { stateid, iomode, asked_after_recall });
+                                    extended.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(LayoutGetError::TryLater | LayoutGetError::BadStateId) => refused += 1,
+                                Err(e) => panic!("unexpected refusal {e:?}"),
+                            }
+                            if asked_after_recall {
+                                after += 1;
+                            }
+                        }
+                        (out, refused)
+                    })
+                })
+                .collect();
+
+            while extended.load(Ordering::SeqCst) < BEFORE_ARMING
+                && !workers.iter().all(|w| w.is_finished())
+            {
+                std::thread::yield_now();
+            }
+            let mgr = &handler.layout_manager;
+            mgr.mark_truncate_dirty(&gate, 0);
+            let recalled: HashMap<_, _> = mgr
+                .recall_layouts_for_file(&gate)
+                .into_iter()
+                .map(|(_, sid, _)| (state_key(&sid), seqid_of(&sid)))
+                .collect();
+            recall_done.store(true, Ordering::SeqCst);
+            for key in recalled.keys() {
+                assert!(mgr.revoke_layout(key), "every recalled layout is still held until revoked");
+            }
+
+            let (mut extensions, mut refused) = (Vec::new(), 0usize);
+            for w in workers {
+                let (e, r) = w.join().expect("worker");
+                extensions.extend(e);
+                refused += r;
+            }
+            (extensions, refused, recalled)
+        });
+
+        // Not vacuous: extensions flowed before the mark, refusals after.
+        assert!(extensions.len() >= BEFORE_ARMING, "{} extensions", extensions.len());
+        assert!(refused >= CLIENTS as usize * AFTER_RECALL, "{refused} refusals");
+        assert!(extensions.iter().any(|e| e.iomode == IoMode::Read));
+        assert!(extensions.iter().any(|e| e.iomode == IoMode::ReadWrite));
+
+        for e in &extensions {
+            assert!(!e.asked_after_recall, "an extension asked after the recall was granted");
+            let r = recalled.get(&state_key(&e.stateid)).expect("an extension escaped the recall");
+            assert!(
+                seqid_of(&e.stateid) < *r,
+                "an extension at seqid {} landed after the recall sent {r}",
+                seqid_of(&e.stateid)
+            );
+        }
+        assert_eq!(recalled.len(), CLIENTS as usize + 1, "every client's layout, and pinned_handler's");
+        assert_eq!(handler.layout_manager.layout_count(), 0, "no revoked layout was put back");
     }
 }

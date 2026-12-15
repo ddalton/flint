@@ -89,10 +89,14 @@ pub trait PnfsOperations: Send + Sync {
     /// BadStateId (benign to a client, and the normal answer after a
     /// server-side revoke) from a genuine fault. Stringifying it here
     /// forced a blanket SERVERFAULT at the call site (audit R3).
+    ///
+    /// `Some` is the stateid of a layout that is still held after the
+    /// return (the reply's `lrs_present`/`lrs_stateid`); `None`, that the
+    /// client holds nothing under it any more.
     fn layoutreturn(
         &self,
         args: LayoutReturnArgs,
-    ) -> Result<(), crate::pnfs::mds::operations::LayoutReturnError>;
+    ) -> Result<Option<[u8; 16]>, crate::pnfs::mds::operations::LayoutReturnError>;
     
     /// Delegation grant rule 6 (docs/plans/nfs-delegations-design.md
     /// §4): the client ids holding a write-capable layout — iomode RW

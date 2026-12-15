@@ -203,6 +203,81 @@ impl CallbackManager {
         .await
     }
 
+    /// [`Self::send_layoutrecall_range`], sent again while the client
+    /// answers CB_LAYOUTRECALL with NFS4ERR_DELAY, for as long as one
+    /// callback may take to be answered at all (the manager's timeout).
+    ///
+    /// Linux answers DELAY when a recall's seqid is more than one past
+    /// the one it holds, or names a layout stateid it does not hold yet
+    /// (`pnfs_check_callback_stateid`, `initiate_file_draining`): the
+    /// LAYOUTGET reply carrying that seqid is still on its way to it.
+    /// That happens whenever a recall follows a grant, or a LAYOUTGET
+    /// that extended a layout, within a round trip, and the answer is to
+    /// ask again once the reply has landed. NFS4ERR_DELAY (RFC 8881
+    /// §15.1) asks the requester to retry, and knfsd resends a recall
+    /// every 10 ms for two lease periods (`nfsd4_cb_layout_done`).
+    /// Scoring DELAY as a refusal instead revoked the layout server-side,
+    /// and the client, once the reply landed, held a layout the server
+    /// had forgotten and no later recall could reach.
+    ///
+    /// The stateid sent is the same each time: it is the same recall,
+    /// and the seqid was bumped once, for it. Each resend is a new
+    /// CB_COMPOUND on the next slot sequence, since the DELAY came back
+    /// under a CB_SEQUENCE that succeeded. A DELAY from CB_SEQUENCE
+    /// itself is not resent here. Whatever reply ends the loop, a DELAY
+    /// once the time is up included, is returned for `classify_reply`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_layoutrecall_until_answered(
+        &self,
+        session_id: &SessionId,
+        layout_stateid: &LayoutStateId,
+        fh: Vec<u8>,
+        offset: u64,
+        length: u64,
+        layout_type: u32,
+        iomode: u32,
+        changed: bool,
+    ) -> Result<CbCompoundReply, CallbackError> {
+        let give_up = std::time::Instant::now() + self.timeout;
+        let mut pause = RECALL_DELAY_FIRST_PAUSE;
+        let mut resends = 0u32;
+        loop {
+            let reply = self
+                .send_layoutrecall_range(
+                    session_id,
+                    layout_stateid,
+                    fh.clone(),
+                    offset,
+                    length,
+                    layout_type,
+                    iomode,
+                    changed,
+                )
+                .await?;
+            if !recall_delayed(&reply) || std::time::Instant::now() + pause > give_up {
+                if resends > 0 {
+                    info!(
+                        "CB_LAYOUTRECALL {:?} → session {:?}: answered {:?} after {} resend(s) on DELAY",
+                        &layout_stateid[4..8],
+                        session_id,
+                        reply.status,
+                        resends,
+                    );
+                }
+                return Ok(reply);
+            }
+            debug!(
+                "CB_LAYOUTRECALL {:?} → session {:?}: DELAY, resending in {:?}",
+                &layout_stateid[4..8],
+                session_id,
+                pause,
+            );
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(RECALL_DELAY_MAX_PAUSE);
+            resends += 1;
+        }
+    }
+
     /// CB_LAYOUTRECALL scoped to ONE file and ONE byte range.
     ///
     /// The dead-DS path deliberately sends an empty FH, which Linux
@@ -757,10 +832,14 @@ impl CallbackManager {
 
         let mut results = Vec::with_capacity(recalls.len());
         for (session_id, stateid) in recalls {
+            // Empty FH + whole range: the session-wide form.
             let outcome = match self
-                .send_layoutrecall(
+                .send_layoutrecall_until_answered(
                     session_id,
                     stateid,
+                    Vec::new(),
+                    0,
+                    u64::MAX,
                     1, // LAYOUT4_NFSV4_1_FILES
                     3, // LAYOUTIOMODE4_ANY
                     true,
@@ -884,7 +963,7 @@ pub async fn recall_layouts_for_truncate(
     let results: Vec<RecallResult> = futures::future::join_all(recalls.iter().map(
         |(session_id, stateid, fh)| async move {
         let outcome = match callbacks
-            .send_layoutrecall_range(
+            .send_layoutrecall_until_answered(
                 session_id,
                 stateid,
                 fh.clone(),
@@ -997,6 +1076,24 @@ pub enum RecallOutcome {
     /// us it already returned the layout, which is the outcome we
     /// wanted. Everything else means the recall did not take effect.
     Refused(String),
+}
+
+/// The first pause before a recall answered NFS4ERR_DELAY is sent again,
+/// doubling up to [`RECALL_DELAY_MAX_PAUSE`]. The DELAY Linux gives a
+/// recall clears as soon as a LAYOUTGET reply lands, which is a round
+/// trip, so the first resends come quickly.
+pub const RECALL_DELAY_FIRST_PAUSE: Duration = Duration::from_millis(10);
+pub const RECALL_DELAY_MAX_PAUSE: Duration = Duration::from_millis(500);
+
+/// Did the client answer the CB_LAYOUTRECALL itself with NFS4ERR_DELAY
+/// ("not yet", not "no")? Its CB_SEQUENCE succeeded, or the recall
+/// would have no result at all.
+fn recall_delayed(reply: &CbCompoundReply) -> bool {
+    use crate::nfs::v4::cb_compound::CbResult;
+    reply
+        .results
+        .iter()
+        .any(|r| matches!(r, CbResult::LayoutRecall { status: Nfs4Status::Delay }))
 }
 
 /// Classify a decoded CB reply. The layout is gone from the client on
@@ -1369,6 +1466,78 @@ mod tests {
         mock_client.await.unwrap();
     }
 
+    /// A client that answers a recall NFS4ERR_DELAY, "not yet" because
+    /// the LAYOUTGET reply carrying the recalled seqid has not reached
+    /// it, is asked again with the same stateid until it takes the
+    /// recall. The outcome is an ack, so nothing is revoked for it.
+    #[tokio::test]
+    async fn a_recall_answered_delay_is_sent_again_until_the_client_takes_it() {
+        let (writer, server_read, client_read, mut client_write) = pair().await;
+        let (state_mgr, session_id) = fixture_state(0x40000000);
+        let back_channels = Arc::new(DashMap::new());
+        back_channels.insert(session_id, vec![Arc::clone(&writer)]);
+        let cb_mgr = CallbackManager::new(Arc::clone(&back_channels), Arc::clone(&state_mgr))
+            .with_timeout(Duration::from_secs(5));
+        let _loop_handle = spawn_read_loop(Arc::clone(&writer), server_read);
+        let stateid = [0u8, 0, 0, 2, 0x5e, 0x1d, 0x5e, 0x1d, 1, 2, 3, 4, 5, 6, 7, 8];
+
+        let mock_client = tokio::spawn(async move {
+            let mut r = BufReader::new(client_read);
+            let mut calls = Vec::new();
+            for status in [Nfs4Status::Delay, Nfs4Status::Delay, Nfs4Status::Ok] {
+                let call = read_record(&mut r).await;
+                let xid = u32::from_be_bytes([call[0], call[1], call[2], call[3]]);
+                calls.push(call);
+                write_record(&mut client_write, build_reply(xid, status)).await;
+            }
+            calls
+        });
+
+        let results = cb_mgr.recall_layouts_for_device("ds-1", &[(session_id, stateid)]).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, RecallOutcome::Acked);
+        let calls = mock_client.await.unwrap();
+        assert_eq!(calls.len(), 3, "two DELAYs, then the recall taken");
+        for call in &calls {
+            assert!(call.windows(16).any(|w| w == stateid), "each resend recalls the same stateid");
+        }
+    }
+
+    /// A client that keeps answering DELAY is asked until the callback
+    /// timeout and then scored as refused, which both recall paths revoke
+    /// on: "not yet" cannot hold a recall open for ever.
+    #[tokio::test]
+    async fn a_recall_answered_delay_until_the_timeout_is_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (writer, server_read, client_read, mut client_write) = pair().await;
+        let (state_mgr, session_id) = fixture_state(0x40000000);
+        let back_channels = Arc::new(DashMap::new());
+        back_channels.insert(session_id, vec![Arc::clone(&writer)]);
+        let timeout = Duration::from_millis(300);
+        let cb_mgr = CallbackManager::new(Arc::clone(&back_channels), Arc::clone(&state_mgr))
+            .with_timeout(timeout);
+        let _loop_handle = spawn_read_loop(Arc::clone(&writer), server_read);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let mock_client = tokio::spawn(async move {
+            let mut r = BufReader::new(client_read);
+            while let Some(call) = try_read_record(&mut r).await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let xid = u32::from_be_bytes([call[0], call[1], call[2], call[3]]);
+                write_record(&mut client_write, build_reply(xid, Nfs4Status::Delay)).await;
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let results = cb_mgr.recall_layouts_for_device("ds-1", &[(session_id, [9u8; 16])]).await;
+        let took = started.elapsed();
+        mock_client.abort();
+        assert!(matches!(results[0].outcome, RecallOutcome::Refused(_)), "{:?}", results[0].outcome);
+        assert!(calls.load(Ordering::SeqCst) >= 3, "{} sends", calls.load(Ordering::SeqCst));
+        assert!(took < timeout + Duration::from_millis(500), "gave up in {took:?}");
+    }
+
     /// CB_NOTIFY_DEVICEID end to end over the back channel: the call
     /// goes out with the right op, the client's status comes back
     /// parsed, and the WIRE BYTES are the ones a Linux client accepts
@@ -1631,7 +1800,8 @@ mod tests {
             )),
             RecallOutcome::Acked,
         );
-        // A refused recall.
+        // A refused recall: a DELAY still standing when the resends stop
+        // (`send_layoutrecall_until_answered`).
         assert!(matches!(
             classify_reply(&reply(
                 Nfs4Status::Delay,

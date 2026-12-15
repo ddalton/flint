@@ -748,7 +748,9 @@ pub enum OperationResult {
     // pNFS operations (NFSv4.1+)
     LayoutGet(Nfs4Status, Option<Bytes>),     // Encoded layout data
     GetDeviceInfo(Nfs4Status, Option<Bytes>), // Encoded device info
-    LayoutReturn(Nfs4Status),
+    /// The status, and on NFS4_OK the stateid of a layout still held
+    /// after the return (`lrs_present`).
+    LayoutReturn(Nfs4Status, Option<StateId>),
     /// LAYOUTCOMMIT result (RFC 8881 §18.42.2). On success, optionally
     /// reports the new file size to the client (`Some(size)` ⇔
     /// `ns_sizechanged = TRUE`). The MDS sets it when LAYOUTCOMMIT
@@ -822,7 +824,7 @@ impl OperationResult {
             OperationResult::LockU(s, _) => *s,
             OperationResult::LayoutGet(s, _) => *s,
             OperationResult::GetDeviceInfo(s, _) => *s,
-            OperationResult::LayoutReturn(s) => *s,
+            OperationResult::LayoutReturn(s, _) => *s,
             OperationResult::LayoutCommit(s, _) => *s,
             OperationResult::Unsupported { status, .. } => *status,
         }
@@ -3110,13 +3112,19 @@ impl CompoundResponse {
                 encoder.encode_u32(opcode::DELEGRETURN);
                 encoder.encode_status(status);
             }
-            OperationResult::LayoutReturn(status) => {
+            OperationResult::LayoutReturn(status, kept) => {
                 encoder.encode_u32(opcode::LAYOUTRETURN);
                 encoder.encode_status(status);
-                // LAYOUTRETURN response: lrs_present (bool) + optional stateid
-                // For now, return lrs_present = FALSE (no new stateid)
+                // layoutreturn_stateid (RFC 8881 §18.44.2): lrs_present,
+                // then the stateid when a layout is still held under it.
                 if status == Nfs4Status::Ok {
-                    encoder.encode_bool(false);  // lrs_present = FALSE
+                    match kept {
+                        Some(sid) => {
+                            encoder.encode_bool(true);
+                            encoder.encode_stateid(&sid);
+                        }
+                        None => encoder.encode_bool(false),
+                    }
                 }
             }
             OperationResult::LayoutCommit(status, new_size) => {
