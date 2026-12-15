@@ -59,6 +59,17 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- **A block-class (scsi layout) READ layout covers up to 1 GiB from the read,
+  so an O_DIRECT reader no longer needs a LAYOUTGET for every read.** The MDS
+  granted exactly the range asked for, and Linux asks for only the I/O's own
+  range on O_DIRECT reads, so each read of a cold pass waited for its own
+  LAYOUTGET, one at a time. On the box rig (stock 6.12 client, NVMe/TCP over
+  loopback, a 1 GiB file), one pass took 1,024 LAYOUTGETs at 1 MiB per read
+  and ran at 1.44 GiB/s, or 8,192 at 128 KiB and 0.21 GiB/s, against 3.44
+  GiB/s raw; with the window it takes one, at 2.96 and 4.22 GiB/s. The window
+  stops at EOF, so its NONE_DATA filler stays inside the file, and it is
+  never smaller than what was asked. `FLINT_PNFS_SCSI_READ_WINDOW` (bytes)
+  changes it. Buffered reads already asked to EOF and are unchanged.
 - **A multi-replica volume's legs are spread over the nodes, and one is on
   the consumer's node.** Placement took the first nodes in the API's list
   order and each one's first disk with room, and ignored the topology hint,
