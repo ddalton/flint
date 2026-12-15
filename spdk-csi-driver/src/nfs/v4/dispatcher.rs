@@ -3583,7 +3583,7 @@ impl CompoundDispatcher {
             return self
                 .handle_layoutget_scsi(
                     pnfs, &file_key, &fs_path, filehandle, iomode, offset, length,
-                    _minlength, context,
+                    _minlength, &stateid, context,
                 )
                 .await;
         }
@@ -3839,7 +3839,9 @@ impl CompoundDispatcher {
 
     /// The scsi-class LAYOUTGET: allocate extents (fresh space only —
     /// reuse stays locked until the MDS initiator can write_zeroes,
-    /// per GrantedExtent::needs_scrub), mint the recall handle, encode
+    /// per GrantedExtent::needs_scrub), record the grant in the recall
+    /// handle — the layout the client presented, extended, or a fresh
+    /// one for an OPEN stateid (RFC 8881 §12.5.3) — and encode
     /// pnfs_scsi_layout4. READ iomode takes the non-allocating query
     /// and the READ_DATA/NONE_DATA presentation instead.
     #[allow(clippy::too_many_arguments)]
@@ -3853,6 +3855,7 @@ impl CompoundDispatcher {
         offset: u64,
         length: u64,
         minlength: u64,
+        stateid: &StateId,
         context: &CompoundContext,
     ) -> OperationResult {
         use crate::nfs::xdr::XdrEncoder;
@@ -3940,6 +3943,37 @@ impl CompoundDispatcher {
             return OperationResult::LayoutGet(Nfs4Status::LayoutTrylater, None);
         }
 
+        // One grant or return of this client's layout on this file at a
+        // time, from the allocator transaction to the handle commit (see
+        // `LayoutManager::scsi_serial`): the rows and the handle are two
+        // stores, and a LAYOUTRETURN deciding the handle's fate between
+        // this grant's rows and its commit would leave one without the
+        // other.
+        let _serial = pnfs.serialize_scsi_layout(client_id, file_id).await;
+
+        // Which layout this grant belongs to, asked BEFORE the allocator
+        // runs so a refusal allocates nothing (RFC 8881 §12.5.3: a client
+        // holding a layout presents its stateid; anything else here is
+        // the OPEN stateid of a first LAYOUTGET).
+        let presented = {
+            let mut sid = [0u8; 16];
+            sid[0..4].copy_from_slice(&stateid.seqid.to_be_bytes());
+            sid[4..16].copy_from_slice(&stateid.other);
+            sid
+        };
+        let extend = match pnfs.check_scsi_layout_stateid(&presented, client_id, file_key) {
+            Ok(extend) => extend,
+            Err(why) => {
+                refused(&self.f68a);
+                warn!(
+                    "❌ LAYOUTGET (scsi) '{}': presented layout stateid refused ({:?}) — \
+                     BAD_STATEID, the client starts over from its open stateid",
+                    file_key, why
+                );
+                return OperationResult::LayoutGet(Nfs4Status::BadStateId, None);
+            }
+        };
+
         // The two iomodes take different allocator paths on purpose: a
         // WRITE grant allocates fresh space; a READ grant must never
         // allocate (a kernel's big-window LAYOUTGET on a small file
@@ -3965,11 +3999,26 @@ impl CompoundDispatcher {
                     return OperationResult::LayoutGet(Nfs4Status::LayoutUnavail, None);
                 }
                 let owner = LayoutOwner { client_id, session_id, fsid: 1 };
-                let Some(stateid) =
-                    pnfs.register_scsi_layout(owner, filehandle, file_key, im)
-                else {
-                    refused(&self.f68a);
-                    return OperationResult::LayoutGet(Nfs4Status::LayoutUnavail, None);
+                let stateid = match pnfs
+                    .grant_scsi_layout(&presented, extend, owner, filehandle, file_key, im)
+                {
+                    Some(Ok(sid)) => sid,
+                    Some(Err(why)) => {
+                        // Revoked or swept while the allocator ran. The
+                        // rows just recorded are the reclaim's to see —
+                        // see `LayoutManager::grant_scsi_layout`.
+                        refused(&self.f68a);
+                        warn!(
+                            "❌ LAYOUTGET (scsi) '{}': layout stateid {:?} at commit — \
+                             BAD_STATEID",
+                            file_key, why
+                        );
+                        return OperationResult::LayoutGet(Nfs4Status::BadStateId, None);
+                    }
+                    None => {
+                        refused(&self.f68a);
+                        return OperationResult::LayoutGet(Nfs4Status::LayoutUnavail, None);
+                    }
                 };
                 if let Some(m) = &self.f68a {
                     m.layoutget_granted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4416,7 +4465,11 @@ impl CompoundDispatcher {
                         let mut sid = [0u8; 16];
                         sid[0..4].copy_from_slice(&stateid.seqid.to_be_bytes());
                         sid[4..16].copy_from_slice(&stateid.other);
-                        let Some((owner_client, file_ident)) = pnfs.take_scsi_layout(&sid)
+                        // Peek, don't take: one layout per client and file
+                        // now accumulates every range the client was
+                        // granted, so whether it survives this return is
+                        // decided below, once the rows are dropped.
+                        let Some((owner_client, file_ident)) = pnfs.scsi_layout_holder(&sid)
                         else {
                             // Already returned or server-side revoked —
                             // the benign shape, same as the files path
@@ -4429,6 +4482,7 @@ impl CompoundDispatcher {
                         // reclaim of these extents complete cleanly
                         // instead of quarantining.
                         let Some(backend) = pnfs.extent_backend() else {
+                            pnfs.take_scsi_layout(&sid);
                             return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                         };
                         let volume = file_ident
@@ -4448,6 +4502,7 @@ impl CompoundDispatcher {
                             // client never returns again — by the lease
                             // sweep (start_lease_sweep). Loud, not
                             // fatal — the return itself succeeds.
+                            pnfs.take_scsi_layout(&sid);
                             warn!(
                                 "LAYOUTRETURN (scsi): '{}' unresolvable — grant rows \
                                  left for the reclaim/lease sweep",
@@ -4455,7 +4510,12 @@ impl CompoundDispatcher {
                             );
                             return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                         }
-                        match backend
+                        // Against this client's LAYOUTGETs on the file:
+                        // the rows dropped below and the handle decision
+                        // after must not straddle a grant's rows and its
+                        // commit (`LayoutManager::scsi_serial`).
+                        let _serial = pnfs.serialize_scsi_layout(owner_client, file_id).await;
+                        let dropped = match backend
                             .extent_layout_return(&volume, file_id, owner_client, offset, length.min((i64::MAX as u64).saturating_sub(offset)))
                             .await
                         {
@@ -4465,6 +4525,7 @@ impl CompoundDispatcher {
                                      client {}",
                                     file_ident, n, owner_client
                                 );
+                                true
                             }
                             Ok(Err(e)) => {
                                 tracing::error!(
@@ -4472,6 +4533,7 @@ impl CompoundDispatcher {
                                      grant rows leak until the reclaim/lease sweep",
                                     file_ident, e
                                 );
+                                false
                             }
                             Err(e) => {
                                 tracing::error!(
@@ -4479,8 +4541,45 @@ impl CompoundDispatcher {
                                      grant rows leak until the reclaim sweep",
                                     file_ident, e
                                 );
+                                false
+                            }
+                        };
+                        // Does the client still hold rows on the file? A
+                        // return of part of the layout's byte range must
+                        // not drop the handle the rest still hangs from:
+                        // answer lrs_present with the bumped stateid
+                        // instead (RFC 8881 §18.44.3, knfsd's
+                        // `nfsd4_return_file_layouts`). The allocator's
+                        // return is iomode-blind — a grant row's mode is
+                        // whichever grant inserted it first — so an
+                        // iomode-only return drops the whole range. Linux
+                        // always returns [0, NFS4_MAX_UINT64)
+                        // (`pnfs_init_layoutreturn_args`), which drops
+                        // every row, so it always takes the full-return
+                        // arm. When the allocator could not be asked, the
+                        // handle goes with the return, as it always did.
+                        let still_holds = dropped
+                            && match backend
+                                .extent_reclaim_snapshot(&volume, file_id, 0, i64::MAX as u64)
+                                .await
+                            {
+                                Ok(Ok(holders)) => holders.contains(&owner_client),
+                                _ => false,
+                            };
+                        if still_holds {
+                            if let Some(kept) = pnfs.keep_scsi_layout(&sid) {
+                                debug!(
+                                    "LAYOUTRETURN (scsi): '{}' client {} still holds rows — \
+                                     layout kept, lrs_present",
+                                    file_ident, owner_client
+                                );
+                                return OperationResult::LayoutReturn(
+                                    Nfs4Status::Ok,
+                                    Some(layout_stateid4(&kept)),
+                                );
                             }
                         }
+                        pnfs.take_scsi_layout(&sid);
                         return OperationResult::LayoutReturn(Nfs4Status::Ok, None);
                     }
                     LayoutReturn4Body::Fsid | LayoutReturn4Body::All => {
@@ -4545,12 +4644,7 @@ impl CompoundDispatcher {
                 );
                 // A layout still held under the stateid goes back to the
                 // client as lrs_stateid, which it adopts.
-                let kept = kept.map(|sid| {
-                    let mut other = [0u8; 12];
-                    other.copy_from_slice(&sid[4..16]);
-                    StateId { seqid: u32::from_be_bytes([sid[0], sid[1], sid[2], sid[3]]), other }
-                });
-                OperationResult::LayoutReturn(Nfs4Status::Ok, kept)
+                OperationResult::LayoutReturn(Nfs4Status::Ok, kept.as_ref().map(layout_stateid4))
             }
             Err(e) => {
                 // SERVERFAULT was wrong for every one of these and actively
@@ -5517,6 +5611,15 @@ fn minor_version_2_opcode(op: &Operation) -> Option<u32> {
         Operation::Clone { .. } => opcode::CLONE,
         _ => return None,
     })
+}
+
+
+/// A layout stateid as the layout manager keeps it (seqid, big-endian,
+/// then `other`) as the wire's `stateid4`.
+fn layout_stateid4(sid: &[u8; 16]) -> StateId {
+    let mut other = [0u8; 12];
+    other.copy_from_slice(&sid[4..16]);
+    StateId { seqid: u32::from_be_bytes([sid[0], sid[1], sid[2], sid[3]]), other }
 }
 
 #[cfg(test)]
@@ -7343,6 +7446,332 @@ mod tests {
             )
             .await;
         assert_eq!(write.status(), Nfs4Status::Io);
+    }
+
+    /// A dispatcher over the REAL scsi layout machinery — the pNFS
+    /// operation handler, its layout manager and a sqlite extent
+    /// allocator — with a Linux-shaped client on a session (its
+    /// co_ownerid must derive an NVMe host identity, or LAYOUTGET
+    /// refuses before granting anything) and a block stub at
+    /// `<volume>/f.bin`.
+    struct ScsiRig {
+        d: CompoundDispatcher,
+        _temp: TempDir,
+        lm: Arc<crate::pnfs::mds::layout::LayoutManager>,
+        backend: Arc<dyn crate::state_backend::StateBackend>,
+        volume: String,
+        file_key: String,
+        ino: u64,
+        client_id: u64,
+        session: crate::nfs::v4::protocol::SessionId,
+        fh: Nfs4FileHandle,
+        open: StateId,
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    impl ScsiRig {
+        async fn new(volume: &str) -> Self {
+            use crate::nfs::v4::state::client::ExchangeIdOutcome;
+            use crate::pnfs::mds::layout::{LayoutClass, LayoutManager, VolumeGeometry};
+            use std::os::unix::fs::MetadataExt;
+            let backend: Arc<dyn crate::state_backend::StateBackend> =
+                Arc::new(crate::state_backend::SqliteBackend::open_in_memory().unwrap());
+            let registry = Arc::new(crate::pnfs::mds::device::DeviceRegistry::new());
+            let lm = Arc::new(LayoutManager::new(
+                Arc::clone(&registry),
+                crate::pnfs::config::LayoutPolicy::RoundRobin,
+                8 * 1024 * 1024,
+                Arc::clone(&backend),
+            ));
+            lm.set_volume_geometry(
+                volume,
+                VolumeGeometry { stripe_size: 0, stripe_width: 0, layout_class: LayoutClass::Scsi },
+            )
+            .await;
+            lm.register_extent_arena(volume, 1 << 30).await.unwrap();
+            let temp = TempDir::new().unwrap();
+            let export = temp.path().canonicalize().unwrap();
+            let handler = crate::pnfs::mds::operations::PnfsOperationHandler::new(
+                Arc::clone(&lm),
+                registry,
+                export.to_string_lossy().into_owned(),
+            );
+            let d = CompoundDispatcher::new_with_pnfs(
+                Arc::new(FileHandleManager::new(export.clone())),
+                Arc::new(StateManager::new_in_memory("")),
+                Arc::new(LockManager::new()),
+                Some(Arc::new(handler) as Arc<dyn crate::pnfs::PnfsOperations>),
+            );
+            d.state_mgr.leases.end_grace();
+            // Client ids are random u64s, and the extent allocator once
+            // refused every one above i64::MAX, so half of all clients got
+            // LAYOUTTRYLATER for ever (`extent_alloc::client_key`). Take
+            // such an id, so every test on this rig holds the fix to it.
+            let client_id = (0..)
+                .map(|n| {
+                    match d.state_mgr.clients.exchange_id(
+                        format!("Linux NFSv4.1 worker-{n}").into_bytes(),
+                        1,
+                        0,
+                        Vec::new(),
+                    ) {
+                        ExchangeIdOutcome::NewUnconfirmed { client_id, .. } => client_id,
+                        other => panic!("{other:?}"),
+                    }
+                })
+                .find(|&id| id > i64::MAX as u64)
+                .unwrap();
+            let session = d
+                .state_mgr
+                .sessions
+                .create_session(client_id, 0, 0, 65536, 65536, 16384, 16, 16, 0, None, 1)
+                .session_id;
+            let mut ctx = CompoundContext::new(1);
+            let open = pin_block_stub(&d, &mut ctx, &temp, volume, "f.bin", 4096);
+            let fh = ctx.current_fh.clone().unwrap();
+            let ino = std::fs::metadata(export.join(volume).join("f.bin")).unwrap().ino();
+            Self {
+                d,
+                _temp: temp,
+                lm,
+                backend,
+                volume: volume.to_string(),
+                file_key: format!("{volume}/f.bin"),
+                ino,
+                client_id,
+                session,
+                fh,
+                open,
+            }
+        }
+
+        /// A fresh COMPOUND's context: the rig's session, CFH = the stub.
+        fn ctx(&self) -> CompoundContext {
+            let mut ctx = CompoundContext::new(1);
+            ctx.session_id = Some(self.session);
+            ctx.current_fh = Some(self.fh.clone());
+            ctx
+        }
+
+        async fn layoutget(
+            &self,
+            iomode: u32,
+            offset: u64,
+            length: u64,
+            presented: StateId,
+        ) -> OperationResult {
+            let op = Operation::LayoutGet {
+                signal_layout_avail: false,
+                layout_type: 5,
+                iomode,
+                offset,
+                length,
+                minlength: 4096,
+                stateid: presented,
+                maxcount: 65536,
+            };
+            let mut ctx = self.ctx();
+            self.d.dispatch_operation(op, &mut ctx).await
+        }
+
+        async fn layoutreturn(&self, offset: u64, length: u64, presented: StateId) -> OperationResult {
+            let op = Operation::LayoutReturn {
+                reclaim: false,
+                layout_type: 5,
+                iomode: 3,
+                return_body: crate::nfs::v4::compound::LayoutReturn4Body::File {
+                    offset,
+                    length,
+                    stateid: presented,
+                    body: bytes::Bytes::new(),
+                },
+            };
+            let mut ctx = self.ctx();
+            self.d.dispatch_operation(op, &mut ctx).await
+        }
+
+        /// The live unfenced holders of grant rows over a range.
+        async fn holders(&self, offset: u64, length: u64) -> Vec<u64> {
+            self.backend
+                .extent_reclaim_snapshot(&self.volume, self.ino, offset, length)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    /// The layout stateid a LAYOUTGET4resok carries (right after
+    /// `logr_return_on_close`).
+    fn granted_stateid(r: &OperationResult) -> StateId {
+        let OperationResult::LayoutGet(Nfs4Status::Ok, Some(body)) = r else {
+            panic!("expected a granted LAYOUTGET, got {r:?}");
+        };
+        let mut dec = crate::nfs::xdr::XdrDecoder::new(body.clone());
+        dec.decode_bool().unwrap();
+        as_stateid(&dec.decode_fixed_opaque(16).unwrap())
+    }
+
+    fn as_stateid(sid: &[u8]) -> StateId {
+        StateId {
+            seqid: u32::from_be_bytes(sid[0..4].try_into().unwrap()),
+            other: sid[4..16].try_into().unwrap(),
+        }
+    }
+
+    /// Pending for a good while = parked on something (here: the
+    /// per-file serialization). The in-memory allocator answers in
+    /// microseconds, so 200 ms is not a race.
+    async fn stays_pending<F: std::future::Future + Unpin>(f: &mut F) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(200), f).await.is_err()
+    }
+
+    /// The bug, through the real handler: a block client's LAYOUTGET for
+    /// a second range, presenting the layout it holds, must come back
+    /// with the same `other` and the seqid bumped (RFC 8881 §12.5.3).
+    /// It used to come back with a freshly minted stateid, which Linux's
+    /// `pnfs_layout_process` treats as "an entirely new state ID" on a
+    /// valid layout — every segment marked for return, the reply
+    /// dropped, the I/O sent to the MDS (NFS4ERR_IO for this class).
+    /// Then the partial and full returns of that one layout.
+    #[tokio::test]
+    async fn a_second_range_layoutget_extends_the_held_scsi_layout() {
+        let rig = ScsiRig::new("pvc-stid").await;
+        let s1 = granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
+        let s2 = granted_stateid(&rig.layoutget(2, MIB, MIB, s1).await);
+        assert_eq!(s2.other, s1.other, "the held layout's `other`, not a new stateid");
+        assert_eq!(s2.seqid, s1.seqid + 1, "seqid bumped");
+        // A READ layout on top of the RW one rides the same stateid.
+        let s3 = granted_stateid(&rig.layoutget(1, 0, MIB, s2).await);
+        assert_eq!(s3.other, s1.other);
+        assert_eq!(s3.seqid, s2.seqid + 1);
+        assert_eq!(rig.lm.layout_count(), 1, "one recall handle per client and file");
+        assert_eq!(rig.holders(0, 2 * MIB).await, vec![rig.client_id]);
+
+        // A return of part of the byte range keeps the layout: rows
+        // remain, so the reply is lrs_present with the bumped stateid
+        // (RFC 8881 §18.44.3), never "you hold nothing".
+        let partial = rig.layoutreturn(0, MIB, s3).await;
+        let OperationResult::LayoutReturn(Nfs4Status::Ok, Some(kept)) = &partial else {
+            panic!("a partial return must keep the layout, got {partial:?}");
+        };
+        let kept = *kept;
+        assert_eq!(kept.other, s1.other);
+        assert_eq!(kept.seqid, s3.seqid + 1);
+        assert_eq!(rig.lm.layout_count(), 1);
+        assert!(rig.holders(0, MIB).await.is_empty(), "the returned range is dropped");
+        assert_eq!(rig.holders(MIB, MIB).await, vec![rig.client_id], "the rest is still held");
+
+        // lrs_present on the wire: status, TRUE, the stateid4.
+        let mut e = crate::nfs::xdr::XdrEncoder::new();
+        crate::nfs::v4::compound::CompoundResponse::encode_result(&mut e, partial);
+        let mut dec = crate::nfs::xdr::XdrDecoder::new(e.finish());
+        assert_eq!(dec.decode_u32().unwrap(), 51, "OP_LAYOUTRETURN");
+        assert_eq!(dec.decode_u32().unwrap(), 0, "NFS4_OK");
+        assert!(dec.decode_bool().unwrap(), "lrs_present");
+        assert_eq!(dec.decode_u32().unwrap(), kept.seqid, "seqid");
+        assert_eq!(dec.decode_fixed_opaque(12).unwrap()[..], kept.other[..]);
+
+        // Linux's return (always [0, NFS4_MAX_UINT64)): nothing left,
+        // so the layout goes and the reply says so.
+        let full = rig.layoutreturn(0, u64::MAX, kept).await;
+        assert!(matches!(full, OperationResult::LayoutReturn(Nfs4Status::Ok, None)), "{full:?}");
+        assert_eq!(rig.lm.layout_count(), 0);
+        assert!(rig.holders(0, 2 * MIB).await.is_empty());
+    }
+
+    /// A reclaim's recall revokes the handle server-side; a client that
+    /// still presents it gets BAD_STATEID — before the allocator runs,
+    /// so nothing is allocated or granted for a layout that no longer
+    /// exists (rows a later reclaim would read as a live holder, and
+    /// fence a responsive client over). Linux then starts over from its
+    /// open stateid, which mints.
+    #[tokio::test]
+    async fn a_layoutget_presenting_a_revoked_scsi_layout_is_bad_stateid_and_allocates_nothing() {
+        let rig = ScsiRig::new("pvc-revoked").await;
+        let s1 = granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
+        // The reclaim's step 1, as `recall_layouts_for_truncate` does it.
+        let recalls = rig.lm.recall_layouts_for_file(&rig.file_key);
+        assert_eq!(recalls.len(), 1);
+        assert!(rig.lm.revoke_layout(&recalls[0].1));
+
+        let room = rig.backend.extent_volume_headroom(&rig.volume).await.unwrap().unwrap();
+        let r = rig.layoutget(2, MIB, MIB, s1).await;
+        assert!(matches!(r, OperationResult::LayoutGet(Nfs4Status::BadStateId, None)), "{r:?}");
+        assert_eq!(
+            rig.backend.extent_volume_headroom(&rig.volume).await.unwrap().unwrap(),
+            room,
+            "nothing allocated for a refused stateid"
+        );
+        assert!(rig.holders(MIB, MIB).await.is_empty(), "nothing granted either");
+        assert_eq!(rig.lm.layout_count(), 0, "and no handle minted behind the client");
+
+        let fresh = granted_stateid(&rig.layoutget(2, MIB, MIB, rig.open).await);
+        assert_ne!(fresh.other, s1.other, "the open stateid starts a new layout");
+    }
+
+    /// A second-range LAYOUTGET and a full LAYOUTRETURN of the same
+    /// layout, arriving together: they must land in SOME serial order.
+    /// GET first: the return drops both ranges and the layout. Return
+    /// first: the GET's stateid is gone (not revoked), so it mints. What
+    /// they must not do is interleave — rows for a range with no handle
+    /// a recall can find, or a handle answering lrs_present over rows
+    /// the return already dropped. The test holds the per-file
+    /// serialization (a grant in flight), queues both behind it in a
+    /// chosen order, and releases (tokio's mutex is FIFO).
+    #[tokio::test]
+    async fn a_second_range_layoutget_queued_before_a_full_return_lands_first() {
+        let rig = ScsiRig::new("pvc-race-get").await;
+        let s = granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
+        let held = rig.lm.serialize_scsi_layout(rig.client_id, rig.ino).await;
+
+        let get = rig.layoutget(2, MIB, MIB, s);
+        tokio::pin!(get);
+        assert!(stays_pending(&mut get).await, "the LAYOUTGET waits for the grant in flight");
+        let ret = rig.layoutreturn(0, u64::MAX, s);
+        tokio::pin!(ret);
+        assert!(stays_pending(&mut ret).await, "the LAYOUTRETURN waits too");
+        assert_eq!(rig.lm.layout_count(), 1, "nothing moved while they waited");
+        assert_eq!(rig.holders(0, MIB).await, vec![rig.client_id]);
+
+        drop(held);
+        let (g, r) = tokio::join!(get, ret);
+        let g = granted_stateid(&g);
+        assert_eq!(g.other, s.other, "GET first: it extended the held layout");
+        assert_eq!(g.seqid, s.seqid + 1);
+        assert!(matches!(r, OperationResult::LayoutReturn(Nfs4Status::Ok, None)), "{r:?}");
+        assert_eq!(rig.lm.layout_count(), 0, "the full return then took the layout");
+        assert!(rig.holders(0, 2 * MIB).await.is_empty(), "both ranges' rows went with it");
+    }
+
+    #[tokio::test]
+    async fn a_full_return_queued_before_a_second_range_layoutget_leaves_it_to_mint() {
+        let rig = ScsiRig::new("pvc-race-ret").await;
+        let s = granted_stateid(&rig.layoutget(2, 0, MIB, rig.open).await);
+        let held = rig.lm.serialize_scsi_layout(rig.client_id, rig.ino).await;
+
+        let ret = rig.layoutreturn(0, u64::MAX, s);
+        tokio::pin!(ret);
+        assert!(stays_pending(&mut ret).await, "the LAYOUTRETURN waits for the grant in flight");
+        let get = rig.layoutget(2, MIB, MIB, s);
+        tokio::pin!(get);
+        assert!(stays_pending(&mut get).await, "the LAYOUTGET waits too");
+
+        drop(held);
+        let (r, g) = tokio::join!(ret, get);
+        assert!(matches!(r, OperationResult::LayoutReturn(Nfs4Status::Ok, None)), "{r:?}");
+        let g = granted_stateid(&g);
+        assert_ne!(g.other, s.other, "return first: the GET's stateid was gone, so it minted");
+        assert_eq!(rig.lm.layout_count(), 1);
+        assert!(rig.lm.get_layout(&{
+            let mut k = [0u8; 16];
+            k[0..4].copy_from_slice(&g.seqid.to_be_bytes());
+            k[4..16].copy_from_slice(&g.other);
+            k
+        })
+        .is_some());
+        assert!(rig.holders(0, MIB).await.is_empty(), "the returned range is gone");
+        assert_eq!(rig.holders(MIB, MIB).await, vec![rig.client_id], "the new range is held");
     }
 
     /// Rig-found (frozen-VM zombie drill): a probing O_DIRECT read past

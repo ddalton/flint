@@ -2701,20 +2701,51 @@ impl crate::pnfs::PnfsOperations for PnfsOperationHandler {
         self.layout_manager.note_device_fetch(volume, client_id, notify_mask);
     }
 
-    fn register_scsi_layout(
+    fn check_scsi_layout_stateid(
         &self,
+        presented: &[u8; 16],
+        client_id: u64,
+        file_key: &str,
+    ) -> Result<bool, crate::pnfs::mds::layout::ScsiStateidRefusal> {
+        self.layout_manager.check_scsi_stateid(presented, client_id, file_key)
+    }
+
+    fn grant_scsi_layout(
+        &self,
+        presented: &[u8; 16],
+        extend: bool,
         owner: crate::pnfs::mds::layout::LayoutOwner,
         filehandle: Vec<u8>,
         file_key: &str,
         iomode: crate::pnfs::mds::layout::IoMode,
-    ) -> Option<[u8; 16]> {
-        Some(self.layout_manager.register_scsi_layout(owner, filehandle, file_key, iomode))
+    ) -> Option<Result<[u8; 16], crate::pnfs::mds::layout::ScsiStateidRefusal>> {
+        Some(self.layout_manager.grant_scsi_layout(
+            presented, extend, owner, filehandle, file_key, iomode,
+        ))
+    }
+
+    fn scsi_layout_holder(&self, stateid: &[u8; 16]) -> Option<(u64, String)> {
+        self.layout_manager
+            .get_layout(stateid)
+            .map(|l| (l.owner.client_id, l.file_ident))
+    }
+
+    fn keep_scsi_layout(&self, stateid: &[u8; 16]) -> Option<[u8; 16]> {
+        self.layout_manager.keep_scsi_layout(stateid)
     }
 
     fn take_scsi_layout(&self, stateid: &[u8; 16]) -> Option<(u64, String)> {
         self.layout_manager
             .take_scsi_layout(stateid)
             .map(|l| (l.owner.client_id, l.file_ident))
+    }
+
+    async fn serialize_scsi_layout(
+        &self,
+        client_id: u64,
+        file_id: u64,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Some(self.layout_manager.serialize_scsi_layout(client_id, file_id).await)
     }
 
     async fn admit_block_host(

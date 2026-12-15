@@ -136,9 +136,13 @@ pub fn seqid_of(stateid: &LayoutStateId) -> u32 {
     u32::from_be_bytes([stateid[0], stateid[1], stateid[2], stateid[3]])
 }
 
-/// The seqid after `seqid`, for a LAYOUTGET that extends a layout and
-/// for a CB_LAYOUTRECALL. §20.3.3 forbids a zero seqid, so a wrap skips
-/// it.
+/// The seqid a layout stateid moves to when the server changes the
+/// layout it names: +1, skipping the §20.3.3-forbidden zero on wrap.
+/// One spelling for every bump — CB_LAYOUTRECALL's
+/// (`bump_recall_stateid`), a LAYOUTGET that extends a held layout, and
+/// a LAYOUTRETURN that leaves part of it held — because the client's
+/// check is the same for all three (`pnfs_check_callback_stateid`,
+/// `pnfs_layout_stateid_blocked`): one more than it last saw.
 pub fn next_seqid(seqid: u32) -> u32 {
     match seqid.wrapping_add(1) {
         0 => LAYOUT_SEQID_BASE,
@@ -160,6 +164,37 @@ fn held_iomode(segments: &[LayoutSegment], current: IoMode) -> IoMode {
         IoMode::Read
     }
 }
+
+/// Why a scsi LAYOUTGET's presented stateid was refused. Every variant
+/// is NFS4ERR_BAD_STATEID on the wire, as knfsd answers each of them
+/// (`nfsd4_preprocess_layout_stateid`); they are distinct for the log
+/// line and the tests. Linux answers BAD_STATEID on a LAYOUTGET by
+/// invalidating its layout for the file and retrying with the OPEN
+/// stateid (`nfs4_layoutget_handle_exception`), which mints afresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScsiStateidRefusal {
+    /// A layout stateid WE revoked (a reclaim's recall, F65 shape).
+    Revoked,
+    /// One of our layout stateids, owned by another client.
+    OtherClient,
+    /// One of our layout stateids, for another file.
+    OtherFile,
+    /// A seqid this server never handed out for the layout (ahead of
+    /// the current one; an older one is accepted, as knfsd does).
+    SeqidAhead,
+    /// The layout stateid was held when this LAYOUTGET began and was
+    /// gone, with no revoke tombstone (that is `Revoked`), by the time
+    /// its grant came to be recorded: swept with a dead lease or by a
+    /// bulk return while the allocator ran.
+    Vanished,
+}
+
+/// How many async mutexes serialize scsi grants and returns (see
+/// `LayoutManager::scsi_serial`). Striped rather than per-key so there
+/// is nothing to clean up; a collision only queues one file's
+/// LAYOUTGET behind another's, and the allocator's single writer
+/// thread serializes those transactions anyway.
+const SCSI_SERIAL_STRIPES: usize = 64;
 
 /// 16-byte NFSv4.1 session id (mirrors `nfs::v4::protocol::SessionId`).
 /// Kept as a plain byte array here so the pNFS layer doesn't pull in
@@ -480,6 +515,23 @@ pub struct LayoutManager {
     /// report reads it — see `client_is_live` for why its unattached
     /// default is "alive".
     lease_oracle: Arc<std::sync::OnceLock<LeaseOracle>>,
+
+    /// One scsi grant or return at a time per (client, file), held
+    /// across the allocator transaction AND the recall-handle update
+    /// that follows it. Those are two stores with no shared transaction:
+    /// the grant rows (sqlite) say what the client holds, the handle
+    /// (`layouts`) is what a recall can find. A LAYOUTGET recording rows
+    /// for one range while a LAYOUTRETURN of the same layout drops rows
+    /// and decides the handle's fate can otherwise leave the client
+    /// holding a range the server has no rows for — a range a reclaim
+    /// would free under it. Linux never overlaps the two for one layout
+    /// outside a recall (`pnfs_prepare_layoutreturn`: "Serialise
+    /// LAYOUTGET/LAYOUTRETURN"), but the server's books must not depend
+    /// on that. Keyed by inode, not path, so a RENAME cannot split one
+    /// file across two stripes mid-flight. The recall path does not
+    /// take it: a recall only revokes handles, which the grant re-checks
+    /// at commit (`ScsiStateidRefusal::Revoked`).
+    scsi_serial: Arc<Vec<Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// The client-lease verdict, injected rather than imported so the layout
@@ -800,6 +852,11 @@ impl LayoutManager {
             block_export: Arc::new(std::sync::OnceLock::new()),
             callbacks: Arc::new(std::sync::OnceLock::new()),
             lease_oracle: Arc::new(std::sync::OnceLock::new()),
+            scsi_serial: Arc::new(
+                (0..SCSI_SERIAL_STRIPES)
+                    .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                    .collect(),
+            ),
         }
     }
 
@@ -2002,14 +2059,176 @@ impl LayoutManager {
     /// drop the allocator's grant rows for its file. `None` = unknown
     /// stateid (already returned, revoked, or never granted) — the
     /// BadStateId shape, benign on the return path.
+    ///
+    /// The client may present any seqid the layout has carried, and the
+    /// layout's seqid moves on every LAYOUTGET that extends it, so both
+    /// cleanups key on the layout's identity, not the presented bytes:
+    /// `by_owner` holds the stateid as minted (`state_key` comparison),
+    /// and the persisted row is keyed by `other`, which every seqid
+    /// shares.
     pub fn take_scsi_layout(&self, stateid: &[u8; 16]) -> Option<LayoutState> {
         let (_, layout) = self.layouts.remove(&state_key(stateid))?;
         self.unindex_file(&layout);
-        self.persist_delete(*stateid);
+        self.persist_delete(layout.stateid);
         if let Some(mut v) = self.by_owner.get_mut(&layout.owner.client_id) {
             v.retain(|s| state_key(s) != state_key(stateid));
+            let now_empty = v.is_empty();
+            drop(v);
+            if now_empty {
+                self.by_owner.remove_if(&layout.owner.client_id, |_, v| v.is_empty());
+            }
         }
         Some(layout)
+    }
+
+    /// The per-(client, file) serialization a scsi LAYOUTGET holds from
+    /// its allocator grant to its handle commit, and a scsi LAYOUTRETURN
+    /// from its row drop to its handle decision (see `scsi_serial`).
+    /// `file_id` is the stub's inode, the identity the extent tables
+    /// key on.
+    pub async fn serialize_scsi_layout(
+        &self,
+        client_id: u64,
+        file_id: u64,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (client_id, file_id).hash(&mut h);
+        let stripe = (h.finish() % self.scsi_serial.len() as u64) as usize;
+        Arc::clone(&self.scsi_serial[stripe]).lock_owned().await
+    }
+
+    /// The checks a presented layout stateid must pass to be extended,
+    /// knfsd's `nfsd4_preprocess_layout_stateid` for a layout stateid:
+    /// same client, same file, and a seqid the server has handed out
+    /// (wrapping comparison, as `nfsd4_stateid_generation_after` does —
+    /// `next_seqid` wraps past zero, so a plain `>` would refuse every
+    /// layout that ever lived through a wrap).
+    fn scsi_stateid_matches(
+        held: &LayoutState,
+        presented: &LayoutStateId,
+        client_id: u64,
+        file_key: &str,
+    ) -> Result<(), ScsiStateidRefusal> {
+        if held.owner.client_id != client_id {
+            return Err(ScsiStateidRefusal::OtherClient);
+        }
+        if held.file_ident != file_key {
+            return Err(ScsiStateidRefusal::OtherFile);
+        }
+        if (seqid_of(presented).wrapping_sub(seqid_of(&held.stateid)) as i32) > 0 {
+            return Err(ScsiStateidRefusal::SeqidAhead);
+        }
+        Ok(())
+    }
+
+    /// What a scsi LAYOUTGET's presented stateid is, BEFORE the grant
+    /// allocates anything: `Ok(true)` = a layout this client holds on
+    /// this file, to be extended; `Ok(false)` = not a layout stateid of
+    /// ours (the OPEN, lock or delegation stateid a first LAYOUTGET
+    /// presents), so the grant mints; `Err` = NFS4ERR_BAD_STATEID.
+    ///
+    /// Asked first so a refused request allocates nothing — a revoked
+    /// stateid in particular, whose rows a later reclaim would read as a
+    /// live holder and fence a perfectly responsive client over.
+    /// [`Self::grant_scsi_layout`] re-checks at commit; this answer is
+    /// only an early refusal and a hint of what to expect.
+    pub fn check_scsi_stateid(
+        &self,
+        presented: &LayoutStateId,
+        client_id: u64,
+        file_key: &str,
+    ) -> Result<bool, ScsiStateidRefusal> {
+        let key = state_key(presented);
+        if let Some(held) = self.layouts.get(&key) {
+            Self::scsi_stateid_matches(&held, presented, client_id, file_key)?;
+            return Ok(true);
+        }
+        if self.revoked.contains_key(&key) {
+            return Err(ScsiStateidRefusal::Revoked);
+        }
+        Ok(false)
+    }
+
+    /// Record a scsi grant against the layout the client presented
+    /// (RFC 8881 §12.5.3). A client holding a layout for the file sends
+    /// THAT layout's stateid in its next LAYOUTGET, and the server must
+    /// answer with the same `other` and the seqid bumped — which is what
+    /// knfsd does (`nfsd4_insert_layout`, `nfs4_inc_and_copy_stateid`).
+    /// A block client asks per I/O range (Linux blocklayout sizes each
+    /// LAYOUTGET to the contiguous dirty run, `bl_pg_init_write`), so a
+    /// second range while the first is held is the normal case, not a
+    /// corner. Minting a fresh stateid for it — which this path did for
+    /// every LAYOUTGET — makes Linux's `pnfs_layout_process` see "an
+    /// entirely new state ID" on a valid layout: it marks every segment
+    /// for return, drops the reply, and the I/O lands on the MDS lane,
+    /// which for a scsi-class file answers NFS4ERR_IO.
+    ///
+    /// `extend` is [`Self::check_scsi_stateid`]'s answer from before the
+    /// allocator ran. A layout that was held then and is gone now was
+    /// revoked (`Revoked`) or swept (`Vanished`) while the grant ran —
+    /// never a fresh mint: the client still believes in it, and a new
+    /// `other` is the very reply it drops. The rows this grant recorded
+    /// stay put for the reclaim or sweep that took the layout: dropping
+    /// them here would also drop rows an EARLIER grant under the same
+    /// layout recorded, which the client may still be draining I/O
+    /// through, and the reclaim's FreeRevalidates belt must see those to
+    /// fence first.
+    ///
+    /// Extending also refreshes the session (a recall routes through
+    /// it, and a layout that outlives its session would otherwise be
+    /// recalled down a dead back channel) and the filehandle, and never
+    /// narrows the iomode: READ then RW is RW.
+    pub fn grant_scsi_layout(
+        &self,
+        presented: &LayoutStateId,
+        extend: bool,
+        owner: LayoutOwner,
+        filehandle: Vec<u8>,
+        file_key: &str,
+        iomode: IoMode,
+    ) -> Result<LayoutStateId, ScsiStateidRefusal> {
+        let key = state_key(presented);
+        if let Some(mut held) = self.layouts.get_mut(&key) {
+            Self::scsi_stateid_matches(&held, presented, owner.client_id, file_key)?;
+            let next = next_seqid(seqid_of(&held.stateid));
+            held.stateid[0..4].copy_from_slice(&next.to_be_bytes());
+            held.owner.session_id = owner.session_id;
+            held.filehandle = filehandle;
+            if iomode == IoMode::ReadWrite {
+                held.iomode = IoMode::ReadWrite;
+            }
+            // The row is keyed by `other`, so this put replaces the one
+            // the old seqid wrote. Enqueued under the entry lock so two
+            // bumps of one layout reach the store in the order they
+            // happened (the queue is unbounded: this never blocks).
+            self.persist(&held);
+            return Ok(held.stateid);
+        }
+        if self.revoked.contains_key(&key) {
+            return Err(ScsiStateidRefusal::Revoked);
+        }
+        if extend {
+            return Err(ScsiStateidRefusal::Vanished);
+        }
+        Ok(self.register_scsi_layout(owner, filehandle, file_key, iomode))
+    }
+
+    /// A LAYOUTRETURN that left the client holding grant rows on the
+    /// file: the layout stays, with its seqid bumped, and the reply
+    /// carries it (`lrs_present`, RFC 8881 §18.44.3; knfsd's
+    /// `nfsd4_return_file_layouts`). Answering `lrs_present = FALSE`
+    /// instead tells the client it holds nothing — Linux then
+    /// invalidates the whole layout (`pnfs_layoutreturn_free_lsegs`) —
+    /// while the rows it still has would be left with no handle a
+    /// recall could find. `None` = the layout is gone (revoked while the
+    /// return ran); the caller answers as for a full return.
+    pub fn keep_scsi_layout(&self, stateid: &LayoutStateId) -> Option<LayoutStateId> {
+        let mut held = self.layouts.get_mut(&state_key(stateid))?;
+        let next = next_seqid(seqid_of(&held.stateid));
+        held.stateid[0..4].copy_from_slice(&next.to_be_bytes());
+        self.persist(&held);
+        Some(held.stateid)
     }
 
     /// LAYOUTGET's grant: the layout the client holds for the file,
@@ -2128,9 +2347,10 @@ impl LayoutManager {
         // The session this LAYOUTGET came on is the one the client uses
         // now, so a recall goes there.
         entry.owner.session_id = owner.session_id;
+        // Under the entry lock, as every bump is: see `grant_scsi_layout`.
+        self.persist(&entry);
         let snapshot = entry.clone();
         drop(entry);
-        self.persist(&snapshot);
         debug!(
             "Extended layout {:?} for '{}' to {:?} at seqid {}, client {}",
             &snapshot.stateid[4..8],
@@ -2510,6 +2730,8 @@ impl LayoutManager {
             let next = next_seqid(seqid_of(&l.stateid));
             l.stateid[0..4].copy_from_slice(&next.to_be_bytes());
             l.iomode = held_iomode(&l.segments, l.iomode);
+            // Under the entry lock, as every bump is: see `grant_scsi_layout`.
+            self.persist(l);
         }
         let snapshot = l.clone();
         drop(entry);
@@ -2517,7 +2739,6 @@ impl LayoutManager {
             for segment in &gone {
                 let _ = self.device_registry.decrement_layout_count(&segment.device_id);
             }
-            self.persist(&snapshot);
             debug!(
                 "Layout {:?} returned for {:?}: {} segment(s) kept, now {:?} at seqid {}",
                 &stateid[4..8],
@@ -2577,7 +2798,10 @@ impl LayoutManager {
         for segment in &layout.segments {
             let _ = self.device_registry.decrement_layout_count(&segment.device_id);
         }
-        self.persist_delete(*stateid);
+        // The current row, as in `return_layout`: a recall revokes with
+        // the stateid it sent, and a LAYOUTGET already in flight when
+        // the recall bumped can have extended the layout past it.
+        self.persist_delete(layout.stateid);
         true
     }
 
@@ -2680,9 +2904,11 @@ impl LayoutManager {
         let to_send = entry.stateid;
         let owner_session = entry.owner.session_id;
         let fh = entry.filehandle.clone();
-        let snapshot = entry.clone();
+        // Under the entry lock, as every bump is (see `grant_scsi_layout`):
+        // a LAYOUTGET extending this layout right after the lock drops
+        // would otherwise have its row overtaken by this older seqid.
+        self.persist(&entry);
         drop(entry);
-        self.persist(&snapshot);
         Some((owner_session, to_send, fh))
     }
 
@@ -5011,5 +5237,277 @@ mod by_file_index_tests {
         assert_eq!(err, GRANT_RACED_TRUNCATE);
         assert!(mgr.write_capable_holders(&ident).is_empty(), "the refused grant is not a holder");
         index_is_consistent(&mgr);
+    }
+}
+
+/// The scsi recall handle across a client's LAYOUTGETs (RFC 8881
+/// §12.5.3): a client holding a layout presents its stateid, and the
+/// server answers with the same `other` and the seqid bumped. Linux
+/// drops a reply with a new `other` on a valid layout as "an entirely
+/// new state ID" (`pnfs_layout_process`) and sends that I/O to the MDS,
+/// which for a scsi-class file answers NFS4ERR_IO — and a block client
+/// asks for a new range per I/O, so the second LAYOUTGET is the common
+/// case, not a corner.
+#[cfg(test)]
+mod scsi_layout_stateid_tests {
+    use super::*;
+
+    const FILE: &str = "vol/f.bin";
+
+    fn fixture() -> (LayoutManager, Arc<dyn StateBackend>) {
+        let backend = crate::state_backend::memory_backend();
+        let mgr = LayoutManager::new(
+            Arc::new(DeviceRegistry::new()),
+            ConfigLayoutPolicy::RoundRobin,
+            8 * 1024 * 1024,
+            Arc::clone(&backend),
+        );
+        (mgr, backend)
+    }
+
+    /// `session` tags the session the LAYOUTGET arrived on.
+    fn owner(client_id: u64, session: u8) -> LayoutOwner {
+        LayoutOwner { client_id, session_id: [session; 16], fsid: 1 }
+    }
+
+    /// An OPEN stateid: nothing the layout manager knows.
+    const OPEN: LayoutStateId = [0x0e; 16];
+
+    fn with_seqid(sid: &LayoutStateId, seqid: u32) -> LayoutStateId {
+        let mut s = *sid;
+        s[0..4].copy_from_slice(&seqid.to_be_bytes());
+        s
+    }
+
+    /// The first LAYOUTGET, as the dispatcher drives it: check, then
+    /// grant with the check's answer.
+    fn first_grant(mgr: &LayoutManager, client: u64, iomode: IoMode) -> LayoutStateId {
+        let extend = mgr.check_scsi_stateid(&OPEN, client, FILE).unwrap();
+        assert!(!extend, "an OPEN stateid is not a layout to extend");
+        mgr.grant_scsi_layout(&OPEN, extend, owner(client, 1), vec![1], FILE, iomode)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_second_range_extends_the_held_layout_instead_of_minting() {
+        let (mgr, _) = fixture();
+        let s1 = first_grant(&mgr, 7, IoMode::ReadWrite);
+        assert_eq!(seqid_of(&s1), LAYOUT_SEQID_BASE);
+
+        assert_eq!(mgr.check_scsi_stateid(&s1, 7, FILE), Ok(true));
+        let s2 = mgr
+            .grant_scsi_layout(&s1, true, owner(7, 2), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        assert_eq!(s2[4..], s1[4..], "same `other`: the client's held layout, not a new one");
+        assert_eq!(seqid_of(&s2), seqid_of(&s1) + 1, "seqid bumped");
+        assert_eq!(mgr.layout_count(), 1, "one recall handle per client and file");
+        assert_eq!(mgr.layouts_for_client(7).len(), 1);
+
+        // The recall carries exactly one more than the client last saw
+        // (`pnfs_check_callback_stateid` refuses anything else), down the
+        // session the LATEST LAYOUTGET arrived on.
+        let recalls = mgr.recall_layouts_for_file(FILE);
+        assert_eq!(recalls.len(), 1);
+        let (session, recalled, _) = &recalls[0];
+        assert_eq!(recalled[4..], s1[4..]);
+        assert_eq!(seqid_of(recalled), seqid_of(&s2) + 1);
+        assert_eq!(*session, [2; 16], "the session refreshed by the extending LAYOUTGET");
+    }
+
+    #[test]
+    fn extending_never_narrows_the_iomode() {
+        let (mgr, _) = fixture();
+        let s1 = first_grant(&mgr, 7, IoMode::Read);
+        assert!(mgr.write_capable_holders(FILE).is_empty(), "a READ layout is no writer");
+        let s2 = mgr
+            .grant_scsi_layout(&s1, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        assert_eq!(mgr.write_capable_holders(FILE), vec![7], "READ then RW is RW");
+        mgr.grant_scsi_layout(&s2, true, owner(7, 1), vec![1], FILE, IoMode::Read)
+            .unwrap();
+        assert_eq!(mgr.write_capable_holders(FILE), vec![7], "a later READ grant keeps RW");
+    }
+
+    /// knfsd's `nfsd4_preprocess_layout_stateid` refusals, each
+    /// NFS4ERR_BAD_STATEID on the wire — and none of them mints.
+    #[test]
+    fn a_layout_stateid_that_cannot_be_extended_is_refused_not_reminted() {
+        let (mgr, _) = fixture();
+        let s1 = first_grant(&mgr, 7, IoMode::ReadWrite);
+        let s2 = mgr
+            .grant_scsi_layout(&s1, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+
+        assert_eq!(mgr.check_scsi_stateid(&s2, 8, FILE), Err(ScsiStateidRefusal::OtherClient));
+        assert_eq!(
+            mgr.grant_scsi_layout(&s2, true, owner(8, 1), vec![1], FILE, IoMode::ReadWrite),
+            Err(ScsiStateidRefusal::OtherClient)
+        );
+        assert_eq!(
+            mgr.check_scsi_stateid(&s2, 7, "vol/other.bin"),
+            Err(ScsiStateidRefusal::OtherFile)
+        );
+        let ahead = with_seqid(&s2, seqid_of(&s2) + 1);
+        assert_eq!(mgr.check_scsi_stateid(&ahead, 7, FILE), Err(ScsiStateidRefusal::SeqidAhead));
+        assert_eq!(
+            mgr.grant_scsi_layout(&ahead, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite),
+            Err(ScsiStateidRefusal::SeqidAhead)
+        );
+        assert_eq!(mgr.layout_count(), 1, "no refusal minted a second handle");
+        assert_eq!(
+            seqid_of(&mgr.get_layout(&s2).unwrap().stateid),
+            seqid_of(&s2),
+            "a refused grant leaves the held layout's seqid alone"
+        );
+
+        // An OLDER seqid is accepted, as knfsd accepts it: the bump is
+        // from the server's current seqid, not the presented one.
+        assert_eq!(mgr.check_scsi_stateid(&s1, 7, FILE), Ok(true));
+        let s3 = mgr
+            .grant_scsi_layout(&s1, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        assert_eq!(seqid_of(&s3), seqid_of(&s2) + 1);
+    }
+
+    /// A reclaim's recall revokes the handle server-side. The client may
+    /// still present it; that is BAD_STATEID (Linux then starts over
+    /// from its open stateid) — before the allocator runs, and at
+    /// commit if the revoke landed while it ran.
+    #[test]
+    fn a_revoked_or_vanished_layout_is_refused_at_check_and_at_commit() {
+        let (mgr, _) = fixture();
+        let s1 = first_grant(&mgr, 7, IoMode::ReadWrite);
+        let recalls = mgr.recall_layouts_for_file(FILE);
+        assert!(mgr.revoke_layout(&recalls[0].1));
+        assert_eq!(mgr.check_scsi_stateid(&s1, 7, FILE), Err(ScsiStateidRefusal::Revoked));
+        assert_eq!(
+            mgr.grant_scsi_layout(&s1, false, owner(7, 1), vec![1], FILE, IoMode::ReadWrite),
+            Err(ScsiStateidRefusal::Revoked),
+            "a revoked stateid is never mistaken for an OPEN stateid and reminted"
+        );
+        assert_eq!(mgr.layout_count(), 0);
+
+        // Held at check, gone at commit (swept, not revoked): Vanished.
+        let s = first_grant(&mgr, 7, IoMode::ReadWrite);
+        assert_eq!(mgr.check_scsi_stateid(&s, 7, FILE), Ok(true));
+        mgr.return_all_for_client(7);
+        assert_eq!(
+            mgr.grant_scsi_layout(&s, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite),
+            Err(ScsiStateidRefusal::Vanished)
+        );
+        assert_eq!(mgr.layout_count(), 0, "a vanished layout is not reminted behind the client");
+    }
+
+    /// `next_seqid` wraps past zero, so the "not ahead" comparison must
+    /// wrap too (knfsd's `nfsd4_stateid_generation_after`).
+    #[test]
+    fn seqids_wrap_past_zero_and_stay_comparable() {
+        let (mgr, _) = fixture();
+        let s = first_grant(&mgr, 7, IoMode::ReadWrite);
+        mgr.layouts.get_mut(&state_key(&s)).unwrap().stateid[0..4]
+            .copy_from_slice(&u32::MAX.to_be_bytes());
+        let at_max = with_seqid(&s, u32::MAX);
+        assert_eq!(mgr.check_scsi_stateid(&at_max, 7, FILE), Ok(true));
+        let wrapped = mgr
+            .grant_scsi_layout(&at_max, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        assert_eq!(seqid_of(&wrapped), LAYOUT_SEQID_BASE, "zero is skipped");
+        assert_eq!(
+            mgr.check_scsi_stateid(&at_max, 7, FILE),
+            Ok(true),
+            "u32::MAX is BEFORE 1 across the wrap"
+        );
+        assert_eq!(
+            mgr.check_scsi_stateid(&with_seqid(&s, 2), 7, FILE),
+            Err(ScsiStateidRefusal::SeqidAhead)
+        );
+    }
+
+    /// A partial return keeps the layout with its seqid bumped, and the
+    /// next recall counts from there.
+    #[test]
+    fn a_kept_layout_bumps_and_a_taken_one_is_gone() {
+        let (mgr, _) = fixture();
+        let s1 = first_grant(&mgr, 7, IoMode::ReadWrite);
+        let kept = mgr.keep_scsi_layout(&s1).expect("held layout is kept");
+        assert_eq!(kept[4..], s1[4..]);
+        assert_eq!(seqid_of(&kept), seqid_of(&s1) + 1);
+        let recalls = mgr.recall_layouts_for_file(FILE);
+        assert_eq!(seqid_of(&recalls[0].1), seqid_of(&kept) + 1);
+
+        assert!(mgr.take_scsi_layout(&kept).is_some());
+        assert!(mgr.keep_scsi_layout(&kept).is_none(), "nothing left to keep");
+    }
+
+    /// One persisted row per layout, keyed by its CURRENT stateid. The
+    /// table's key includes the seqid, so a bump that only put the new
+    /// row would leave one behind per LAYOUTGET for the next restart to
+    /// restore as a live layout; and a removal keyed by the presented
+    /// (or minted) stateid would miss the row the bumps moved to.
+    #[tokio::test]
+    async fn the_persisted_row_follows_the_layout_through_every_bump() {
+        let (mgr, backend) = fixture();
+        let rows = || {
+            let b = Arc::clone(&backend);
+            async move { b.list_layouts().await.unwrap() }
+        };
+
+        let s1 = first_grant(&mgr, 7, IoMode::ReadWrite);
+        let s2 = mgr
+            .grant_scsi_layout(&s1, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        let s3 = mgr
+            .grant_scsi_layout(&s2, true, owner(7, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        let s4 = mgr.keep_scsi_layout(&s3).unwrap();
+        let r = rows().await;
+        assert_eq!(r.len(), 1, "one row, not one per bump: {r:?}");
+        assert_eq!(r[0].stateid, s4, "keyed by the current stateid");
+
+        // Taken with an OLDER seqid than the current one: the row and
+        // the by-client index still go.
+        assert!(mgr.take_scsi_layout(&s2).is_some());
+        assert!(rows().await.is_empty(), "the current row is deleted, not the presented one");
+        assert!(mgr.owner_clients().is_empty(), "by_owner cleaned despite the seqid moving");
+
+        // The lease sweep's bulk return passes what by_owner recorded at
+        // mint (seqid 1); the row has moved on.
+        let t1 = first_grant(&mgr, 9, IoMode::ReadWrite);
+        mgr.grant_scsi_layout(&t1, true, owner(9, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        assert_eq!(mgr.return_all_for_client(9), vec![t1]);
+        assert!(rows().await.is_empty(), "the swept layout's current row is deleted");
+
+        // A recall bumps; a LAYOUTGET in flight from before it (an older
+        // seqid, accepted) extends past the recall's seqid; the recall's
+        // revoke, with the stateid it sent, still deletes the current row.
+        let u1 = first_grant(&mgr, 11, IoMode::ReadWrite);
+        let recalls = mgr.recall_layouts_for_file(FILE);
+        assert_eq!(recalls.len(), 1);
+        let recalled = recalls[0].1;
+        let past = mgr
+            .grant_scsi_layout(&u1, true, owner(11, 1), vec![1], FILE, IoMode::ReadWrite)
+            .unwrap();
+        assert_eq!(seqid_of(&past), seqid_of(&recalled) + 1);
+        assert!(mgr.revoke_layout(&recalled));
+        assert!(rows().await.is_empty(), "the revoked layout's current row is deleted");
+    }
+
+    /// The per-(client, file) serialization excludes a second holder
+    /// until the first guard drops.
+    #[tokio::test]
+    async fn serialize_scsi_layout_excludes_until_released() {
+        let (mgr, _) = fixture();
+        let held = mgr.serialize_scsi_layout(7, 42).await;
+        let waiting = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            mgr.serialize_scsi_layout(7, 42),
+        )
+        .await;
+        assert!(waiting.is_err(), "the same client and file waits while the first holds");
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), mgr.serialize_scsi_layout(7, 42))
+            .await
+            .expect("released ⇒ acquirable");
     }
 }

@@ -302,18 +302,51 @@ pub trait PnfsOperations: Send + Sync {
     /// notified nobody and the application got EIO.
     fn note_scsi_device_fetch(&self, _volume: &str, _client_id: u64, _notify_mask: u32) {}
 
-    /// Mint and register the recall handle for a scsi grant (the
-    /// stateid CB_LAYOUTRECALL and LAYOUTRETURN address; the allocator's
-    /// grant rows remain the authority on what the client holds).
+    /// What a scsi LAYOUTGET's presented stateid is, asked before the
+    /// grant allocates: `Ok(true)` = a layout the client holds on the
+    /// file (extend it), `Ok(false)` = not a layout stateid (mint),
+    /// `Err` = NFS4ERR_BAD_STATEID. See
+    /// `LayoutManager::check_scsi_stateid`.
+    fn check_scsi_layout_stateid(
+        &self,
+        _presented: &[u8; 16],
+        _client_id: u64,
+        _file_key: &str,
+    ) -> Result<bool, crate::pnfs::mds::layout::ScsiStateidRefusal> {
+        Ok(false)
+    }
+
+    /// Record a scsi grant in the recall handle (the stateid
+    /// CB_LAYOUTRECALL and LAYOUTRETURN address; the allocator's grant
+    /// rows remain the authority on what the client holds): extend the
+    /// layout the client presented, or mint one when it presented its
+    /// OPEN stateid. `extend` is `check_scsi_layout_stateid`'s answer.
     /// `None` = this handler has no layout state machine and must not
     /// grant.
-    fn register_scsi_layout(
+    fn grant_scsi_layout(
         &self,
+        _presented: &[u8; 16],
+        _extend: bool,
         _owner: crate::pnfs::mds::layout::LayoutOwner,
         _filehandle: Vec<u8>,
         _file_key: &str,
         _iomode: crate::pnfs::mds::layout::IoMode,
-    ) -> Option<[u8; 16]> {
+    ) -> Option<Result<[u8; 16], crate::pnfs::mds::layout::ScsiStateidRefusal>> {
+        None
+    }
+
+    /// The `(client_id, file_ident)` a scsi layout stateid names,
+    /// without removing it — what a LAYOUTRETURN needs to drop the
+    /// right grant rows before it decides the layout's fate. `None` =
+    /// unknown stateid (benign on the return path).
+    fn scsi_layout_holder(&self, _stateid: &[u8; 16]) -> Option<(u64, String)> {
+        None
+    }
+
+    /// Keep a scsi layout the client still holds grant rows under after
+    /// a LAYOUTRETURN, bumping its seqid; yields the stateid the reply
+    /// carries (`lrs_present`). `None` = gone meanwhile.
+    fn keep_scsi_layout(&self, _stateid: &[u8; 16]) -> Option<[u8; 16]> {
         None
     }
 
@@ -321,6 +354,18 @@ pub trait PnfsOperations: Send + Sync {
     /// file_ident)` so the caller can drop the allocator grant rows.
     /// `None` = unknown stateid (benign on the return path).
     fn take_scsi_layout(&self, _stateid: &[u8; 16]) -> Option<(u64, String)> {
+        None
+    }
+
+    /// Serialize one scsi grant or return per (client, file inode)
+    /// across its allocator transaction and recall-handle update (see
+    /// `LayoutManager::scsi_serial`). `None` = no layout state machine,
+    /// nothing to serialize against.
+    async fn serialize_scsi_layout(
+        &self,
+        _client_id: u64,
+        _file_id: u64,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         None
     }
 
