@@ -123,6 +123,19 @@ covered by the stability guarantee.
   granted, returned or fenced, so about half of all clients got
   NFS4ERR_LAYOUTTRYLATER for every block LAYOUTGET. The allocator stores
   the id's bits, as the rest of the state database already did.
+- **A block-layout client that answers a recall is no longer fenced for
+  it.** When the MDS reclaims a file's extents (a truncate or a remove), it
+  recalled each holder's layout and revoked the layout at once, whatever
+  the client answered, so a client that took the recall and returned its
+  layout was fenced anyway. The MDS now waits, up to the callback timeout,
+  for the clients that took the recall to return their layouts, and
+  fences only the ones still holding extents then. On a remove, a client
+  that answers it holds no layout for the file has its grant rows dropped.
+  The recall now names the SCSI layout type, not the files type. While a
+  file's extents are being reclaimed, a new block LAYOUTGET for it is
+  refused NFS4ERR_RECALLCONFLICT, as knfsd does, and grants already in
+  flight finish first. A LAYOUTRETURN that arrives after the file was
+  removed now drops the client's rows.
 
 ## [1.67.0] - 2026-12-12
 

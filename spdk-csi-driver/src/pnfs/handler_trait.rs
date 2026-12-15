@@ -335,12 +335,25 @@ pub trait PnfsOperations: Send + Sync {
         None
     }
 
-    /// The `(client_id, file_ident)` a scsi layout stateid names,
-    /// without removing it — what a LAYOUTRETURN needs to drop the
+    /// The `(client_id, file_ident, filehandle)` a scsi layout stateid
+    /// names, without removing it — what a LAYOUTRETURN needs to drop the
     /// right grant rows before it decides the layout's fate. `None` =
     /// unknown stateid (benign on the return path).
-    fn scsi_layout_holder(&self, _stateid: &[u8; 16]) -> Option<(u64, String)> {
+    fn scsi_layout_holder(&self, _stateid: &[u8; 16]) -> Option<(u64, String, Vec<u8>)> {
         None
+    }
+
+    /// Enter a scsi LAYOUTGET's window on the file `(volume, file_id)`,
+    /// held from before the allocator grant to the handle commit. `Err`
+    /// = the file's extents are being reclaimed: NFS4ERR_RECALLCONFLICT
+    /// (see `LayoutManager::begin_scsi_reclaim`).
+    fn enter_scsi_grant(
+        &self,
+        _volume: &str,
+        _file_id: u64,
+    ) -> Result<crate::pnfs::mds::layout::ScsiGrantTicket, crate::pnfs::mds::layout::ScsiReclaimInProgress>
+    {
+        Ok(crate::pnfs::mds::layout::ScsiGrantTicket::unguarded())
     }
 
     /// Keep a scsi layout the client still holds grant rows under after

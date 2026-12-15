@@ -196,6 +196,87 @@ pub enum ScsiStateidRefusal {
 /// thread serializes those transactions anyway.
 const SCSI_SERIAL_STRIPES: usize = 64;
 
+/// The block-layout reclaims under way, per file, and the grants each
+/// must not overlap. See [`LayoutManager::begin_scsi_reclaim`].
+#[derive(Default)]
+struct ScsiReclaimGates {
+    files: std::sync::Mutex<std::collections::HashMap<ScsiFileKey, ScsiFileGate>>,
+    /// Woken whenever a grant leaves its window.
+    grant_done: tokio::sync::Notify,
+}
+
+/// A file as the extent tables key it: volume and the stub's inode.
+type ScsiFileKey = (String, u64);
+
+#[derive(Default)]
+struct ScsiFileGate {
+    /// Reclaims of the file under way (a truncate and a REMOVE overlap).
+    reclaims: usize,
+    /// Grants between their look for a reclaim and their handle commit.
+    grants: usize,
+}
+
+impl ScsiReclaimGates {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<ScsiFileKey, ScsiFileGate>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn grants_in_flight(&self, key: &ScsiFileKey) -> usize {
+        self.lock().get(key).map_or(0, |g| g.grants)
+    }
+
+    fn release(&self, key: &ScsiFileKey, f: impl FnOnce(&mut ScsiFileGate)) {
+        let mut files = self.lock();
+        if let Some(g) = files.get_mut(key) {
+            f(g);
+            if g.reclaims == 0 && g.grants == 0 {
+                files.remove(key);
+            }
+        }
+    }
+}
+
+/// A block-layout LAYOUTGET's window on its file, from its look for a
+/// reclaim to its handle commit: a reclaim that begins meanwhile waits
+/// for it (see [`LayoutManager::begin_scsi_reclaim`]).
+pub struct ScsiGrantTicket {
+    gate: Option<(Arc<ScsiReclaimGates>, ScsiFileKey)>,
+}
+
+impl ScsiGrantTicket {
+    /// A ticket for a handler with no reclaims to keep out.
+    pub fn unguarded() -> Self {
+        Self { gate: None }
+    }
+}
+
+impl Drop for ScsiGrantTicket {
+    fn drop(&mut self) {
+        if let Some((gates, key)) = self.gate.take() {
+            gates.release(&key, |g| g.grants -= 1);
+            gates.grant_done.notify_waiters();
+        }
+    }
+}
+
+/// A file's block-layout reclaim, for as long as it is held: LAYOUTGETs
+/// on the file are refused with NFS4ERR_RECALLCONFLICT.
+pub struct ScsiReclaimGuard {
+    gates: Arc<ScsiReclaimGates>,
+    key: ScsiFileKey,
+}
+
+impl Drop for ScsiReclaimGuard {
+    fn drop(&mut self) {
+        self.gates.release(&self.key, |g| g.reclaims -= 1);
+    }
+}
+
+/// A block-layout LAYOUTGET refused because the file's extents are being
+/// reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScsiReclaimInProgress;
+
 /// 16-byte NFSv4.1 session id (mirrors `nfs::v4::protocol::SessionId`).
 /// Kept as a plain byte array here so the pNFS layer doesn't pull in
 /// the v4 protocol module.
@@ -529,9 +610,14 @@ pub struct LayoutManager {
     /// LAYOUTGET/LAYOUTRETURN"), but the server's books must not depend
     /// on that. Keyed by inode, not path, so a RENAME cannot split one
     /// file across two stripes mid-flight. The recall path does not
-    /// take it: a recall only revokes handles, which the grant re-checks
-    /// at commit (`ScsiStateidRefusal::Revoked`).
+    /// take it: it keeps grants out of the file with `scsi_reclaims`,
+    /// and only revokes handles, which the grant re-checks at commit
+    /// (`ScsiStateidRefusal::Revoked`).
     scsi_serial: Arc<Vec<Arc<tokio::sync::Mutex<()>>>>,
+
+    /// The block-layout reclaims under way and the grants they wait for
+    /// (see [`Self::begin_scsi_reclaim`]).
+    scsi_reclaims: Arc<ScsiReclaimGates>,
 }
 
 /// The client-lease verdict, injected rather than imported so the layout
@@ -857,6 +943,7 @@ impl LayoutManager {
                     .map(|_| Arc::new(tokio::sync::Mutex::new(())))
                     .collect(),
             ),
+            scsi_reclaims: Arc::new(ScsiReclaimGates::default()),
         }
     }
 
@@ -2096,6 +2183,73 @@ impl LayoutManager {
         (client_id, file_id).hash(&mut h);
         let stripe = (h.finish() % self.scsi_serial.len() as u64) as usize;
         Arc::clone(&self.scsi_serial[stripe]).lock_owned().await
+    }
+
+    /// A block-layout LAYOUTGET's way into the file `(volume, file_id)`,
+    /// held from before its allocator grant to its handle commit. `Err`
+    /// = the file's extents are being reclaimed: NFS4ERR_RECALLCONFLICT,
+    /// as knfsd answers while a recall on the file is outstanding
+    /// (`nfsd4_layoutget`, `fi_lo_recalls`), and Linux asks again.
+    pub fn enter_scsi_grant(
+        &self,
+        volume: &str,
+        file_id: u64,
+    ) -> Result<ScsiGrantTicket, ScsiReclaimInProgress> {
+        let key = (volume.to_string(), file_id);
+        let mut files = self.scsi_reclaims.lock();
+        let gate = files.entry(key.clone()).or_default();
+        if gate.reclaims > 0 {
+            return Err(ScsiReclaimInProgress);
+        }
+        gate.grants += 1;
+        drop(files);
+        Ok(ScsiGrantTicket { gate: Some((Arc::clone(&self.scsi_reclaims), key)) })
+    }
+
+    /// Start a block-layout reclaim of the file `(volume, file_id)`:
+    /// from now until the guard is dropped, LAYOUTGETs on the file are
+    /// refused, and this returns once the grants already past that check
+    /// have committed their handles, or at `deadline`.
+    ///
+    /// The reclaim recalls every handle on the file and waits for those
+    /// clients to return, fencing only the ones that do not. A grant
+    /// landing during that wait is a holder the recall never reached, so
+    /// the reclaim would fence a client that did nothing wrong; one that
+    /// had already passed its check when the reclaim began would commit
+    /// its handle after the recall's scan and be missed the same way.
+    /// Hence both: the refusal, and the wait for the grants in flight.
+    /// A grant still in flight at the deadline is left to the fence, as
+    /// every grant was before.
+    pub async fn begin_scsi_reclaim(
+        &self,
+        volume: &str,
+        file_id: u64,
+        deadline: tokio::time::Instant,
+    ) -> ScsiReclaimGuard {
+        let key = (volume.to_string(), file_id);
+        self.scsi_reclaims.lock().entry(key.clone()).or_default().reclaims += 1;
+        // Made before the wait, so a cancelled reclaim lets grants in.
+        let guard = ScsiReclaimGuard { gates: Arc::clone(&self.scsi_reclaims), key };
+        loop {
+            let done = self.scsi_reclaims.grant_done.notified();
+            tokio::pin!(done);
+            // Registered before the count is read: a grant finishing in
+            // between still wakes this.
+            done.as_mut().enable();
+            let in_flight = self.scsi_reclaims.grants_in_flight(&guard.key);
+            if in_flight == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, done).await.is_err() {
+                warn!(
+                    "♻️  reclaim of {}/{}: {} grant(s) still in flight at the deadline — \
+                     their holders will be fenced",
+                    volume, file_id, in_flight
+                );
+                break;
+            }
+        }
+        guard
     }
 
     /// The checks a presented layout stateid must pass to be extended,

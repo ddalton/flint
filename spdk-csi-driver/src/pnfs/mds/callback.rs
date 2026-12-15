@@ -117,6 +117,50 @@ impl CallbackManager {
         self
     }
 
+    /// How long one callback may take to be answered.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// CB_LAYOUTRECALL of a block (SCSI) layout on one file, from `from`
+    /// to the end, for a reclaim of its extents. Sent again while the
+    /// client answers DELAY, as every recall is.
+    ///
+    /// The answer keeps apart what [`classify_reply`] scores alike. OK
+    /// says the client has the layout and will return it once its I/O is
+    /// done: the reclaim waits for that LAYOUTRETURN. NOMATCHING_LAYOUT
+    /// says it holds nothing in the range, so there is nothing to wait
+    /// for (knfsd ends the recall there and drops the layouts,
+    /// `nfsd4_cb_layout_done`).
+    pub async fn recall_scsi_layout(
+        &self,
+        session_id: &SessionId,
+        layout_stateid: &LayoutStateId,
+        fh: Vec<u8>,
+        from: u64,
+    ) -> ScsiRecallAnswer {
+        let reply = self
+            .send_layoutrecall_until_answered(
+                session_id,
+                layout_stateid,
+                fh,
+                from,
+                u64::MAX,
+                5, // LAYOUT4_SCSI
+                3, // LAYOUTIOMODE4_ANY
+                true,
+            )
+            .await;
+        match reply {
+            Ok(reply) => match classify_reply(&reply) {
+                RecallOutcome::Acked if recall_found_nothing(&reply) => ScsiRecallAnswer::NoLayout,
+                RecallOutcome::Acked => ScsiRecallAnswer::Accepted,
+                other => ScsiRecallAnswer::Failed(format!("{other:?}")),
+            },
+            Err(e) => ScsiRecallAnswer::Failed(e.to_string()),
+        }
+    }
+
     /// Try the CALL on every transport the session has bound, in order.
     ///
     /// Failover happens ONLY on `Transport` (send_record failed — the
@@ -1085,6 +1129,29 @@ pub enum RecallOutcome {
 pub const RECALL_DELAY_FIRST_PAUSE: Duration = Duration::from_millis(10);
 pub const RECALL_DELAY_MAX_PAUSE: Duration = Duration::from_millis(500);
 
+/// What a client made of a block-layout recall
+/// ([`CallbackManager::recall_scsi_layout`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScsiRecallAnswer {
+    /// NFS4_OK: it holds the layout and will return it.
+    Accepted,
+    /// NFS4ERR_NOMATCHING_LAYOUT: it holds nothing in the range.
+    NoLayout,
+    /// Refused, timed out, or never delivered: the client may still be
+    /// writing, and only the fence stops it.
+    Failed(String),
+}
+
+/// Did the client answer the CB_LAYOUTRECALL with
+/// NFS4ERR_NOMATCHING_LAYOUT (it holds no layout in the range)?
+fn recall_found_nothing(reply: &CbCompoundReply) -> bool {
+    use crate::nfs::v4::cb_compound::CbResult;
+    reply
+        .results
+        .iter()
+        .any(|r| matches!(r, CbResult::LayoutRecall { status: Nfs4Status::NoMatchingLayout }))
+}
+
 /// Did the client answer the CB_LAYOUTRECALL itself with NFS4ERR_DELAY
 /// ("not yet", not "no")? Its CB_SEQUENCE succeeded, or the recall
 /// would have no result at all.
@@ -1536,6 +1603,59 @@ mod tests {
         assert!(matches!(results[0].outcome, RecallOutcome::Refused(_)), "{:?}", results[0].outcome);
         assert!(calls.load(Ordering::SeqCst) >= 3, "{} sends", calls.load(Ordering::SeqCst));
         assert!(took < timeout + Duration::from_millis(500), "gave up in {took:?}");
+    }
+
+    /// The block-layout reclaim's recall names the SCSI layout type
+    /// (RFC 8881 §20.3: a recall of type 1 matches no block layout, and
+    /// the client answers NOMATCHING without returning anything), recalls
+    /// to the end of the file from the reclaim's first byte, and tells
+    /// the reclaim which of three things the client said: it will return
+    /// (wait for it), it holds nothing (nothing to wait for), or no.
+    #[tokio::test]
+    async fn a_block_layout_recall_is_typed_scsi_and_tells_no_layout_from_accepted() {
+        let (writer, server_read, client_read, mut client_write) = pair().await;
+        let (state_mgr, session_id) = fixture_state(0x40000000);
+        let back_channels = Arc::new(DashMap::new());
+        back_channels.insert(session_id, vec![Arc::clone(&writer)]);
+        let cb_mgr = CallbackManager::new(Arc::clone(&back_channels), Arc::clone(&state_mgr))
+            .with_timeout(Duration::from_secs(5));
+        let _loop_handle = spawn_read_loop(Arc::clone(&writer), server_read);
+        let stateid = [0u8, 0, 0, 3, 0x5c, 0x51, 0x5c, 0x51, 9, 8, 7, 6, 5, 4, 3, 2];
+        let fh = vec![1u8, 2, 3, 4];
+
+        let mock_client = tokio::spawn(async move {
+            let mut r = BufReader::new(client_read);
+            let mut calls = Vec::new();
+            for status in [Nfs4Status::Ok, Nfs4Status::NoMatchingLayout, Nfs4Status::BadStateId] {
+                let call = read_record(&mut r).await;
+                let xid = u32::from_be_bytes([call[0], call[1], call[2], call[3]]);
+                calls.push(call);
+                write_record(&mut client_write, build_reply(xid, status)).await;
+            }
+            calls
+        });
+
+        let ask = || cb_mgr.recall_scsi_layout(&session_id, &stateid, fh.clone(), 8192);
+        assert_eq!(ask().await, ScsiRecallAnswer::Accepted);
+        assert_eq!(ask().await, ScsiRecallAnswer::NoLayout);
+        assert!(matches!(ask().await, ScsiRecallAnswer::Failed(_)));
+
+        // CB_LAYOUTRECALL4args: LAYOUT4_SCSI, LAYOUTIOMODE4_ANY, changed,
+        // then the FILE body: fh, [8192, NFS4_UINT64_MAX), the stateid.
+        let mut e = XdrEncoder::new();
+        e.encode_u32(cb_opcode::CB_LAYOUTRECALL);
+        e.encode_u32(5);
+        e.encode_u32(3);
+        e.encode_bool(true);
+        e.encode_u32(1);
+        e.encode_opaque(&fh);
+        e.encode_u64(8192);
+        e.encode_u64(u64::MAX);
+        e.append_raw(&stateid);
+        let args = e.finish();
+        for call in mock_client.await.unwrap() {
+            assert!(call.windows(args.len()).any(|w| w == &args[..]), "a SCSI recall of [8192, ..)");
+        }
     }
 
     /// CB_NOTIFY_DEVICEID end to end over the back channel: the call
