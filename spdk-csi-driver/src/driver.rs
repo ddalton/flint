@@ -662,6 +662,40 @@ impl SpdkCsiDriver {
         Err(Status::not_found(format!("No IP address found for node {}", node_name)))
     }
 
+    /// The transport of this cluster's node-to-node legs. `nvmeof_transport`
+    /// is set once, in `main`, from [`crate::leg_fabric::LegTransport`], so a
+    /// value that does not parse here is a construction bug, not a setting.
+    pub fn leg_transport(&self) -> crate::leg_fabric::LegTransport {
+        crate::leg_fabric::LegTransport::from_trtype(&self.nvmeof_transport).unwrap_or_else(|| {
+            panic!("nvmeof_transport {:?} is not a leg transport", self.nvmeof_transport)
+        })
+    }
+
+    /// Where `node_name`'s legs listen, and where other nodes attach to
+    /// them (leg_fabric). With no `FLINT_LEG_INTERFACE` this is the node's
+    /// InternalIP, as it always was. With one, the node's own agent answers
+    /// with its address on that interface: only that node can read it, and
+    /// nothing keeps a copy that could go stale.
+    pub async fn get_leg_ip(&self, node_name: &str) -> Result<String, Status> {
+        match crate::leg_fabric::leg_interface().map_err(Status::failed_precondition)? {
+            None => self.get_node_ip(node_name).await,
+            Some(iface) => {
+                let reply = self
+                    .get_node_agent(node_name, crate::leg_fabric::LEG_ADDRESS_PATH)
+                    .await
+                    .map_err(|e| {
+                        Status::unavailable(format!(
+                            "leg address of node {} (interface {}): {}",
+                            node_name, iface, e
+                        ))
+                    })?;
+                crate::leg_fabric::parse_leg_address_reply(&reply)
+                    .map(|a| a.to_string())
+                    .map_err(|e| Status::internal(format!("node {}: {}", node_name, e)))
+            }
+        }
+    }
+
     /// Get node UID from Kubernetes API
     /// Used to create unique labels for replica tracking on PVs
     pub async fn get_node_uid(&self, node_name: &str) -> Result<String, Status> {
@@ -3984,8 +4018,8 @@ impl SpdkCsiDriver {
     async fn setup_export_on_node_with_nqn(&self, node_name: &str, bdev_name: &str, nqn: &str, consumer_node: &str) -> Result<NvmeofConnectionInfo, Box<dyn std::error::Error + Send + Sync>> {
         println!("🌐 [DRIVER] Setting up NVMe-oF target on node: {} for bdev: {}", node_name, bdev_name);
 
-        let node_ip = self.get_node_ip(node_name).await
-            .map_err(|e| format!("Failed to get node IP: {}", e))?;
+        let node_ip = self.get_leg_ip(node_name).await
+            .map_err(|e| format!("Failed to get the leg address of node {}: {}", node_name, e))?;
 
         // Convergent export: inspects subsystem/namespace/listener state and
         // only issues the RPCs that are missing, so a partially-created export

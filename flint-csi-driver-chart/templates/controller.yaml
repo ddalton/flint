@@ -78,6 +78,9 @@ spec:
               value: "enabled"
             - name: FLINT_HOT_REJOIN
               value: "enabled"
+            # node-to-node legs: transport and interface (leg_fabric.rs); the
+            # same values as every node container, from the same helper
+            {{- include "flint-csi-driver-chart.legFabricEnv" . | nindent 12 }}
             # Contract R4: the cutover bounce is the escalation ladder's
             # terminal rung — default ON since wave 2 (it was default-off
             # and starved through F38). Set cutover.enabled=false to opt out.

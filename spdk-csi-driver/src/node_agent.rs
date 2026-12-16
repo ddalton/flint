@@ -90,11 +90,21 @@ struct TargetExport {
 /// first attach after a restart also applies them, `spdk_native`).
 async fn apply_dead_target_timeouts(disk_service: &MinimalDiskService) {
     let timeouts = crate::nvme_recovery::DeadTargetTimeouts::from_env();
+    if timeouts.transport_retry_count.is_some()
+        && std::env::var("FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP").is_ok()
+    {
+        warn!(
+            "[NODE_AGENT] FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP is TCP's and is ignored on RDMA legs; \
+             set {} instead",
+            crate::nvme_recovery::RDMA_ACK_TIMEOUT_EXP_ENV
+        );
+    }
     let params = timeouts.set_options_params();
     let payload = json!({ "method": "bdev_nvme_set_options", "params": params });
     match disk_service.call_spdk_rpc(&payload).await {
         Ok(_) => info!(
             transport_ack_timeout_exp = timeouts.transport_ack_timeout_exp,
+            transport_retry_count = ?timeouts.transport_retry_count,
             io_timeout_secs = timeouts.io_timeout_secs,
             tcp_connect_timeout_ms = timeouts.tcp_connect_timeout_ms,
             "[NODE_AGENT] Dead-target timeouts and enable_flush applied (P4: blackholed leg now faults in ~2^exp ms + fast_io_fail; FLUSH reaches bdev_nvme's controllers)"
@@ -236,6 +246,16 @@ impl NodeAgent {
         // the normal path (tgt + agent start together) this lands on a
         // fresh target; an agent-only restart gets the tolerated -EPERM.
         apply_dead_target_timeouts(&self.disk_service).await;
+
+        // RDMA legs (leg_fabric): create the transport now, so a node whose
+        // spdk-tgt sees no RDMA device says so at startup instead of at its
+        // first export. ensure_export creates it again after a tgt restart.
+        if self.driver.leg_transport() == crate::leg_fabric::LegTransport::Rdma {
+            match crate::nvmeof_export::ensure_transport(&self.disk_service, "RDMA").await {
+                Ok(()) => info!("[NODE_AGENT] RDMA nvmf transport ready for legs"),
+                Err(e) => error!(error = %e, "[NODE_AGENT] RDMA legs cannot be exported from this node"),
+            }
+        }
 
         // Initialize ublk subsystem on startup
         debug!("[NODE_AGENT] Initializing ublk subsystem");
@@ -948,6 +968,11 @@ impl NodeAgent {
             .and(warp::get())
             .and_then(Self::handle_system_memory);
 
+        // GET /api/leg-address - this node's address on FLINT_LEG_INTERFACE
+        let leg_address = warp::path!("api" / "leg-address")
+            .and(warp::get())
+            .and_then(Self::handle_leg_address);
+
         // ============= SNAPSHOT MODULE INTEGRATION =============
         // Register snapshot routes (isolated module - no changes to existing routes)
         use crate::snapshot::{SnapshotService, register_snapshot_routes};
@@ -986,6 +1011,7 @@ impl NodeAgent {
             .or(check_volume_health)
             .or(check_volume_exists)
             .or(system_memory)
+            .or(leg_address)
             .or(snapshot_routes);
 
         routes.with(warp::cors().allow_any_origin())
@@ -1425,6 +1451,31 @@ impl NodeAgent {
                 Ok(warp::reply::with_status(warp::reply::json(&response), StatusCode::INTERNAL_SERVER_ERROR))
             }
         }
+    }
+
+    /// Handle GET /api/leg-address (leg_fabric): this node's address on
+    /// FLINT_LEG_INTERFACE, read from the interface now. Asked only when the
+    /// controller has the interface set too; an agent without it answers an
+    /// error, so a setting made on one side only fails where it is used.
+    async fn handle_leg_address() -> Result<impl Reply, Rejection> {
+        let answer = match crate::leg_fabric::leg_interface() {
+            Ok(Some(iface)) => crate::leg_fabric::local_ipv4_of(&iface),
+            Ok(None) => Err(format!(
+                "{} is not set on this node agent",
+                crate::leg_fabric::LEG_INTERFACE_ENV
+            )),
+            Err(e) => Err(e),
+        };
+        Ok(match answer {
+            Ok(a) => warp::reply::with_status(
+                warp::reply::json(&crate::leg_fabric::leg_address_reply(a)),
+                StatusCode::OK,
+            ),
+            Err(e) => warp::reply::with_status(
+                warp::reply::json(&json!({ "error": e })),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        })
     }
 
     /// Handle GET /api/system/memory - Get node memory information
@@ -3515,14 +3566,26 @@ impl NodeAgent {
         }
     }
 
+    /// This node's leg address (leg_fabric). With no FLINT_LEG_INTERFACE it
+    /// is the node's InternalIP, as before. With one, it is read from the
+    /// interface here and now: the node agent runs in the node's network
+    /// namespace, so it is the one process that can read it.
+    async fn own_leg_ip(&self) -> Result<String, String> {
+        match crate::leg_fabric::leg_interface()? {
+            None => self.driver.get_node_ip(&self.node_name).await.map_err(|e| e.to_string()),
+            Some(iface) => crate::leg_fabric::local_ipv4_of(&iface).map(|a| a.to_string()),
+        }
+    }
+
     /// Whether `sub` (an `nvmf_get_subsystems` entry) already serves the
     /// desired export: a namespace (optionally backed by `want_bdev`), a
-    /// listener on `want_traddr`, and — when a host is required — that
-    /// host admitted. Used by rehydration to make the common
+    /// listener of `want_trtype` on `want_traddr`, and — when a host is
+    /// required — that host admitted. Used by rehydration to make the common
     /// nothing-to-do pass free of mutation RPCs.
     fn export_satisfied(
         sub: Option<&serde_json::Value>,
         want_bdev: Option<&str>,
+        want_trtype: &str,
         want_traddr: &str,
         want_host: Option<&str>,
     ) -> bool {
@@ -3548,7 +3611,13 @@ impl NodeAgent {
             .map(|ls| {
                 ls.iter().any(|l| {
                     let addr = l.get("address").unwrap_or(l);
+                    // A leg that moved to RDMA is not served by the TCP
+                    // listener on the same address it had before.
                     addr.get("traddr").and_then(|t| t.as_str()) == Some(want_traddr)
+                        && addr
+                            .get("trtype")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| t.eq_ignore_ascii_case(want_trtype))
                 })
             })
             .unwrap_or(false);
@@ -3824,7 +3893,7 @@ impl NodeAgent {
                 let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
                     continue;
                 };
-                if Self::export_satisfied(sub, None, &local_ip, fencing.then_some(&own_host)) {
+                if Self::export_satisfied(sub, None, "tcp", &local_ip, fencing.then_some(&own_host)) {
                     // Healthy — just make sure the loss-detector owns it
                     // (covers agent-only restarts where seed already ran,
                     // and backfills registry entries lost mid-flight).
@@ -3875,17 +3944,17 @@ impl NodeAgent {
                 // semantics, wrong here); this pass owns it, like replica
                 // exports.
                 if node_ip.is_none() {
-                    match self.driver.get_node_ip(&self.node_name).await {
+                    match self.own_leg_ip().await {
                         Ok(ip) => node_ip = Some(ip),
                         Err(e) => {
-                            warn!(error = %e, "[REHYDRATE] node IP lookup failed");
+                            warn!(error = %e, "[REHYDRATE] leg address lookup failed");
                             continue;
                         }
                     }
                 }
                 let ip = node_ip.as_deref().unwrap();
                 let consumer_host = crate::nvmeof_export::flint_host_nqn(consumer);
-                if Self::export_satisfied(sub, None, ip, fencing.then_some(&consumer_host)) {
+                if Self::export_satisfied(sub, None, &self.driver.nvmeof_transport, ip, fencing.then_some(&consumer_host)) {
                     continue;
                 }
                 let bdev = match self.verify_local_lvol(lvol_uuid).await {
@@ -3973,7 +4042,7 @@ impl NodeAgent {
                 // surviving kernel session is reconnect-looping toward.
                 // (A dead chain drops the nvme bdev, which drops the
                 // namespace, so satisfied-ness tracks chain liveness.)
-                if Self::export_satisfied(sub, None, &local_ip, fencing.then_some(&own_host)) {
+                if Self::export_satisfied(sub, None, "tcp", &local_ip, fencing.then_some(&own_host)) {
                     continue;
                 }
                 let Some(_rebuild_guard) = Self::consumer_rebuild_gate(&pv_name, &csi.volume_handle) else {
@@ -4095,9 +4164,9 @@ impl NodeAgent {
             }
             let remote_ip = self
                 .driver
-                .get_node_ip(storage_node)
+                .get_leg_ip(storage_node)
                 .await
-                .map_err(|e| format!("node IP for {}: {}", storage_node, e))?;
+                .map_err(|e| format!("leg address of {}: {}", storage_node, e))?;
             // Survivable reconnect + bounded I/O — see the policy doc on
             // LegTransportPolicy (B3: never drop the bdev; F42: fail queued
             // I/O after a bound so a dead leg faults instead of stalling).
@@ -6711,9 +6780,9 @@ impl NodeAgent {
 
         debug!(nqn, "[RECONCILE] Setting up NVMe-oF target");
 
-        // Get node IP for listener
-        let node_ip = self.driver.get_node_ip(&self.node_name).await
-            .map_err(|e| format!("Failed to get node IP: {}", e))?;
+        // This node's leg address, for the listener
+        let node_ip = self.own_leg_ip().await
+            .map_err(|e| format!("Failed to get this node's leg address: {}", e))?;
 
         let target_port = self.driver.nvmeof_target_port;
         let transport = &self.driver.nvmeof_transport;
@@ -7086,22 +7155,22 @@ mod rehydrate_tests {
 
     #[test]
     fn absent_subsystem_is_not_satisfied() {
-        assert!(!NodeAgent::export_satisfied(None, None, "127.0.0.1", None));
+        assert!(!NodeAgent::export_satisfied(None, None, "tcp", "127.0.0.1", None));
     }
 
     #[test]
     fn complete_export_is_satisfied() {
         let s = sub(Some("lvol1"), Some("127.0.0.1"), &["hostA"], false);
-        assert!(NodeAgent::export_satisfied(Some(&s), None, "127.0.0.1", Some("hostA")));
-        assert!(NodeAgent::export_satisfied(Some(&s), Some("lvol1"), "127.0.0.1", Some("hostA")));
+        assert!(NodeAgent::export_satisfied(Some(&s), None, "tcp", "127.0.0.1", Some("hostA")));
+        assert!(NodeAgent::export_satisfied(Some(&s), Some("lvol1"), "tcp", "127.0.0.1", Some("hostA")));
     }
 
     #[test]
     fn missing_namespace_or_listener_fails() {
         let no_ns = sub(None, Some("127.0.0.1"), &["hostA"], false);
-        assert!(!NodeAgent::export_satisfied(Some(&no_ns), None, "127.0.0.1", Some("hostA")));
+        assert!(!NodeAgent::export_satisfied(Some(&no_ns), None, "tcp", "127.0.0.1", Some("hostA")));
         let no_listener = sub(Some("lvol1"), None, &["hostA"], false);
-        assert!(!NodeAgent::export_satisfied(Some(&no_listener), None, "127.0.0.1", Some("hostA")));
+        assert!(!NodeAgent::export_satisfied(Some(&no_listener), None, "tcp", "127.0.0.1", Some("hostA")));
     }
 
     #[test]
@@ -7109,7 +7178,19 @@ mod rehydrate_tests {
         // A loopback-only export does NOT satisfy a cross-node consumer
         // that needs the node-IP listener (and vice versa).
         let s = sub(Some("lvol1"), Some("127.0.0.1"), &["hostA"], false);
-        assert!(!NodeAgent::export_satisfied(Some(&s), None, "172.31.3.30", Some("hostA")));
+        assert!(!NodeAgent::export_satisfied(Some(&s), None, "tcp", "172.31.3.30", Some("hostA")));
+    }
+
+    /// A leg moved to RDMA is not served by the TCP listener it had on the
+    /// same address: the rehydrate pass must converge it, not skip it.
+    #[test]
+    fn wrong_listener_transport_fails() {
+        let s = sub(Some("lvol1"), Some("192.168.50.1"), &["hostA"], false);
+        assert!(NodeAgent::export_satisfied(Some(&s), None, "tcp", "192.168.50.1", Some("hostA")));
+        assert!(!NodeAgent::export_satisfied(Some(&s), None, "rdma", "192.168.50.1", Some("hostA")));
+        let mut r = s.clone();
+        r["listen_addresses"][0]["trtype"] = json!("RDMA");
+        assert!(NodeAgent::export_satisfied(Some(&r), None, "rdma", "192.168.50.1", Some("hostA")));
     }
 
     #[test]
@@ -7117,9 +7198,9 @@ mod rehydrate_tests {
         // Fence still pointing at the previous consumer must trigger a
         // converge (the F8 cross-node move case).
         let s = sub(Some("lvol1"), Some("127.0.0.1"), &["hostOld"], false);
-        assert!(!NodeAgent::export_satisfied(Some(&s), None, "127.0.0.1", Some("hostNew")));
+        assert!(!NodeAgent::export_satisfied(Some(&s), None, "tcp", "127.0.0.1", Some("hostNew")));
         let open = sub(Some("lvol1"), Some("127.0.0.1"), &[], true);
-        assert!(NodeAgent::export_satisfied(Some(&open), None, "127.0.0.1", Some("hostNew")));
+        assert!(NodeAgent::export_satisfied(Some(&open), None, "tcp", "127.0.0.1", Some("hostNew")));
     }
 
     #[test]
@@ -7127,7 +7208,7 @@ mod rehydrate_tests {
         // The namespace exists but points at a stale bdev (lvol was
         // re-created) — not satisfied, ensure_export must converge it.
         let s = sub(Some("stale"), Some("127.0.0.1"), &["hostA"], false);
-        assert!(!NodeAgent::export_satisfied(Some(&s), Some("lvol1"), "127.0.0.1", Some("hostA")));
+        assert!(!NodeAgent::export_satisfied(Some(&s), Some("lvol1"), "tcp", "127.0.0.1", Some("hostA")));
     }
 
     #[test]

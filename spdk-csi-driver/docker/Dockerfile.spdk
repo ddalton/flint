@@ -114,6 +114,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libibverbs1 \
     librdmacm1 \
     rdma-core \
+    # THE DEVICE DRIVERS. libibverbs1 finds devices through provider
+    # libraries (libmlx5, librxe, ...) that only ibverbs-providers ships;
+    # libibverbs1 merely RECOMMENDS it, and --no-install-recommends skips
+    # it. Without it spdk-tgt links libibverbs and still sees NO RDMA
+    # device, so an RDMA transport cannot be created on any hardware
+    # (checked on spdk-tgt:1.11.0, 2026-12-16: no provider, no
+    # /etc/libibverbs.d).
+    ibverbs-providers \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the compiled SPDK binaries from the builder stage

@@ -385,16 +385,48 @@ pub fn subsystem_is_satisfied(has_namespaces: bool, has_listeners: bool) -> bool
 ///   wedged). A spurious trip costs one reset/reconnect cycle, not data.
 /// * `tcp_connect_timeout_ms` bounds each reconnect attempt so the retry
 ///   loop stays live against a blackholed address.
+///
+/// THE SAME FIELD MEANS SOMETHING ELSE ON RDMA. With
+/// `FLINT_LEG_TRANSPORT=rdma` SPDK hands `transport_ack_timeout` to the
+/// RoCE queue pair as its local ACK timeout (`nvme_rdma.c`,
+/// `RDMA_OPTION_ID_ACK_TIMEOUT`; the spdk-tgt image is built with it):
+/// 4.096 µs × 2^n per attempt, retried `transport_retry_count` times before
+/// the queue pair errors. TCP's 13 there is ~34 ms a try and ~0.17 s in all,
+/// so a link blip would fault a healthy leg out of its raid. RDMA therefore
+/// takes its own exponent ([`RDMA_ACK_TIMEOUT_EXP_DEFAULT`],
+/// `FLINT_SPDK_RDMA_ACK_TIMEOUT_EXP`) and never the TCP one, and sends the
+/// retry count explicitly so the arithmetic does not rest on SPDK's
+/// default. The field is one per spdk-tgt, which is why the leg transport is
+/// cluster-wide (`leg_fabric`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeadTargetTimeouts {
-    /// 2^n milliseconds of unacked TCP retransmission → socket error.
-    /// 0 omits the field (kernel default: ~15 retries, 15+ minutes).
+    /// TCP: 2^n milliseconds of unacked retransmission → socket error.
+    /// RDMA: 4.096 µs × 2^n per attempt (see above).
+    /// 0 omits the field (TCP: kernel default, ~15 retries, 15+ minutes).
     pub transport_ack_timeout_exp: u8,
+    /// RDMA retransmissions before the queue pair errors (0–7). `None`
+    /// omits the field, which TCP does: it does not read it.
+    pub transport_retry_count: Option<u8>,
     /// Command timeout with action_on_timeout=reset; 0 omits both fields.
     pub io_timeout_secs: u64,
     /// Per-attempt connect bound for the reconnect loop; 0 omits.
     pub tcp_connect_timeout_ms: u64,
 }
+
+/// RDMA's ack-timeout exponent: 4.096 µs × 2^18 ≈ 1.07 s a try, ≈ 5.4 s over
+/// [`RDMA_RETRY_COUNT`] retries plus the first attempt, under TCP's ~8.2 s
+/// and inside the same P4 stall budget with `fast_io_fail` (20 s). The
+/// InfiniBand spec lets hardware time out later than the nominal value, so
+/// the RDMA dead-leg drill, not this arithmetic, is the measure.
+pub const RDMA_ACK_TIMEOUT_EXP_DEFAULT: u8 = 18;
+
+/// RDMA retransmissions before the queue pair errors: SPDK's own default,
+/// sent explicitly. The verbs maximum is 7.
+pub const RDMA_RETRY_COUNT: u8 = 4;
+
+/// The variable for RDMA's exponent. `FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP`
+/// is TCP's and is not read on RDMA: its numbers mean milliseconds there.
+pub const RDMA_ACK_TIMEOUT_EXP_ENV: &str = "FLINT_SPDK_RDMA_ACK_TIMEOUT_EXP";
 
 impl Default for DeadTargetTimeouts {
     fn default() -> Self {
@@ -403,25 +435,50 @@ impl Default for DeadTargetTimeouts {
         // lands the whole failure inside the P4 ≤60s stall budget. 30s
         // command timeout: an order of magnitude above any legitimate
         // lvol/raid I/O, well under the pre-fix 150s+ blindness.
-        Self { transport_ack_timeout_exp: 13, io_timeout_secs: 30, tcp_connect_timeout_ms: 10_000 }
+        Self {
+            transport_ack_timeout_exp: 13,
+            transport_retry_count: None,
+            io_timeout_secs: 30,
+            tcp_connect_timeout_ms: 10_000,
+        }
     }
 }
 
 impl DeadTargetTimeouts {
-    /// `FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP` (0–31; 0 disables),
+    /// For the cluster's leg transport (`FLINT_LEG_TRANSPORT`):
+    /// `FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP` (TCP; 0–31; 0 disables) or
+    /// `FLINT_SPDK_RDMA_ACK_TIMEOUT_EXP` (RDMA; 0–31; 0 disables),
     /// `FLINT_SPDK_IO_TIMEOUT_SECS` (0 disables),
     /// `FLINT_SPDK_TCP_CONNECT_TIMEOUT_MS` (0 disables); garbage → default.
     pub fn from_env() -> Self {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
+    /// `main` refuses to start on a `FLINT_LEG_TRANSPORT` that does not
+    /// parse, so one reaching here is a bug: it panics rather than guess a
+    /// transport and send that transport's numbers to the other.
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
+        use crate::leg_fabric::LegTransport;
+        let transport = LegTransport::parse(get(LegTransport::ENV).as_deref())
+            .unwrap_or_else(|e| panic!("{} (main refuses to start on this)", e));
         let d = Self::default();
-        Self {
-            transport_ack_timeout_exp: get("FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP")
+        let exp = |var: &str, default: u8| {
+            get(var)
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .filter(|&v| v <= 31)
-                .unwrap_or(d.transport_ack_timeout_exp),
+                .unwrap_or(default)
+        };
+        let (transport_ack_timeout_exp, transport_retry_count) = match transport {
+            LegTransport::Tcp => {
+                (exp("FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP", d.transport_ack_timeout_exp), None)
+            }
+            LegTransport::Rdma => {
+                (exp(RDMA_ACK_TIMEOUT_EXP_ENV, RDMA_ACK_TIMEOUT_EXP_DEFAULT), Some(RDMA_RETRY_COUNT))
+            }
+        };
+        Self {
+            transport_ack_timeout_exp,
+            transport_retry_count,
             io_timeout_secs: get("FLINT_SPDK_IO_TIMEOUT_SECS")
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(d.io_timeout_secs),
@@ -450,6 +507,9 @@ impl DeadTargetTimeouts {
                 "transport_ack_timeout".into(),
                 serde_json::json!(self.transport_ack_timeout_exp),
             );
+        }
+        if let Some(n) = self.transport_retry_count {
+            params.insert("transport_retry_count".into(), serde_json::json!(n));
         }
         if self.io_timeout_secs > 0 {
             params.insert("timeout_us".into(), serde_json::json!(self.io_timeout_secs * 1_000_000));
@@ -925,6 +985,7 @@ mod tests {
         // omitted field means "keep the target's current value", never 0.
         let t = DeadTargetTimeouts {
             transport_ack_timeout_exp: 0,
+            transport_retry_count: None,
             io_timeout_secs: 0,
             tcp_connect_timeout_ms: 5_000,
         };
@@ -936,6 +997,7 @@ mod tests {
         // Every timeout off: only enable_flush is left to send.
         let off = DeadTargetTimeouts {
             transport_ack_timeout_exp: 0,
+            transport_retry_count: None,
             io_timeout_secs: 0,
             tcp_connect_timeout_ms: 0,
         };
@@ -952,6 +1014,7 @@ mod tests {
         for (exp, io, conn) in [(13, 30, 10_000), (0, 0, 0), (0, 30, 0), (20, 0, 0)] {
             let t = DeadTargetTimeouts {
                 transport_ack_timeout_exp: exp,
+                transport_retry_count: None,
                 io_timeout_secs: io,
                 tcp_connect_timeout_ms: conn,
             };
@@ -979,5 +1042,61 @@ mod tests {
             });
             assert_eq!(p, DeadTargetTimeouts::default(), "{bad:?} must fall back");
         }
+    }
+
+    /// TCP's numbers, sent unchanged when the setting is absent or "tcp":
+    /// no retry count (TCP does not read it), the TCP exponent.
+    #[test]
+    fn tcp_legs_send_exactly_what_they_always_did() {
+        let unset = DeadTargetTimeouts::from_lookup(|_| None);
+        let tcp = DeadTargetTimeouts::from_lookup(|k| (k == "FLINT_LEG_TRANSPORT").then(|| "tcp".into()));
+        assert_eq!(unset, DeadTargetTimeouts::default());
+        assert_eq!(tcp, DeadTargetTimeouts::default());
+        assert!(tcp.set_options_params().get("transport_retry_count").is_none());
+    }
+
+    fn rdma_lookup(extra: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| {
+            if k == "FLINT_LEG_TRANSPORT" {
+                return Some("rdma".into());
+            }
+            extra.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        }
+    }
+
+    /// The RDMA bound, worked: the nominal time to a queue-pair error stays
+    /// inside the P4 budget beside fast_io_fail (20 s), and is not the
+    /// sub-second bound that TCP's exponent would give on RoCE.
+    #[test]
+    fn rdma_legs_get_their_own_ack_timeout_and_retry_count() {
+        let t = DeadTargetTimeouts::from_lookup(rdma_lookup(&[]));
+        assert_eq!(t.transport_ack_timeout_exp, RDMA_ACK_TIMEOUT_EXP_DEFAULT);
+        assert_eq!(t.transport_retry_count, Some(RDMA_RETRY_COUNT));
+        let p = t.set_options_params();
+        assert_eq!(p["transport_ack_timeout"], RDMA_ACK_TIMEOUT_EXP_DEFAULT);
+        assert_eq!(p["transport_retry_count"], RDMA_RETRY_COUNT);
+        assert_eq!(p["enable_flush"], true);
+        let nominal = |exp: u8| 4.096e-6 * f64::from(1u32 << exp) * f64::from(RDMA_RETRY_COUNT + 1);
+        let rdma = nominal(t.transport_ack_timeout_exp);
+        assert!(rdma > 2.0 && rdma + 20.0 < 60.0, "RDMA nominal bound {rdma:.2}s");
+        assert!(nominal(13) < 0.5, "TCP's exponent on RoCE would be {:.2}s", nominal(13));
+    }
+
+    /// TCP's variable holds milliseconds' exponents: on RDMA it is not
+    /// read, whatever it says. RDMA's own variable is.
+    #[test]
+    fn rdma_ignores_the_tcp_variable_and_reads_its_own() {
+        let t = DeadTargetTimeouts::from_lookup(rdma_lookup(&[("FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP", "13")]));
+        assert_eq!(t.transport_ack_timeout_exp, RDMA_ACK_TIMEOUT_EXP_DEFAULT);
+        let t = DeadTargetTimeouts::from_lookup(rdma_lookup(&[(RDMA_ACK_TIMEOUT_EXP_ENV, "19")]));
+        assert_eq!(t.transport_ack_timeout_exp, 19);
+        let t = DeadTargetTimeouts::from_lookup(rdma_lookup(&[(RDMA_ACK_TIMEOUT_EXP_ENV, "32")]));
+        assert_eq!(t.transport_ack_timeout_exp, RDMA_ACK_TIMEOUT_EXP_DEFAULT);
+    }
+
+    #[test]
+    #[should_panic(expected = "FLINT_LEG_TRANSPORT")]
+    fn an_unparsed_leg_transport_is_a_bug_not_tcp() {
+        let _ = DeadTargetTimeouts::from_lookup(|k| (k == "FLINT_LEG_TRANSPORT").then(|| "rmda".into()));
     }
 }
