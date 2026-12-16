@@ -816,9 +816,10 @@ mutation_run FlintReplication FlintReplicationUncontrolledStrike.cfg "the SHIPPE
 #    be a complete assembly or nothing.  Also not covered: the deadline arm
 #    (GateDeadline = FALSE in all of these).
 #
-# Every verdict below was returned by TLC and by tla-mc 0.4.2 (compiled),
-# with the same distinct-state count on every run that explores its whole
-# space: 91 / 139,243 / 91 / 6,543,126.
+# Every verdict below was returned by TLC and by tla-mc 0.4.3, interpreted
+# and compiled (2026-12-16; 0.4.2 compiled before it), with the same
+# distinct-state count on every run that explores its whole space:
+# 91 / 139,243 / 91 / 6,543,126.
 # ---------------------------------------------------------------------------
 strict_run FlintReplication FlintReplicationRollLocal.cfg "roll-local strict (the roller rolls the consumer's node LAST, behind the barrier; the in-place repair rebuilds every leg; the campaign converges with every node rolled and no operator step)"
 strict_run FlintReplication FlintReplicationRollLocalMobile.cfg "roll-local strict, mobile consumer + lagging attacher (the consumer may be rescheduled at any point, the pause included; the abandon arm and the repair's is_staged_here belt carry it)"
