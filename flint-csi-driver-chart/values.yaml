@@ -116,6 +116,21 @@ driver:
   # takes empty slots (series patch 0016; otherwise the stage assembles as
   # before); "disabled" assembles as before (FLINT_RAID_EMPTY_SLOTS).
   raidEmptySlots: "enabled"
+
+  # Node-to-node legs: a raid1's remote replicas, a remote volume imported on
+  # its consumer's node, catch-up and hot rejoin. "tcp" (the default) or
+  # "rdma" (FLINT_LEG_TRANSPORT). Cluster-wide: the dead-leg ack timeout is one
+  # setting per spdk-tgt and means different things on the two transports.
+  # The pod's own device and the kernel's NVMe-oF connections stay TCP.
+  # "rdma" needs an RDMA device in each node's network namespace and a
+  # spdk-tgt image that ships the verbs providers (ibverbs-providers; 1.11.0
+  # and earlier do not). Off AWS only: EC2 has no RoCE.
+  legTransport: "tcp"
+  # The interface that carries legs (FLINT_LEG_INTERFACE). Empty: each node's
+  # Kubernetes InternalIP, as before. Set: each node agent answers with its
+  # one IPv4 address on this interface, which must have the same name on
+  # every node (a separate storage network, or an RDMA port).
+  legInterface: ""
   
   # CSI Sanity testing support
   # Exposes controller gRPC socket via TCP for csi-sanity test suite

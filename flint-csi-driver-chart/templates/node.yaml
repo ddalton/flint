@@ -468,6 +468,8 @@ spec:
             # creates raids from the legs reached only, as before
             - name: FLINT_RAID_EMPTY_SLOTS
               value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            # node-to-node legs: transport and interface (leg_fabric.rs)
+            {{- include "flint-csi-driver-chart.legFabricEnv" . | nindent 12 }}
             {{- if eq (toString ((.Values.maintenance).bootRepair).enabled) "true" }}
             # Boot-time repair of owed raids, complete assemblies only
             # (docs/roll-consumer-nodes.md). Rendered only when on: adding
@@ -658,6 +660,8 @@ spec:
             # creates raids from the legs reached only, as before
             - name: FLINT_RAID_EMPTY_SLOTS
               value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            # node-to-node legs: transport and interface (leg_fabric.rs)
+            {{- include "flint-csi-driver-chart.legFabricEnv" . | nindent 12 }}
             {{- if eq (toString ((.Values.maintenance).bootRepair).enabled) "true" }}
             # Boot-time repair of owed raids, complete assemblies only
             # (docs/roll-consumer-nodes.md). Rendered only when on: adding
@@ -715,6 +719,8 @@ spec:
             # creates raids from the legs reached only, as before
             - name: FLINT_RAID_EMPTY_SLOTS
               value: "{{ .Values.driver.raidEmptySlots | default "enabled" }}"
+            # node-to-node legs: transport and interface (leg_fabric.rs)
+            {{- include "flint-csi-driver-chart.legFabricEnv" . | nindent 12 }}
           securityContext:
             privileged: true
             capabilities:

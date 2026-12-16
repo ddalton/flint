@@ -65,18 +65,39 @@ use crate::replica_sync::{
 
 /// Everything the window needs beyond `CatchupRpc`: the E_f export's
 /// listener is created on a raw NQN (not via `export_replica`), which needs
-/// the source node's address.
+/// the source node's leg address and the cluster's leg transport.
 #[async_trait]
 pub trait HotRejoinRpc: CatchupRpc {
-    async fn node_ip(&self, node: &str) -> Result<String, RpcError>;
+    /// Where `node`'s legs listen (`SpdkCsiDriver::get_leg_ip`).
+    async fn leg_ip(&self, node: &str) -> Result<String, RpcError>;
+    /// The transport of every leg, as the driver spells it (`"tcp"`/`"rdma"`).
+    fn leg_transport(&self) -> String;
 }
 
 #[async_trait]
 impl HotRejoinRpc for SpdkCsiDriver {
-    async fn node_ip(&self, node: &str) -> Result<String, RpcError> {
-        self.get_node_ip(node).await.map_err(|e| -> RpcError {
-            format!("failed to resolve IP of node {}: {}", node, e).into()
+    async fn leg_ip(&self, node: &str) -> Result<String, RpcError> {
+        self.get_leg_ip(node).await.map_err(|e| -> RpcError {
+            format!("failed to resolve the leg address of node {}: {}", node, e).into()
         })
+    }
+
+    fn leg_transport(&self) -> String {
+        self.nvmeof_transport.clone()
+    }
+}
+
+/// One node's spdk-tgt as `nvmeof_export` sees an RPC path, over the
+/// window's own (`CatchupRpc::spdk_rpc`).
+struct NodeRpc<'a> {
+    rpc: &'a dyn HotRejoinRpc,
+    node: &'a str,
+}
+
+#[async_trait]
+impl crate::nvmeof_export::SpdkRpcTransport for NodeRpc<'_> {
+    async fn rpc(&self, payload: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+        self.rpc.spdk_rpc(self.node, payload).await
     }
 }
 
@@ -963,12 +984,18 @@ async fn prestage(rpc: &dyn HotRejoinRpc, topo: &Topology<'_>) -> Result<(), Rpc
             }
         }
     }
-    let src_ip = rpc.node_ip(src_node).await?;
+    let src_ip = rpc.leg_ip(src_node).await?;
+    // E_f is a leg like any other: it rides the cluster's leg transport,
+    // which on anything but TCP must exist on the source's spdk-tgt first.
+    let trtype = rpc.leg_transport().to_uppercase();
+    crate::nvmeof_export::ensure_transport(&NodeRpc { rpc, node: src_node }, &trtype)
+        .await
+        .map_err(|e| format!("E_f transport on {}: {}", src_node, e))?;
     let listener = json!({
         "method": "nvmf_subsystem_add_listener",
         "params": {
             "nqn": nqn_ef,
-            "listen_address": { "trtype": "TCP", "traddr": src_ip, "trsvcid": "4420", "adrfam": "ipv4" }
+            "listen_address": { "trtype": trtype, "traddr": src_ip, "trsvcid": "4420", "adrfam": "ipv4" }
         }
     });
     match rpc.spdk_rpc(src_node, &listener).await {
@@ -991,7 +1018,7 @@ async fn prestage(rpc: &dyn HotRejoinRpc, topo: &Topology<'_>) -> Result<(), Rpc
     let mut attach = json!({
         "method": "bdev_nvme_attach_controller",
         "params": {
-            "name": ef_ctrl, "trtype": "TCP", "traddr": src_ip, "trsvcid": "4420",
+            "name": ef_ctrl, "trtype": trtype, "traddr": src_ip, "trsvcid": "4420",
             "subnqn": nqn_ef, "adrfam": "IPv4", "hostnqn": flint_host_nqn(dst_node)
         }
     });
@@ -3491,6 +3518,9 @@ mod tests {
         examine_holds_new_bdevs: bool,
         /// (node, bdev) the node's examine has finished with.
         examined: HashSet<(String, String)>,
+        /// (node, TRTYPE) nvmf transports created by RPC. TCP is not in
+        /// it: the image's startup config creates TCP on every target.
+        transports: HashSet<(String, String)>,
         /// Knob: every esnap clone comes out degraded, examined or not.
         degrade_every_clone: bool,
         /// (node, lvs/name) of degraded lvols: an lvol with no bdev. SPDK's
@@ -3561,6 +3591,8 @@ mod tests {
         calls: Mutex<Vec<(String, String, Value)>>,
         /// (node, method) → queue of injected results; None = pass through.
         fail_seq: Mutex<HashMap<(String, String), Vec<Option<String>>>>,
+        /// `HotRejoinRpc::leg_transport`; "tcp" unless a test says otherwise.
+        leg_transport: String,
     }
 
     impl FakeRpc {
@@ -3569,6 +3601,7 @@ mod tests {
                 world: Mutex::new(World::default()),
                 calls: Mutex::new(Vec::new()),
                 fail_seq: Mutex::new(HashMap::new()),
+                leg_transport: "tcp".to_string(),
             }
         }
 
@@ -4122,7 +4155,39 @@ mod tests {
                 }
                 "nvmf_subsystem_add_listener" => {
                     let nqn = params["nqn"].as_str().unwrap().to_string();
+                    // Faithful to SPDK: a listener needs its transport, and
+                    // only TCP exists without an nvmf_create_transport.
+                    let trtype = params["listen_address"]["trtype"].as_str().unwrap_or("TCP");
+                    if !trtype.eq_ignore_ascii_case("TCP")
+                        && !w.transports.contains(&(node_s.clone(), trtype.to_uppercase()))
+                    {
+                        return Err(format!(
+                            "SPDK RPC error: Code=-32602 Msg=Unable to find transport {}",
+                            trtype
+                        )
+                        .into());
+                    }
                     w.subsystems.entry((node_s.clone(), nqn)).or_default().listener = true;
+                    json!({ "result": true })
+                }
+                "nvmf_get_transports" => {
+                    let mut list = vec![json!({ "trtype": "TCP" })];
+                    for (n, t) in &w.transports {
+                        if *n == node_s {
+                            list.push(json!({ "trtype": t }));
+                        }
+                    }
+                    json!({ "result": list })
+                }
+                "nvmf_create_transport" => {
+                    let t = params["trtype"].as_str().unwrap().to_uppercase();
+                    if t == "TCP" || !w.transports.insert((node_s.clone(), t.clone())) {
+                        return Err(format!(
+                            "SPDK RPC error: Code=-32603 Msg=Transport type '{}' already exists",
+                            t
+                        )
+                        .into());
+                    }
                     json!({ "result": true })
                 }
                 "bdev_lvol_get_lvstores" => {
@@ -4306,15 +4371,19 @@ mod tests {
                 nqn,
                 target_ip: format!("10.0.0.{}", node.len()),
                 target_port: 4420,
-                transport: "tcp".to_string(),
+                transport: self.leg_transport.clone(),
             })
         }
     }
 
     #[async_trait]
     impl HotRejoinRpc for FakeRpc {
-        async fn node_ip(&self, node: &str) -> Result<String, RpcError> {
+        async fn leg_ip(&self, node: &str) -> Result<String, RpcError> {
             Ok(format!("10.0.0.{}", node.len()))
+        }
+
+        fn leg_transport(&self) -> String {
+            self.leg_transport.clone()
         }
     }
 
@@ -4727,6 +4796,41 @@ mod tests {
         assert_eq!(store.events(), vec!["HotRejoinSucceeded", "HotRejoinLocalized"]);
     }
 
+    /// RDMA legs: E_f is a leg and rides the leg transport. Its listener and
+    /// the rejoin target's pre-connect say RDMA, and the source's RDMA
+    /// transport exists before the listener (the fake refuses a listener
+    /// without its transport, as SPDK does).
+    #[tokio::test]
+    async fn the_ef_export_rides_the_leg_transport() {
+        let mut rpc = FakeRpc::new();
+        rpc.leg_transport = "rdma".into();
+        staged_world(&rpc);
+        let store = FakeStore::new(stale_b_record());
+        let out = hot_rejoin_volume(&rpc, &store, VOL, &replicas2(), "consumer", &cfg())
+            .await
+            .unwrap();
+        assert!(matches!(out, HotRejoinOutcome::Rejoined { .. }), "{:?}", out);
+
+        let nqn_ef = ef_export_nqn(&sid(VOL));
+        let calls = rpc.calls.lock().unwrap().clone();
+        let listen = calls
+            .iter()
+            .position(|(_, m, p)| m == "nvmf_subsystem_add_listener" && p["nqn"] == nqn_ef.as_str())
+            .expect("E_f listener");
+        assert_eq!(calls[listen].2["listen_address"]["trtype"], "RDMA");
+        let src = &calls[listen].0;
+        let create = calls
+            .iter()
+            .position(|(n, m, p)| m == "nvmf_create_transport" && p["trtype"] == "RDMA" && n == src)
+            .expect("RDMA transport created on the E_f source");
+        assert!(create < listen, "the E_f listener went up before its transport");
+        let (_, _, attach) = calls
+            .iter()
+            .find(|(_, m, p)| m == "bdev_nvme_attach_controller" && p["subnqn"] == nqn_ef.as_str())
+            .expect("E_f pre-connect");
+        assert_eq!(attach["trtype"], "RDMA");
+    }
+
     /// F48 (runah 2.9 run A): a RESIDUAL E_f subsystem from an earlier
     /// attempt makes `nvmf_create_subsystem` fail with SPDK's duplicate
     /// shape ("-32603 Unable to create subsystem"), which the textual
@@ -4914,9 +5018,13 @@ mod tests {
 
     #[async_trait]
     impl HotRejoinRpc for CrashRpc<'_> {
-        async fn node_ip(&self, node: &str) -> Result<String, RpcError> {
+        async fn leg_ip(&self, node: &str) -> Result<String, RpcError> {
             self.tick().await;
-            self.inner.node_ip(node).await
+            self.inner.leg_ip(node).await
+        }
+
+        fn leg_transport(&self) -> String {
+            self.inner.leg_transport()
         }
     }
 

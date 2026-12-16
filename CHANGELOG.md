@@ -36,6 +36,20 @@ covered by the stability guarantee.
   EC2 the consumer of a rolled node paused 7 to 9 s with it and 127 s without
   it, and the restart gate's kill of every csi-node pod at once (2.11) stalled
   18 s, against 138 s for 1.67.0.
+- **Node-to-node legs can run over RDMA** (`driver.legTransport: rdma`; `tcp`
+  is the default and behaves as before). A leg here is every connection from
+  one node's spdk-tgt to another's: a raid1's remote replicas, a remote
+  volume imported on its consumer's node, catch-up and hot rejoin. The pod's
+  own device stays as it is. The setting is cluster-wide, because the
+  dead-leg ack timeout is one setting per spdk-tgt and means something else
+  on RDMA: the TCP default there would fault a leg out of its raid after
+  about 0.17 s, so RDMA takes its own (`FLINT_SPDK_RDMA_ACK_TIMEOUT_EXP`,
+  about 5.4 s nominal). `driver.legInterface` names the interface that
+  carries legs, for a storage network separate from the node's InternalIP;
+  each node agent reads its own address on it. RDMA needs an RDMA device in
+  each node's network namespace and an spdk-tgt image with the verbs device
+  providers: 1.11.0 and earlier have none, so spdk-tgt sees no device there.
+  Not yet run on RDMA hardware. Not for AWS, which has no RoCE.
 
 ### Changed
 

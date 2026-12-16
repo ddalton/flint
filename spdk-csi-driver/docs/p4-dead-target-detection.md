@@ -64,6 +64,21 @@ Env knobs: `FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP`,
 disables each; garbage falls back to defaults). No chart change — defaults
 are compiled in.
 
+**On RDMA legs (`FLINT_LEG_TRANSPORT=rdma`, `leg_fabric.rs`) the first row
+means something else.** SPDK hands `transport_ack_timeout` to the RoCE queue
+pair as its local ACK timeout (`nvme_rdma.c`, `RDMA_OPTION_ID_ACK_TIMEOUT`;
+the spdk-tgt image is built with it): 4.096 µs × 2ⁿ per attempt, retried
+`transport_retry_count` times before the queue pair errors. 13 there is
+~34 ms a try and ~0.17 s in all, so a link blip would fault a healthy leg.
+RDMA therefore sends its own exponent, 18 (~1.07 s a try, ~5.4 s nominal),
+from `FLINT_SPDK_RDMA_ACK_TIMEOUT_EXP`, and `transport_retry_count` 4
+explicitly; `FLINT_SPDK_TRANSPORT_ACK_TIMEOUT_EXP` is not read there. The
+InfiniBand spec lets hardware time out later than the nominal value, so the
+number to trust is a drill's, and none has run on RDMA yet. The two
+transports cannot share one spdk-tgt with the right bound each, which is why
+the leg transport is cluster-wide. Note also that hardware RoCE bypasses
+iptables: the TCP drills' `--dport 4420` cut would not touch an RDMA leg.
+
 **Ordering constraint:** SPDK returns -EPERM once any NVMe controller
 exists, so the options are applied (a) at agent startup *before*
 `discover_local_disks` attaches the local PCIe controller, and (b) in the

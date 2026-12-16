@@ -641,3 +641,23 @@ flint-csi-driver-chart.krb5ServerMounts.
   readOnly: true
 {{- end }}
 {{- end }}
+
+{{/*
+Node-to-node legs (spdk-csi-driver/src/leg_fabric.rs): FLINT_LEG_TRANSPORT and
+FLINT_LEG_INTERFACE. ONE helper renders them into the controller and every node
+container, because the values must be the same everywhere: the controller
+exports and attaches legs on behalf of nodes. A transport other than tcp or
+rdma fails the render, not a node at runtime.
+*/}}
+{{- define "flint-csi-driver-chart.legFabricEnv" -}}
+{{- $t := (.Values.driver.legTransport | default "tcp") | lower -}}
+{{- if not (has $t (list "tcp" "rdma")) -}}
+{{- fail (printf "driver.legTransport %q: expected \"tcp\" or \"rdma\"" .Values.driver.legTransport) -}}
+{{- end -}}
+- name: FLINT_LEG_TRANSPORT
+  value: {{ $t | quote }}
+{{- with .Values.driver.legInterface }}
+- name: FLINT_LEG_INTERFACE
+  value: {{ . | quote }}
+{{- end }}
+{{- end -}}

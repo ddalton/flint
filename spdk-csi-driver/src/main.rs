@@ -236,13 +236,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // The fabric of every node-to-node leg (leg_fabric). Both settings are
+    // checked HERE, before anything attaches or exports: a value that does
+    // not parse stops the process rather than leaving legs on TCP.
+    let leg_transport = spdk_csi_driver::leg_fabric::LegTransport::from_env()
+        .map_err(|e| format!("startup: {}", e))?;
+    let leg_interface = spdk_csi_driver::leg_fabric::leg_interface()
+        .map_err(|e| format!("startup: {}", e))?;
+    println!(
+        "🧵 [CONFIG] Node-to-node legs: transport {}, address {}",
+        leg_transport.as_str(),
+        leg_interface
+            .as_deref()
+            .map(|i| format!("on interface {}", i))
+            .unwrap_or_else(|| "the node's InternalIP".to_string())
+    );
+
     // Create minimal state driver
     let driver = Arc::new(SpdkCsiDriver::new(
         kube_client.clone(),
         target_namespace.clone(),
         node_id.clone(),
         spdk_socket_path.clone(),
-        "tcp".to_string(), // nvmeof_transport
+        leg_transport.as_str().to_string(), // nvmeof_transport
         4420, // nvmeof_target_port
     ));
 

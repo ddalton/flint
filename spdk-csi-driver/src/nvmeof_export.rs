@@ -387,6 +387,57 @@ async fn retire_empty_shell(rpc: &dyn SpdkRpcTransport, nqn: &str) {
     }
 }
 
+/// Make sure the target has an nvmf transport of `trtype` before a listener
+/// of that type is added: SPDK refuses a listener whose transport does not
+/// exist. TCP needs nothing, because the image's startup config creates it
+/// (`docker/Dockerfile.spdk`, `/etc/spdk/config.json`). Anything else
+/// (RDMA, for `FLINT_LEG_TRANSPORT=rdma`) is created here, on demand: a
+/// restarted spdk-tgt comes back with only what that config creates, and an
+/// export is the moment one is first needed again. No state records that it
+/// was made; the target is asked each time.
+///
+/// Creation failing is an ERROR, never a fall back to TCP. The usual cause
+/// is a target that sees no RDMA device: no card, no RDMA driver on the
+/// host, or no verbs provider in the image.
+pub async fn ensure_transport(rpc: &dyn SpdkRpcTransport, trtype: &str) -> Result<(), RpcError> {
+    if trtype.eq_ignore_ascii_case("tcp") {
+        return Ok(());
+    }
+    let want = trtype.to_uppercase();
+    if transport_present(rpc, &want).await? {
+        return Ok(());
+    }
+    let create = json!({ "method": "nvmf_create_transport", "params": { "trtype": want } });
+    if let Err(e) = rpc.rpc(&create).await {
+        // Two exports can race to create it, and SPDK refuses the second.
+        // Whatever the refusal says, a transport that now exists is converged.
+        if !transport_present(rpc, &want).await? {
+            return Err(format!(
+                "nvmf transport {} could not be created: {} (does spdk-tgt see an RDMA device on this node?)",
+                want, e
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn transport_present(rpc: &dyn SpdkRpcTransport, want: &str) -> Result<bool, RpcError> {
+    let response = rpc
+        .rpc(&json!({ "method": "nvmf_get_transports" }))
+        .await
+        .map_err(|e| format!("nvmf_get_transports: {}", e))?;
+    Ok(response
+        .get("result")
+        .and_then(|r| r.as_array())
+        .map(|ts| {
+            ts.iter().any(|t| {
+                t.get("trtype").and_then(|v| v.as_str()).is_some_and(|v| v.eq_ignore_ascii_case(want))
+            })
+        })
+        .unwrap_or(false))
+}
+
 fn listener_matches(listener: &Value, spec: &ExportSpec<'_>) -> bool {
     let addr = listener.get("address").unwrap_or(listener);
     let get = |k: &str| addr.get(k).and_then(|v| v.as_str()).unwrap_or("");
@@ -555,6 +606,7 @@ pub async fn ensure_export(
 
     let listener_present = listeners.iter().any(|l| listener_matches(l, spec));
     if !listener_present {
+        ensure_transport(rpc, spec.trtype).await?;
         let add = json!({
             "method": "nvmf_subsystem_add_listener",
             "params": {
@@ -760,6 +812,15 @@ mod tests {
         bdevs: Vec<Value>,
         /// Disks served by `ublk_get_disks` — seeds the construction guard.
         ublk_disks: Vec<Value>,
+        /// nvmf transports the target holds. TCP from the start, as the
+        /// image's startup config makes it.
+        transports: Mutex<Vec<String>>,
+        /// Knob: `nvmf_create_transport` fails and creates nothing (a node
+        /// whose spdk-tgt sees no RDMA device).
+        no_rdma_device: bool,
+        /// Knob: another export creates the transport just before ours, so
+        /// ours is refused although the transport now exists.
+        lose_create_race: bool,
     }
 
     impl FakeRpc {
@@ -770,7 +831,14 @@ mod tests {
                 fail_methods: vec![],
                 bdevs: vec![],
                 ublk_disks: vec![],
+                transports: Mutex::new(vec!["TCP".to_string()]),
+                no_rdma_device: false,
+                lose_create_race: false,
             }
+        }
+
+        fn method_index(&self, method: &str) -> Option<usize> {
+            self.calls.lock().unwrap().iter().position(|c| c["method"] == method)
         }
 
         fn method_calls(&self, method: &str) -> usize {
@@ -824,7 +892,37 @@ mod tests {
                     }
                     Ok(json!({ "result": 1 }))
                 }
+                "nvmf_get_transports" => {
+                    let ts: Vec<Value> = self
+                        .transports
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|t| json!({ "trtype": t }))
+                        .collect();
+                    Ok(json!({ "result": ts }))
+                }
+                "nvmf_create_transport" => {
+                    let t = payload["params"]["trtype"].as_str().unwrap().to_string();
+                    if self.no_rdma_device {
+                        return Err("Code=-32603 Msg=Transport type 'RDMA' create failed".into());
+                    }
+                    let mut ts = self.transports.lock().unwrap();
+                    let had = ts.contains(&t);
+                    if !had {
+                        ts.push(t.clone());
+                    }
+                    if had || self.lose_create_race {
+                        return Err(format!("Code=-32603 Msg=Transport type '{}' already exists", t).into());
+                    }
+                    Ok(json!({ "result": true }))
+                }
                 "nvmf_subsystem_add_listener" => {
+                    // Faithful to SPDK: no transport, no listener.
+                    let tr = payload["params"]["listen_address"]["trtype"].as_str().unwrap_or("");
+                    if !self.transports.lock().unwrap().iter().any(|t| t.eq_ignore_ascii_case(tr)) {
+                        return Err(format!("Code=-32602 Msg=Unable to find transport {}", tr).into());
+                    }
                     let mut sub = self.subsystem.lock().unwrap();
                     if let Some(s) = sub.as_mut() {
                         let ls = s["listen_addresses"].as_array_mut().unwrap();
@@ -908,6 +1006,67 @@ mod tests {
         assert_eq!(rpc.method_calls("nvmf_create_subsystem"), 1);
         assert_eq!(rpc.method_calls("nvmf_subsystem_add_ns"), 1);
         assert_eq!(rpc.method_calls("nvmf_subsystem_add_listener"), 1);
+    }
+
+    fn rdma_spec<'a>() -> ExportSpec<'a> {
+        ExportSpec { trtype: "rdma", traddr: "192.168.50.1", ..spec() }
+    }
+
+    /// A TCP export is exactly what it was before RDMA: the transport is
+    /// the startup config's, and the target is not even asked about it.
+    #[tokio::test]
+    async fn a_tcp_export_never_touches_transports() {
+        let rpc = FakeRpc::new(None);
+        ensure_export(&rpc, &spec()).await.unwrap();
+        assert_eq!(rpc.method_calls("nvmf_get_transports"), 0);
+        assert_eq!(rpc.method_calls("nvmf_create_transport"), 0);
+    }
+
+    #[tokio::test]
+    async fn an_rdma_export_creates_its_transport_before_its_listener() {
+        let rpc = FakeRpc::new(None);
+        ensure_export(&rpc, &rdma_spec()).await.unwrap();
+        assert_eq!(rpc.method_calls("nvmf_create_transport"), 1);
+        let created = rpc.method_index("nvmf_create_transport").unwrap();
+        let listened = rpc.method_index("nvmf_subsystem_add_listener").unwrap();
+        assert!(created < listened, "the listener went up before its transport");
+        let calls = rpc.calls.lock().unwrap();
+        let add = calls.iter().find(|c| c["method"] == "nvmf_subsystem_add_listener").unwrap();
+        assert_eq!(add["params"]["listen_address"]["trtype"], "RDMA");
+        assert_eq!(add["params"]["listen_address"]["traddr"], "192.168.50.1");
+        let create = calls.iter().find(|c| c["method"] == "nvmf_create_transport").unwrap();
+        assert_eq!(create["params"]["trtype"], "RDMA");
+    }
+
+    #[tokio::test]
+    async fn an_existing_rdma_transport_is_not_created_again() {
+        let rpc = FakeRpc::new(None);
+        rpc.transports.lock().unwrap().push("RDMA".into());
+        ensure_export(&rpc, &rdma_spec()).await.unwrap();
+        assert_eq!(rpc.method_calls("nvmf_create_transport"), 0);
+        assert_eq!(rpc.method_calls("nvmf_subsystem_add_listener"), 1);
+    }
+
+    /// Two exports racing on a fresh target: the loser's create is refused,
+    /// but the transport exists, so its export converges anyway.
+    #[tokio::test]
+    async fn losing_the_create_race_still_converges() {
+        let mut rpc = FakeRpc::new(None);
+        rpc.lose_create_race = true;
+        ensure_export(&rpc, &rdma_spec()).await.unwrap();
+        assert_eq!(rpc.method_calls("nvmf_create_transport"), 1);
+        assert_eq!(rpc.method_calls("nvmf_subsystem_add_listener"), 1);
+    }
+
+    /// No RDMA device: an error naming the cause, and NO listener of any
+    /// kind (no quiet TCP export in its place).
+    #[tokio::test]
+    async fn no_rdma_device_is_an_error_and_adds_no_listener() {
+        let mut rpc = FakeRpc::new(None);
+        rpc.no_rdma_device = true;
+        let e = ensure_export(&rpc, &rdma_spec()).await.unwrap_err().to_string();
+        assert!(e.contains("could not be created") && e.contains("RDMA device"), "{}", e);
+        assert_eq!(rpc.method_calls("nvmf_subsystem_add_listener"), 0);
     }
 
     /// THE BANDS MUST BE DISJOINT, and both targets must reach the same

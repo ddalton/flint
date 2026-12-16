@@ -64,6 +64,7 @@ pub mod capacity_cache;  // Capacity caching for scalability
 pub mod single_flight;  // CreateVolume as one detached flight per name: a CO deadline cancels the RPC, not the (thick-zeroing) create; the retry joins it
 pub mod raid;  // RAID support for multi-replica volumes
 pub mod httpserve;  // warp 0.4 serving: a bind that reports its port, and TLS (tokio-rustls + hyper-util)
+pub mod leg_fabric;  // FLINT_LEG_TRANSPORT / FLINT_LEG_INTERFACE: the fabric and address of node-to-node SPDK legs (tcp default, rdma)
 pub mod netaddr;  // host:port joining that brackets IPv6 literals — the derived `status.address` path had no bracketing while the CRD's CEL rule demanded it
 pub mod nfs;  // NFSv4.2 server for RWX volume support
 pub mod rwx_nfs;  // ReadWriteMany (RWX) support via NFS pods (isolated module - zero regression)
