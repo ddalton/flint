@@ -117,7 +117,7 @@ cleanup() {
     echo "KEEP=1: cluster $CLUSTER and registry $REG_NAME left up; KUBECONFIG=$KUBECONFIG" >&2
   else
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-    docker rm -f "$REG_NAME" >/dev/null 2>&1 || true
+    docker rm -f -v "$REG_NAME" >/dev/null 2>&1 || true
     # The nvmeof backend connects KERNEL initiators, which live in the
     # host kernel, not in the deleted node containers. Remove the flint
     # ones only (subsystem NQN prefix), or they retry for ctrl_loss_tmo.
@@ -177,7 +177,7 @@ docker image inspect "$DRIVER_IMAGE" >/dev/null || fail "image $DRIVER_IMAGE not
 docker image inspect "$SPDK_IMAGE" >/dev/null || fail "image $SPDK_IMAGE not found locally"
 
 step "registry $REG_NAME on 127.0.0.1:$REG_PORT"
-docker rm -f "$REG_NAME" >/dev/null 2>&1 || true
+docker rm -f -v "$REG_NAME" >/dev/null 2>&1 || true
 docker run -d --restart=no --name "$REG_NAME" -p "127.0.0.1:${REG_PORT}:5000" registry:2 >/dev/null
 docker push "$DRIVER_IMAGE" >/dev/null
 docker push "$SPDK_IMAGE" >/dev/null
