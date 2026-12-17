@@ -192,6 +192,23 @@ rich-budget breadth run — an opt-in overnight job, not in the gate — and
 barrier-lease world, also opt-in: it does not fit a laptop (it HOLDS —
 382,678,936 distinct states, depth 39, two hours on an i4i.2xlarge).
 
+## The module: snapshot/LeanSnapshot.tla
+
+Point-in-time snapshots (`docs/plans/flint-lean-snapshots-design.md`),
+modelled before any code. It sits in its own directory with its own
+`gen-cfgs.sh` and `check.sh`. Nothing here is wired to it, and its cfgs
+are not part of the gate above.
+
+The subject is the snapshot verbs (cut, drop, a pinned read) against the
+collectors. The chunk sweep's half is this directory's `LeanChunkGC.tla`
+(`retained`, `Inv_RetainedComplete`).
+
+It also found a defect in shipped code that has nothing to do with
+snapshots. The orphan sweep judged by the installed document, so a UI save
+committed during a pass that outlives the write-age grace was deleted while
+the live document cited it. It is fixed in #143; see its `FINDINGS.md`,
+F1. Its `README.md` has the action-to-code map and the runs.
+
 ## The module: LeanChunkGC.tla
 
 Chunk garbage collection against a concurrent publisher and a reader
