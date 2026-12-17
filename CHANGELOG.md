@@ -14,6 +14,13 @@ covered by the stability guarantee.
 
 ### Added
 
+- **The node pods can set the kernel's default workqueue affinity scope**
+  (`node.workqueueAffinityScope`, empty by default, which changes nothing). On
+  a 96-core Graviton4 client reading pNFS at about 30 GiB/s, `cpu` cut client
+  CPU from 1.2-1.4 to 0.6-0.7 cores per GiB/s at nconnect 8 and 16 (kernel
+  6.18). It is a node-wide setting, so measure other workloads first. Needs
+  kernel 6.6 or later; kernel 7.1 changed its own default to `cache_shard`,
+  which targets the same contention.
 - **The maintenance roller can roll a node that hosts a consumer's raid**,
   where it refuses today (`maintenance.drainRoll.rollConsumerNodes`, off by
   default). Such a node is taken last. Its csi-node pod is deleted only with

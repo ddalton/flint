@@ -641,3 +641,35 @@ flint-csi-driver-chart.krb5ServerMounts.
   readOnly: true
 {{- end }}
 {{- end }}
+
+{{/*
+Init container that sets the kernel's default workqueue affinity scope on the
+node (node.workqueueAffinityScope; see values.yaml). Empty when it is not set.
+It never fails the pod: the setting is a speed-up, and the node plugin must
+start without it.
+*/}}
+{{- define "flint-csi-driver-chart.workqueueScopeInit" -}}
+{{- $scope := (.Values.node).workqueueAffinityScope | default "" -}}
+{{- if $scope -}}
+{{- if not (has $scope (list "cpu" "smt" "cache" "cache_shard" "numa" "system")) -}}
+{{- fail (printf "node.workqueueAffinityScope must be empty, cpu, smt, cache, cache_shard, numa or system, not %q" $scope) -}}
+{{- end -}}
+- name: workqueue-scope
+  image: "{{ include "flint-csi-driver-chart.imagePrefix" . }}/{{ .Values.images.flintCsiDriver.name }}:{{ .Values.images.flintCsiDriver.tag }}"
+  imagePullPolicy: Always
+  command: ["/bin/sh", "-c"]
+  args:
+    - |
+      f=/sys/module/workqueue/parameters/default_affinity_scope
+      if [ ! -e "$f" ]; then
+        echo "workqueue affinity scope: this kernel has no such setting (needs 6.6 or later), left alone"
+      elif was=$(cat "$f") && echo {{ $scope }} > "$f"; then
+        echo "workqueue affinity scope: $was -> $(cat "$f")"
+      else
+        echo "workqueue affinity scope: could not set {{ $scope }}, left at $(cat "$f")"
+      fi
+      exit 0
+  securityContext:
+    privileged: true
+{{- end -}}
+{{- end }}

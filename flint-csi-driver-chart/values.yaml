@@ -1282,5 +1282,36 @@ lite:
 # be system-node-critical so kubelet never chooses them for eviction.
 node:
   priorityClassName: system-node-critical
+  # CPU tuning for fast NFS clients. Every NFS socket wakeup queues work on
+  # the kernel's `xprtiod` workqueue. On kernels 6.6 to 7.0 each last-level
+  # cache gets one worker pool, so on a CPU with a single shared cache every
+  # core takes the same lock. On a 96-core Graviton4 reading pNFS at 30 GiB/s
+  # (kernel 6.18), "cpu" cut client CPU from about 1.2-1.4 to 0.6-0.7 cores
+  # per GiB/s. At the driver's default nconnect=4 there is little to gain: it
+  # matters from nconnect=8 up. It is for large clients: on a 4-core machine
+  # reading over loopback, "cpu" lost 2-3% throughput, and p99 latency rose
+  # from 17 to 22 ms at nconnect=16.
+  #
+  # Kernel 7.1 made "cache_shard" the default, which gives every 8 cores their
+  # own pool. That should remove most of the same contention, so measure before
+  # setting anything there.
+  #
+  # THIS IS A NODE-WIDE KERNEL SETTING: it applies to every unbound
+  # workqueue that uses the default scope, not only NFS. Measure your other
+  # workloads before turning it on. Needs kernel 6.6 or later. If the kernel
+  # does not have the setting or the scope, or /sys is read-only (as in kind
+  # nodes), the node pod logs that and starts anyway: check the log of its
+  # `workqueue-scope` init container.
+  #
+  # A node takes the value when its node pod restarts. Changing it is a pod
+  # template change, so the maintenance roller restarts the node pods one by
+  # one and refuses the nodes described at `maintenance.drainRoll`; those
+  # keep the old setting until their pod restarts. Emptying the value does
+  # not undo it on a running node: set the kernel's own default ("cache"
+  # before 7.1, "cache_shard" from 7.1), or reboot.
+  #
+  # "" (leave the kernel alone), or
+  # cpu | smt | cache | cache_shard (7.1 or later) | numa | system
+  workqueueAffinityScope: ""
 controller:
   priorityClassName: system-cluster-critical

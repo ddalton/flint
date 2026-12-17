@@ -75,6 +75,10 @@ spec:
       {{- if eq (.Values.deployment.nodeMode | default "three-container") "nfs-only" }}
       # NFS-only mode: No SPDK sidecar, all volumes served via NFS with emptyDir backing
       # Saves ~3GB RAM per node — suitable for Kind/dev clusters
+      {{- with include "flint-csi-driver-chart.workqueueScopeInit" . }}
+      initContainers:
+        {{- . | nindent 8 }}
+      {{- end }}
       containers:
         - name: flint-csi-driver
           image: "{{ include "flint-csi-driver-chart.imagePrefix" . }}/{{ .Values.images.flintCsiDriver.name }}:{{ .Values.images.flintCsiDriver.tag }}"
@@ -171,6 +175,9 @@ spec:
       {{- else if .Values.deployment.nodeMode | default "three-container" | eq "three-container" }}
       # SPDK sidecar container - starts before main containers and keeps running
       initContainers:
+        {{- with include "flint-csi-driver-chart.workqueueScopeInit" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
         - name: spdk-tgt
           restartPolicy: Always  # Native sidecar: starts first, stays running
           {{- if .Values.spdkTarget.kindMode.enabled }}
@@ -519,6 +526,9 @@ spec:
       {{- else if .Values.deployment.nodeMode | eq "two-container" }}
       # SPDK sidecar container - starts before main containers and keeps running
       initContainers:
+        {{- with include "flint-csi-driver-chart.workqueueScopeInit" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
         - name: spdk-tgt
           restartPolicy: Always  # Native sidecar: starts first, stays running
           {{- if .Values.spdkTarget.kindMode.enabled }}
@@ -679,6 +689,10 @@ spec:
               mountPath: /var/tmp
       {{- else }}
       # Legacy Embedded Mode (no separate SPDK sidecar)
+      {{- with include "flint-csi-driver-chart.workqueueScopeInit" . }}
+      initContainers:
+        {{- . | nindent 8 }}
+      {{- end }}
       containers:
         # Legacy Embedded Mode Container (Single container with both SPDK + CSI)
         - name: flint-csi-driver
