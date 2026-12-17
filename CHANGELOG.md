@@ -66,6 +66,17 @@ covered by the stability guarantee.
 
 ### Fixed
 
+- **A lean writer's orphan sweep no longer deletes a UI save that committed
+  during its collection pass.** The sweep judged what is cited by the document
+  the writer's own commit installed. The gateway commits without the writer's
+  lease, so a save that lands after that commit is cited only by a newer
+  document, and only its 600 s write-age grace kept the sweep off its handle.
+  A pass that reached its orphan sweep later than that took the handle, and
+  the live document then cited bytes that no longer existed. The same held for
+  a save that sat that long between its PUT and its commit. The sweep now
+  re-reads the pointer before it deletes, and spares what the current document
+  cites as well. That costs one GET, plus a document load when the pointer
+  moved. Found while modelling lean snapshots.
 - **A block-class (scsi layout) READ layout covers up to 1 GiB from the read,
   so an O_DIRECT reader no longer needs a LAYOUTGET for every read.** The MDS
   granted exactly the range asked for, and Linux asks for only the I/O's own
