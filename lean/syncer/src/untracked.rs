@@ -25,8 +25,10 @@ use flint_store::{crc64_nvme, crc64_to_b64, GenerationStamps, PutCondition, Stor
 use super::{manifest, now_unix, LeanResult, Syncer};
 
 /// How long an object nothing cites may sit before a sweep takes it —
-/// the ingress sweep's and the orphan sweep's grace, seconds. Churn control,
-/// not a safety margin: the commit re-reads what it cites (R4a).
+/// the ingress sweep's and the orphan sweep's grace, seconds. For a writer's
+/// upload it is churn control, not a safety margin: the commit re-reads what
+/// it cites (R4a). For a UI save between its PUT and its CAS it is the only
+/// margin (G3): the gateway cites with no re-read.
 pub const UNTRACKED_GRACE_SECS: u64 = 600;
 
 /// The flush id of an ingress object's adopted copy: named after the
@@ -257,6 +259,25 @@ impl Syncer {
                 continue;
             }
             orphans.push(obj.key);
+        }
+        if orphans.is_empty() {
+            return Ok(0);
+        }
+        // `installed` is this commit's document, and it need not be the
+        // current one: the gateway commits without the cell (P2), so a UI
+        // save that landed after this CAS is cited only by a newer document,
+        // and its handle is past the grace by now if this pass ran long or
+        // the save sat between its PUT and its CAS. Spare what the CURRENT
+        // document cites as well, as the protocol's Sweep does ("cited by
+        // nothing", PROTOCOL.md): one pointer GET, and the document only
+        // when it moved.
+        let read = manifest::load_pointer(self.store.as_ref(), &self.cfg).await?;
+        if read.as_ref().map(|r| r.pointer.seq) != Some(installed.seq) {
+            if let Some(current) = manifest::load_from(self.store.as_ref(), &self.cfg, Some(read)).await? {
+                let cited_now: std::collections::HashSet<&str> =
+                    current.manifest.entries.values().map(|e| e.key.as_str()).collect();
+                orphans.retain(|k| !cited_now.contains(k.as_str()));
+            }
         }
         if orphans.is_empty() {
             return Ok(0);

@@ -893,6 +893,78 @@ async fn without_the_grace_a_writers_sweep_leaves_a_ui_save_citing_nothing() {
     a_writers_sweep_inside_a_ui_saves_window(false).await;
 }
 
+/// A UI save that COMMITS inside a writer's commit section — after the
+/// writer's CAS, before its orphan sweep — is cited by the current document
+/// and not by the one the writer installed. The sweep must spare it by the
+/// current document, not by its age: a pass that outlives the grace, or a
+/// save that sat that long between its PUT and its CAS, would otherwise take
+/// its handle and leave the live document citing nothing. No grace here
+/// stands in for that wait. The protocol's Sweep already reads "cited by
+/// nothing" against the live document (PROTOCOL.md, `LeanP1.tla`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ui_save_committed_inside_a_writers_pass_survives_its_orphan_sweep() {
+    let inner = Arc::new(MemoryStore::new());
+    let ha = Arc::new(Hooked(inner.clone(), Hooks::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = hooked_syncer(&ha, dir.path());
+    a.checkout().await.unwrap();
+    write(dir.path(), "seed.txt", "seed");
+    a.run_barrier().await.unwrap();
+    a.cfg.untracked_grace_secs = 0;
+    a.state.save_orphan_sweep_at(now_unix() - a.cfg.untracked_sweep_secs - 1).unwrap();
+
+    // The whole save, both halves, right after A's pointer CAS.
+    let (cfg, store) = (a.cfg.clone(), inner.clone());
+    ha.after_put(&a.cfg.current_key(), move || {
+        let (cfg, store) = (cfg.clone(), store.clone());
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let added = now_unix();
+                let flush = super::ui_flush(added);
+                let key = cfg.handle_key("ui.txt", &flush);
+                let body = Bytes::from_static(b"the reviewer's save");
+                let crc = crc64_nvme(&body);
+                let stamps = GenerationStamps {
+                    generation: 0,
+                    epoch: 0,
+                    flush_uuid: flush.clone(),
+                    boundary_source: None,
+                    posix: None,
+                };
+                let meta =
+                    store.put_whole(&key, body.clone(), &PutCondition::IfNoneMatchAny, &stamps, crc).await.unwrap();
+                gateway_commit(&store, &cfg, &flush, move |doc| {
+                    doc.entries.insert(
+                        "ui.txt".to_string(),
+                        manifest::LeanEntry {
+                            key: key.clone(),
+                            etag: meta.etag.clone(),
+                            crc64_b64: flint_store::crc64_to_b64(crc),
+                            size: body.len() as u64,
+                            mode: 0o644,
+                            mtime_unix: added as i64,
+                            generation: 1,
+                            epoch: 0,
+                        },
+                    );
+                })
+                .await
+                .unwrap();
+            })
+        });
+    });
+    write(dir.path(), "a.txt", "A publishes");
+    let r = a.run_barrier().await.unwrap();
+    assert_eq!(r.uploaded, vec!["a.txt".to_string()], "fixture: the writer did not commit: {r:?}");
+    assert!(object_at(&inner, &a.cfg, "a.txt").await, "fixture: A's own publish is not cited");
+    assert_eq!(r.swept, 0, "the orphan sweep took a handle the current document cites: {r:?}");
+    assert_eq!(
+        cited_bytes(&inner, &a.cfg, "ui.txt").await.as_deref(),
+        Some(&b"the reviewer's save"[..]),
+        "the UI save committed inside the writer's pass cites a deleted handle"
+    );
+}
+
 /// Rule R4b (the model's SweepUnderLease; the 2026-10-17 mutant audit,
 /// SweepFree): the orphan sweep runs only inside the commit section,
 /// under the cell. A's commit holds the cell and has re-read the upload it
