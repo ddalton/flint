@@ -66,7 +66,7 @@ cleanup() {
     echo "KEEP=1: cluster $CLUSTER and registry $REG_NAME left up; KUBECONFIG=$KUBECONFIG" >&2
   else
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-    docker rm -f "$REG_NAME" >/dev/null 2>&1 || true
+    docker rm -f -v "$REG_NAME" >/dev/null 2>&1 || true
     # Kernel initiators outlive the node containers (one host kernel):
     # remove the flint ones, or they retry for ctrl_loss_tmo.
     for c in /sys/class/nvme/nvme*; do
@@ -103,7 +103,7 @@ GOBIN="$WORK/bin" go install "github.com/kubernetes-csi/csi-test/v5/cmd/csi-sani
 (cd "$HERE/coshim" && go build -o "$WORK/bin/coshim" .)
 
 step "registry $REG_NAME on 127.0.0.1:$REG_PORT"
-docker rm -f "$REG_NAME" >/dev/null 2>&1 || true
+docker rm -f -v "$REG_NAME" >/dev/null 2>&1 || true
 docker run -d --restart=no --name "$REG_NAME" -p "127.0.0.1:${REG_PORT}:5000" registry:2 >/dev/null
 docker push "$DRIVER_IMAGE" >/dev/null
 docker push "$SPDK_IMAGE" >/dev/null

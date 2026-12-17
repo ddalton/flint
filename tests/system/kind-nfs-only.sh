@@ -91,7 +91,7 @@ cleanup() {
     echo "KEEP=1: cluster $CLUSTER and registry $REG_NAME left up; KUBECONFIG=$KUBECONFIG" >&2
   else
     kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-    docker rm -f "$REG_NAME" >/dev/null 2>&1 || true
+    docker rm -f -v "$REG_NAME" >/dev/null 2>&1 || true
   fi
   exit "$rc"
 }
@@ -160,7 +160,7 @@ if [ "$PNFS" = 1 ]; then
 fi
 
 step "registry $REG_NAME on 127.0.0.1:$REG_PORT"
-docker rm -f "$REG_NAME" >/dev/null 2>&1 || true
+docker rm -f -v "$REG_NAME" >/dev/null 2>&1 || true
 docker run -d --restart=no --name "$REG_NAME" -p "127.0.0.1:${REG_PORT}:5000" registry:2 >/dev/null
 # The registry listens a moment after the container starts: a push before
 # that is "connection reset" (seen on the second, KRB5=1, run).

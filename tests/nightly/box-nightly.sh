@@ -112,7 +112,7 @@ for c in $(kind get clusters 2>/dev/null); do
   case "$c" in
     nightly-*) say "deleting $c, a killed run's"
                kind delete cluster --name "$c" >/dev/null 2>&1
-               docker rm -f "$c-registry" >/dev/null 2>&1 ;;
+               docker rm -f -v "$c-registry" >/dev/null 2>&1 ;;
     *) refuse "kind cluster $c is up: another rig shares this host" ;;
   esac
 done
@@ -121,7 +121,7 @@ done
 for c in $(docker ps --filter "publish=$REG_PORT" --format '{{.Names}}' 2>/dev/null); do
   case "$c" in
     nightly-*-registry) say "removing $c, a killed run's registry"
-                        docker rm -f "$c" >/dev/null 2>&1 ;;
+                        docker rm -f -v "$c" >/dev/null 2>&1 ;;
     *) refuse "container $c holds 127.0.0.1:$REG_PORT: another rig's registry" ;;
   esac
 done
